@@ -692,7 +692,8 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   // the view is not lowerable rather than "take the slow path".
   if (!info.sparseDims.empty()) {
     if (failed(emitScatterStore(rewriter, loc, info, op.getIndices(),
-                                op.getSrc(), srcSpace)))
+                                op.getSrc(), srcSpace,
+                                op.getDisjoint().has_value())))
       return rewriter.notifyMatchFailure(op, "TensorView store: view is not "
                                              "lowerable as a scatter");
     rewriter.eraseOp(op);

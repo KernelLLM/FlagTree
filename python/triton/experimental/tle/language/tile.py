@@ -155,18 +155,23 @@ def tile_load(src, index=None, dst_space=None, _semantic=None, _generator=None) 
 
 
 @tl.builtin
-def tile_store(src, value=None, index=None, src_space=None, _semantic=None, _generator=None):
+def tile_store(src, value=None, index=None, src_space=None, disjoint=False, _semantic=None, _generator=None):
     """Store a tile into an encoded tensor_view via tile.store.
 
     `src_space` names the on-chip memory space the value tile lives in before
     the store DMA (uses the backend default when unspecified; UB on Ascend).
+
+    `disjoint` is a constant. When true, the sparse coordinates of this store
+    are asserted to be pairwise distinct, so the per-block DMAs are independent
+    and may overlap. The assertion is not checked; repeated coordinates leave
+    the order of the writes undefined.
 
     Usage:
         tle.tile_store(view, value=tensor_val, index=(i, j))
         tle.tile_store(view, value=tensor_val, index=(i, j), src_space=ascend.UB)
     """
     from . import semantic
-    semantic.tile_store(src, value, index, _semantic.builder, src_space)
+    semantic.tile_store(src, value, index, _semantic.builder, src_space, disjoint)
 
 
 # Mark the view accessors as TLE builtins, matching the other tile.* frontends.

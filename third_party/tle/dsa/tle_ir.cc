@@ -672,12 +672,14 @@ void init_tle_dsa_ir(py::module &&m) {
                  /*src_layout=*/mlir::triton::tile::LayoutAttr(),
                  /*dst_layout=*/mlir::triton::tile::LayoutAttr(),
                  /*comment=*/mlir::StringAttr(),
-                 /*src_space=*/mlir::triton::tile::MemorySpaceAttr());
+                 /*src_space=*/mlir::triton::tile::MemorySpaceAttr(),
+                 /*disjoint=*/mlir::UnitAttr());
            })
       // tile.store — tensor_view + indices overload with explicit src_space.
       .def("create_tile_store",
            [](TritonOpBuilder &self, Value &src, Value &dst,
-              std::vector<Value> &indices, const Attribute &srcSpace) -> void {
+              std::vector<Value> &indices, const Attribute &srcSpace,
+              bool disjoint) -> void {
              auto indexType = IndexType::get(self.getContext());
              SmallVector<Value> castIndices;
              for (auto &idx : indices) {
@@ -698,7 +700,10 @@ void init_tle_dsa_ir(py::module &&m) {
                  /*src_layout=*/mlir::triton::tile::LayoutAttr(),
                  /*dst_layout=*/mlir::triton::tile::LayoutAttr(),
                  /*comment=*/mlir::StringAttr(),
-                 /*src_space=*/spaceAttr);
+                 /*src_space=*/spaceAttr,
+                 /*disjoint=*/
+                 disjoint ? mlir::UnitAttr::get(self.getContext())
+                          : mlir::UnitAttr());
            })
       //===----------------------------------------------------------------===//
       // Direct-construction API for `tle.tensor_view`. The tile.load /
