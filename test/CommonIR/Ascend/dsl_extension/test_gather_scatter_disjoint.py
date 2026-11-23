@@ -52,12 +52,7 @@ def _run(width, disjoint, src, slot):
     return cache.cpu().reshape(-1, width)
 
 
-@pytest.mark.parametrize("width", [
-    pytest.param(64),
-    pytest.param(
-        257, marks=pytest.mark.xfail(reason="unaligned scatter row width loses its tail on the scalar path",
-                                     strict=False)),
-])
+@pytest.mark.parametrize("width", [64, 257])
 def test_disjoint_matches_serial(width):
     """The assertion changes scheduling only: identical inputs must give identical output."""
     src = torch.randn(T, width, dtype=torch.float16, device="npu")
