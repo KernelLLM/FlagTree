@@ -28,6 +28,26 @@
 namespace mlir {
 namespace triton {
 
+namespace {
+
+/// Byte width of the payload's innermost contiguous run, or 0 when the run is
+/// not contiguous or its extent is not statically known.
+int64_t innermostRunBytes(const TensorViewAccessInfo &view,
+                          const GatherScatterAccessInfo &access) {
+  if (access.payload.shape.empty())
+    return 0;
+  if (!access.payload.staticStrides.empty() &&
+      access.payload.staticStrides.back() != 1)
+    return 0;
+  int64_t extent = access.payload.shape.back();
+  if (extent <= 0 || !view.elementType.isIntOrFloat())
+    return 0;
+  int64_t bits = extent * view.elementType.getIntOrFloatBitWidth();
+  return bits % 8 == 0 ? bits / 8 : 0;
+}
+
+} // namespace
+
 /// Select scalar transfer unless per-index payload DMA is supported.
 FailureOr<TensorViewPlan>
 chooseTensorViewPlan(const TensorViewAccessInfo &view,
@@ -60,6 +80,15 @@ chooseTensorViewPlan(const TensorViewAccessInfo &view,
     if (index.kind == IndexPatternKind::Segmented ||
         index.kind == IndexPatternKind::General)
       return plan;
+
+  // A per-index DMA transfers one innermost row at a time, and every transfer
+  // must cover whole 32-byte units; rows that do not are written to the wrong
+  // target. Such payloads, and payloads whose innermost run is unknown, use
+  // scalar transfer instead. Only the strategy changes: the bounds predicate
+  // and the data written are identical.
+  int64_t innerBytes = innermostRunBytes(view, access);
+  if (innerBytes == 0 || innerBytes % 32 != 0)
+    return plan;
 
   // Per-index DMA handles the remaining patterns by resolving each coordinate.
   // Do not select SingleAffineDMA until its gather/scatter emitters are
