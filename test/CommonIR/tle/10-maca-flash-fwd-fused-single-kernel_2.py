@@ -171,14 +171,13 @@ def _flash_fwd_tile(
 
     # Scheduling hints
     # config_3/4 retain compiler defaults for shared stores / other instructions.
-    tle.gpu.metax.iglp(
-        config_0=2,  # mxcc instruction-group scheduling mode (0 selects automatically).
-        config_1=16, # Prefetched shared-load instructions.
-        config_2=4,  # MMA instructions between shared-load groups.
-        config_5=1,  # Shared-load instructions per group.
-        config_6=1,  # MMA instructions between global loads.
-        config_7=8,  # MMA instructions between the last shared load and ARRIVE.
-    )
+    tle.gpu.metax.iglp(config_0=2,  # mxcc instruction-group scheduling mode (0 selects automatically).
+                       config_1=16,  # Prefetched shared-load instructions.
+                       config_2=4,  # MMA instructions between shared-load groups.
+                       config_5=1,  # Shared-load instructions per group.
+                       config_6=1,  # MMA instructions between global loads.
+                       config_7=8,  # MMA instructions between the last shared load and ARRIVE.
+                       )
     return next_k_register, acc_o, m_i, l_i
 
 
@@ -500,9 +499,8 @@ def _validate_inputs(q, k, v):
     return batch, heads, seqlen_q, k.shape[2]
 
 
-def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False,
-                     block_m=None, num_stages=2, pipeline="cpasync",
-                     num_warps=NUM_WARPS):
+def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False, block_m=None, num_stages=2,
+                     pipeline="cpasync", num_warps=NUM_WARPS):
     batch, heads, seqlen_q, seqlen_k = _validate_inputs(q, k, v)
     head_dim = q.shape[-1]
     if out is None:
@@ -524,26 +522,12 @@ def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False,
     if scale is None:
         scale = 1.0 / math.sqrt(head_dim)
 
-    # M128 is the C kernel's tile and it wins once the tile work dominates: at
-    # S=4096 D128 it beats M64 in both modes (non-causal 1.975 vs 2.651 ms,
-    # causal 1.464 vs 1.620 ms).  Below the crossover the launch cannot fill
-    # 104 SMs, so the M64 tile wins by doubling the query grid even though each
-    # CTA does half the work.  The crossover moves with head dim because a D64
-    # tile is half the registers, so it stays CTA-count-bound longer:
-    #   non-causal  M64/M128: d64 S=1024 0.1079/0.1182,
-    #                          d128 S=512 0.0676/0.0706
-    #
-    # The causal crossover was re-measured in round 13, after round 12 changed
-    # the launch order: under the balanced order M128 now wins almost
-    # everywhere, because the heavy diagonal CTA is started first and the M64
-    # grid only adds waves of light CTAs for it to queue behind.
-    #   causal M64/M128 (ratio to flash_attn):
-    #     d128 S=1024 0.1161/0.1128 (0.729/0.738)   S=2048 0.3824/0.3237 (0.662/0.783)
-    #     d64  S=1024 0.0667/0.0676 (0.859/0.850)   S=2048 0.2129/0.2020 (0.745/0.796)
-    #                                              S=4096 0.7712/0.6999 (0.707/0.779)
-    # The two modes now agree on the same thresholds, so one rule serves both.
     if block_m is None:
-        block_m = BM64 if seqlen_q <= (1024 if head_dim == 64 else 512) else BM128
+        short_limit = 1024 if head_dim == 64 else 512
+        # At the crossover, non-causal self-attention benefits from M128
+        # when enough independent heads keep the C550 busy.
+        use_m128_at_limit = not causal and seqlen_q == seqlen_k == short_limit and batch * heads >= 32
+        block_m = BM128 if seqlen_q > short_limit or use_m128_at_limit else BM64
     if block_m not in (BM64, BM128):
         raise ValueError("block_m must be 64 or 128")
     grid = (triton.cdiv(seqlen_q, block_m), batch * heads)
@@ -686,8 +670,7 @@ def _benchmark(args, dtype):
             generator = torch.Generator(device="cuda").manual_seed(0)
             q, k, v = [
                 torch.randn((args.batch, length, args.heads, args.head_dim), device="cuda", dtype=dtype,
-                            generator=generator)
-                for length in (seq_q, seq_k, seq_k)
+                            generator=generator) for length in (seq_q, seq_k, seq_k)
             ]
             # Same BSHD storage for both kernels; TLE takes BHSD views.
             q_tle, k_tle, v_tle = (tensor.transpose(1, 2) for tensor in (q, k, v))
@@ -771,10 +754,8 @@ def main():
         q, k, v = _make_inputs(args.batch, args.heads, seq_q, seq_k, args.head_dim, dtype)
         _, _, errors = _check(q, k, v, args.causal)
         shape = f"{args.batch}x{args.heads}x{seq_q}x{seq_k}x{args.head_dim}"
-        print(f"| {shape} | {args.dtype} | {args.causal} | {errors[0]:.6g} | {errors[1]:.6g} | True |",
-              flush=True)
+        print(f"| {shape} | {args.dtype} | {args.causal} | {errors[0]:.6g} | {errors[1]:.6g} | True |", flush=True)
 
 
 if __name__ == "__main__":
     main()
-
