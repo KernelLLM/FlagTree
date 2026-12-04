@@ -355,6 +355,43 @@ LogicalResult emitScalarScatter(OpBuilder &b, Location loc,
 }
 
 // ========== PerIndexPayloadDMA ======== //
+// ========== PerIndexPayloadDMA ======== //
+// The payload loops below are emitted with hivm.parallel_loop when their
+// iterations are independent, so HIVM can overlap the per-block DMAs.
+void markParallel(OpBuilder &b, scf::ForOp loop) {
+  loop->setAttr("hivm.parallel_loop", b.getUnitAttr());
+}
+
+// A scatter's iterations are independent only when no two of them write the
+// same element. That is guaranteed when the single sparse dimension (which must
+// be the leading one) is indexed by an affine sequence with a non-zero step, so
+// every iteration targets a different coordinate, and the static stride of that
+// dimension spans one whole payload block, so blocks of different coordinates
+// do not overlap. Indices read from memory carry no such guarantee.
+bool scatterTargetsAreDisjoint(const TensorViewAccessInfo &info,
+                               const GatherScatterAccessInfo &access) {
+  if (access.sparseIndices.size() != 1 || access.payload.firstDenseDim != 1)
+    return false;
+
+  const IndexPatternInfo &index = access.sparseIndices.front();
+  if (!index.step || *index.step == 0)
+    return false;
+
+  int64_t sparseStride = info.staticStrides[info.dimMap[index.viewDim]];
+  if (sparseStride == ShapedType::kDynamic || sparseStride <= 0)
+    return false;
+
+  // Offset of the last element of a payload block from its first element.
+  int64_t blockSpan = 0;
+  for (auto [extent, stride] :
+       llvm::zip(access.payload.shape, access.payload.staticStrides)) {
+    if (stride == ShapedType::kDynamic || stride <= 0)
+      return false;
+    blockSpan += (extent - 1) * stride;
+  }
+  return sparseStride > blockSpan;
+}
+
 Value emitPerIndexPayloadGather(OpBuilder &b, Location loc,
                                 const TensorViewAccessInfo &info,
                                 const GatherScatterAccessInfo &access,
@@ -385,6 +422,7 @@ Value emitPerIndexPayloadGather(OpBuilder &b, Location loc,
     OpBuilder::InsertionGuard guard(b);
     for (unsigned d = 0; d < nLeading; ++d) {
       auto loop = b.create<scf::ForOp>(loc, zero, tileSizes[d], one);
+      markParallel(b, loop);
       b.setInsertionPointToStart(loop.getBody());
       coords.push_back(loop.getInductionVar());
 
@@ -437,7 +475,8 @@ LogicalResult emitPerIndexPayloadScatter(OpBuilder &b, Location loc,
                                          const TensorViewAccessInfo &info,
                                          const GatherScatterAccessInfo &access,
                                          ValueRange indices, Value source,
-                                         hivm::AddressSpace space) {
+                                         hivm::AddressSpace space,
+                                         bool disjoint) {
   unsigned nLeading = access.payload.firstDenseDim;
   if (nLeading == 0 || nLeading >= info.rank())
     return failure();
@@ -462,8 +501,11 @@ LogicalResult emitPerIndexPayloadScatter(OpBuilder &b, Location loc,
   SmallVector<Value> coords;
   Value inBounds;
   OpBuilder::InsertionGuard guard(b);
+  const bool parallel = disjoint || scatterTargetsAreDisjoint(info, access);
   for (unsigned d = 0; d < nLeading; ++d) {
     auto loop = b.create<scf::ForOp>(loc, zero, tileSizes[d], one);
+    if (parallel)
+      markParallel(b, loop);
     b.setInsertionPointToStart(loop.getBody());
     coords.push_back(loop.getInductionVar());
 
@@ -568,7 +610,7 @@ FailureOr<Value> emitGatherLoad(OpBuilder &b, Location loc,
 LogicalResult emitScatterStore(OpBuilder &b, Location loc,
                                const TensorViewAccessInfo &info,
                                ValueRange indices, Value source,
-                               hivm::AddressSpace space) {
+                               hivm::AddressSpace space, bool disjoint) {
   auto access = analyzeGatherScatterAccess(info, indices);
   if (failed(access))
     return failure();
@@ -582,7 +624,7 @@ LogicalResult emitScatterStore(OpBuilder &b, Location loc,
     return emitScalarScatter(b, loc, info, indices, source);
   case TensorViewStrategy::PerIndexPayloadDMA:
     return emitPerIndexPayloadScatter(b, loc, info, *access, indices, source,
-                                      space);
+                                      space, disjoint);
   case TensorViewStrategy::SingleAffineDMA:
     return emitSingleAffineScatter();
   case TensorViewStrategy::Unknown:

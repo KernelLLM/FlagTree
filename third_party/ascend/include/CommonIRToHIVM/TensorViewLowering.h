@@ -67,11 +67,12 @@ FailureOr<Value> emitGatherLoad(OpBuilder &b, Location loc,
 /// masks sparse tuples. Out-of-bounds elements are not written.
 /// SingleAffineDMA is not implemented or selected.
 ///
-/// Sparse-index conflicts are intentionally not analyzed.
+/// `disjoint` asserts that the sparse coordinates of this store are pairwise
+/// distinct, which makes the per-block DMAs independent and lets them overlap.
 LogicalResult emitScatterStore(OpBuilder &b, Location loc,
                                const TensorViewAccessInfo &info,
                                ValueRange indices, Value source,
-                               hivm::AddressSpace space);
+                               hivm::AddressSpace space, bool disjoint);
 
 } // namespace triton
 } // namespace mlir

@@ -164,11 +164,11 @@ def tile_load(src, index, dst_space, builder: ir.builder) -> tl.tensor:
     return tl.tensor(handle, result_ty)
 
 
-def tile_store(src, value, index, builder: ir.builder, src_space=None):
+def tile_store(src, value, index, builder: ir.builder, src_space=None, disjoint=False):
     """Store a tile into an encoded tensor_view at the given index from
     `src_space` via tile.store (backend default when unspecified; UB on Ascend)."""
     assert value is not None, "`value` is required"
     assert index is not None, "`index` is required"
     index_handles, _ = _prepare_tv_indices(src, index, builder)
     space_attr = _space_to_ir_attr(src_space, builder)
-    builder.create_tile_store(value.handle, src.handle, index_handles, space_attr)
+    builder.create_tile_store(value.handle, src.handle, index_handles, space_attr, tl._unwrap_if_constexpr(disjoint))
