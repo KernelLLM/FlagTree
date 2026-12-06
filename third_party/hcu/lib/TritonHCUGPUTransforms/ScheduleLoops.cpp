@@ -107,7 +107,7 @@ getIndirectLevel(triton::HCU::ModuleAxisInfoAnalysis &axisInfoAnalysis,
 LogicalResult
 mlir::ChainedDotSchedule::checkPreconditions(scf::ForOp forOp, int numStages,
                                              LoadToInfoMap loadToInfo) {
-  if (numStages != 4)
+  if (numStages != LLVM::HCU::chainedDotPipelineStages)
     return failure();
 
   auto dotOps = llvm::to_vector(forOp.getBody()->getOps<tt::DotOp>());

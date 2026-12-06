@@ -1,5 +1,7 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
+#include "third_party/hcu/include/Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 
 #define DEBUG_TYPE "tritonhcugpu-pipeline-expand-loops"
@@ -12,6 +14,25 @@ namespace ttg = mlir::triton::gpu;
 namespace mlir {
 #define GEN_PASS_DEF_TRITONHCUGPUPIPELINE
 #include "TritonHCUGPUTransforms/Passes.h.inc"
+
+Operation *triton::HCU::predicateBufferOrWrapInMask(RewriterBase &rewriter,
+                                                    Operation *op, Value pred) {
+  // A buffer instruction's pointer is scalar. Its tensor of byte/element
+  // offsets carries the lane shape and encoding of its predicate.
+  auto maskAccess = [&](auto access) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    Value mask = tt::getPredMask(rewriter, access.getOffsets().getType(),
+                                 access.getMask(), pred);
+    access.getMaskMutable().assign(mask);
+    return op;
+  };
+  if (auto load = dyn_cast<tt::hcugpu::BufferLoadOp>(op))
+    return maskAccess(load);
+  if (auto store = dyn_cast<tt::hcugpu::BufferStoreOp>(op))
+    return maskAccess(store);
+  return tt::wrapInMaskOp(rewriter, op, pred);
+}
 
 namespace {
 Operation *streamPredication(RewriterBase &rewriter, Operation *op,
@@ -31,7 +52,7 @@ Operation *streamPredication(RewriterBase &rewriter, Operation *op,
     scf::YieldOp::create(ifOpBuilder, loc, dotOp->getOperand(2));
     return ifOp;
   }
-  return tt::wrapInMaskOp(rewriter, op, pred);
+  return tt::HCU::predicateBufferOrWrapInMask(rewriter, op, pred);
 }
 
 void expandLoops(ModuleOp moduleOp) {

@@ -1,0 +1,594 @@
+"""Fixed-W static search over discrete domains and scoped lower bounds."""
+
+from decimal import Decimal, Inexact, localcontext
+from functools import lru_cache
+from math import fsum, log2, prod
+from time import monotonic
+
+
+ZERO = Decimal(0)
+INF = Decimal("Infinity")
+MISSING = object()
+
+
+def _decimal(value):
+    value = value if isinstance(value, Decimal) else Decimal(str(value))
+    if value.is_nan() or value == -INF:
+        raise ValueError("Scores must be finite or positive infinity")
+    return value
+
+
+def _sum(values):
+    terms = tuple(values)
+    try:
+        return sum(terms, ZERO)
+    except Inexact:
+        if INF in terms:
+            return INF
+        nonzero = tuple(value for value in terms if value)
+        if not nonzero:
+            return ZERO
+        lowest = min(value.as_tuple().exponent for value in nonzero)
+        highest = max(value.adjusted() for value in nonzero)
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, highest - lowest + len(str(len(terms))) + 1)
+            return sum(terms, ZERO)
+
+
+def _product(left, right):
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(left.as_tuple().digits) + len(right.as_tuple().digits))
+        return left * right
+
+
+class TableFactor:
+    """An explicit score table. Missing rows are infeasible."""
+
+    def __init__(self, scope, table):
+        self.scope = tuple(scope)
+        self.table = {tuple(key): _decimal(value) for key, value in table.items()}
+        if any(len(key) != len(self.scope) for key in self.table):
+            raise ValueError("Table keys must use the full scope in order")
+
+    def lower(self, partial):
+        fixed = [(i, partial[node]) for i, node in enumerate(self.scope) if node in partial]
+        if len(fixed) == len(self.scope):
+            return self.table.get(tuple(value for _, value in fixed), INF)
+        return min(
+            (score for row, score in self.table.items() if all(row[i] == value for i, value in fixed)),
+            default=INF,
+        )
+
+
+class SharedConversionFactor:
+    """Charge each distinct nonidentity physical target of a producer once."""
+
+    def __init__(self, producer, result, uses, prices, count=1):
+        self.producer = producer
+        self.result = dict(result)
+        self.uses = [(node, dict(projections)) for node, projections in uses]
+        self.scope = tuple(dict.fromkeys([producer, *(node for node, _ in self.uses)]))
+        self.sources = frozenset(self.result.values())
+        self.targets = tuple(frozenset(projections.values()) for _, projections in self.uses)
+        self.prices = {key: _decimal(value) for key, value in prices.items()}
+        self.count = _decimal(count)
+        if not self.count.is_finite() or self.count < ZERO or any(v < ZERO for v in self.prices.values()):
+            raise ValueError("Conversion prices and count must be nonnegative, and count finite")
+
+    def _price(self, source, target):
+        if source == target:
+            return ZERO
+        return self.prices.get((source, target), INF)
+
+    def lower(self, partial):
+        sources = self.sources
+        if self.producer in partial:
+            sources = (self.result[partial[self.producer]],)
+        mandatory = set()
+        unresolved = []
+        for (node, projections), targets in zip(self.uses, self.targets):
+            if node in partial:
+                mandatory.add(projections[partial[node]])
+            elif len(targets) == 1:
+                mandatory.update(targets)
+            else:
+                unresolved.append(targets)
+        best = INF
+        with localcontext() as ctx:
+            ctx.traps[Inexact] = True
+            for source in sources:
+                fixed = _sum(self._price(source, target) for target in mandatory)
+                # Each remaining use needs a target. Its cheapest extra target
+                # bounds all new charges, but different uses can share it.
+                extra = max(
+                    (
+                        min((ZERO if target in mandatory else self._price(source, target)
+                             for target in targets), default=INF)
+                        for targets in unresolved
+                    ),
+                    default=ZERO,
+                )
+                best = min(best, _sum((fixed, extra)))
+        return INF if best == INF else _product(best, self.count)
+
+
+def _variable_order(domains, scopes):
+    neighbors = {node: set() for node in domains}
+    for scope in scopes:
+        for node in scope:
+            neighbors[node].update(other for other in scope if other != node)
+    indices = {node: index for index, node in enumerate(domains)}
+    weights = {node: log2(len(labels)) for node, labels in domains.items()}
+    unseen = set(domains)
+    order = []
+    components = 0
+    for seed in domains:
+        if seed not in unseen:
+            continue
+        components += 1
+        remaining = {seed}
+        unseen.remove(seed)
+        pending = [seed]
+        while pending:
+            discovered = neighbors[pending.pop()] & unseen
+            pending.extend(discovered)
+            remaining.update(discovered)
+            unseen.difference_update(discovered)
+
+        live = set()
+        right_degree = {node: len(neighbors[node]) for node in remaining}
+        while remaining:
+            released_weights = {}
+            for node in live:
+                if right_degree[node] == 1:
+                    sole_neighbor, = neighbors[node] & remaining
+                    released_weights.setdefault(sole_neighbor, []).append(weights[node])
+            released = {node: fsum(group) for node, group in released_weights.items()}
+
+            def priority(node):
+                following = right_degree[node]
+                added = weights[node] if following else 0.0
+                return (added - released.get(node, 0.0),
+                        -len(neighbors[node] & live), following, indices[node])
+
+            selected = min(remaining, key=priority)
+            remaining.remove(selected)
+            live.add(selected)
+            for node in neighbors[selected]:
+                right_degree[node] -= 1
+            live = {node for node in live if right_degree[node]}
+            order.append(selected)
+    return order, components
+
+
+def _cached_lower(factor, scope, stats):
+    @lru_cache(maxsize=4096)
+    def evaluate(values):
+        stats["factor_evaluations"] += 1
+        partial = {node: value for node, value in zip(scope, values) if value is not MISSING}
+        return _decimal(factor.lower(partial))
+
+    def evaluate_assignment(current):
+        return evaluate(tuple(current.get(node, MISSING) for node in scope))
+
+    return evaluate_assignment
+
+
+def _scope_schedule(variables, scopes):
+    variable_scopes = [tuple(node for node in scope if node in variables) for scope in scopes]
+    order, components = _variable_order(variables, variable_scopes)
+    positions = {node: i for i, node in enumerate(order)}
+    touched = [[] for _ in order]
+    closes, last_use = [], [-1] * len(order)
+    for index, scope in enumerate(variable_scopes):
+        scope_positions = [positions[node] for node in scope]
+        closing_position = max(scope_positions, default=-1)
+        closes.append(closing_position)
+        for pos in scope_positions:
+            touched[pos].append(index)
+            last_use[pos] = max(last_use[pos], closing_position)
+    frontiers = [()]
+    live = []
+    for depth in range(1, len(order) + 1):
+        live.append(depth - 1)
+        live = [pos for pos in live if last_use[pos] >= depth]
+        frontiers.append(tuple(order[pos] for pos in live))
+    return order, touched, closes, frontiers, components
+
+
+def solve(domains, factors, ordinary, preferred, *, warm_starts=(), constraints=(),
+          max_states=100000, time_limit=None):
+    """Minimize additive factors over preferred, then all omitted combinations.
+
+    A factor supplies ``scope`` and an admissible ``lower(partial)`` that is
+    exact on its fully assigned scope. Positive infinity denotes infeasibility.
+    Each constraint additionally supplies an independent upper ``limit``.
+    Assignment witnesses include every variable. An infeasibility proof returns
+    no witness, an infinite lower bound and ``exact=True``. State limits count
+    expanded internal states across both phases. ``time_limit`` is in seconds.
+    """
+    start = monotonic()
+    if max_states is not None and max_states < 0:
+        raise ValueError("max_states must be nonnegative or None")
+    if time_limit is not None and time_limit < 0:
+        raise ValueError("time_limit must be nonnegative or None")
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, 64)
+        ctx.traps[Inexact] = True
+        return _solve(domains, factors, ordinary, preferred, warm_starts, constraints,
+                      max_states, start, None if time_limit is None else start + time_limit)
+
+
+def _solve(domains, factors, ordinary, preferred, warm_starts, constraints, max_states, start, deadline):
+    domains = {node: tuple(dict.fromkeys(labels)) for node, labels in domains.items()}
+    preferred = {node: tuple(dict.fromkeys(preferred.get(node, labels))) for node, labels in domains.items()}
+    for node, labels in domains.items():
+        if not set(preferred[node]).issubset(labels):
+            raise ValueError(f"Preferred labels outside the full domain of {node!r}")
+    factors = tuple(factors)
+    constraints = tuple(constraints)
+    scopes = [tuple(factor.scope) for factor in (*factors, *constraints)]
+    for scope in scopes:
+        if len(set(scope)) != len(scope) or not set(scope).issubset(domains):
+            raise ValueError(f"Invalid factor scope {scope!r}")
+
+    stats = dict(states=0, preferred_states=0, omitted_states=0, memo_hits=0, memo_entries=0,
+                 pruned_bound=0, pruned_infeasible=0, factor_evaluations=0, cutoff=None,
+                 warm_starts_evaluated=0, max_frontier=0, fixed_variables=0, search_variables=0,
+                 components=0)
+    stats["cartesian_size"] = prod(map(len, domains.values()))
+    stats["preferred_cartesian_size"] = prod(map(len, preferred.values()))
+
+    def report(score, assignment, preferred_bound, omitted_bound):
+        lower_bound = min(preferred_bound, omitted_bound)
+        stats["preferred_lower_bound"] = preferred_bound
+        stats["omitted_lower_bound"] = omitted_bound
+        stats["elapsed_seconds"] = monotonic() - start
+        return dict(score=None if score == INF else score, assignment=assignment,
+                    lower_bound=lower_bound, exact=lower_bound == score, stats=stats)
+
+    if any(not labels for labels in domains.values()):
+        return report(INF, None, INF, INF)
+
+    fixed = {node: labels[0] for node, labels in domains.items() if len(labels) == 1}
+    variables = {node: labels for node, labels in domains.items() if node not in fixed}
+    stats["fixed_variables"] = len(fixed)
+    stats["search_variables"] = len(variables)
+    fixed_is_omitted = any(label not in preferred[node] for node, label in fixed.items())
+    order, touched, closes, frontiers, stats["components"] = _scope_schedule(variables, scopes)
+    assignment = dict(fixed)
+    evaluators = [_cached_lower(term, scope, stats)
+                  for term, scope in zip((*factors, *constraints), scopes)]
+    limits = [INF] * len(factors) + [_decimal(constraint.limit) for constraint in constraints]
+    stats["max_frontier"] = max(map(len, frontiers))
+    positions = {node: i for i, node in enumerate(order)}
+
+    def evaluate_start(candidate):
+        if candidate is None or set(candidate) != set(domains):
+            return INF
+        if any(candidate[node] not in labels for node, labels in domains.items()):
+            return INF
+        stats["warm_starts_evaluated"] += 1
+        for index in range(len(factors), len(evaluators)):
+            value = evaluators[index](candidate)
+            if value == INF or value > limits[index]:
+                return INF
+        return _sum(evaluate(candidate) for evaluate in evaluators[:len(factors)])
+
+    score = evaluate_start(ordinary)
+    witness = None if score == INF else dict(ordinary)
+    for candidate in warm_starts:
+        if deadline is not None and monotonic() >= deadline:
+            break
+        candidate_score = evaluate_start(candidate)
+        if candidate_score < score:
+            score, witness = candidate_score, dict(candidate)
+
+    values = [evaluate(assignment) for evaluate in evaluators]
+    if any(value == INF or value > limit for value, limit in zip(values, limits)):
+        return report(INF, None, INF, INF)
+    constant = _sum(value for index, value in enumerate(values[:len(factors)]) if closes[index] == -1)
+    root_floor = _sum(value for index, value in enumerate(values[:len(factors)]) if closes[index] >= 0)
+
+    outside = {node: frozenset(domains[node]) - set(preferred[node]) for node in order}
+    last_outside = max((positions[node] for node in order if outside[node]), default=-1)
+    labels_by_node = {node: (*preferred[node], *(label for label in domains[node] if label in outside[node]))
+                      for node in order}
+    memo = {}
+
+    def time_exhausted():
+        if deadline is not None and monotonic() >= deadline:
+            stats["cutoff"] = stats["cutoff"] or "time_limit"
+            return True
+        return False
+
+    def search(depth, mode, floor, upper, phase):
+        if mode == "omitted" and depth > last_outside:
+            return INF, (), INF
+        if mode == "preferred" and depth > last_outside:
+            mode = "full"
+        if depth == len(order):
+            return ZERO, (), ZERO
+        cache_key = (depth, mode, tuple(assignment[node] for node in frontiers[depth]))
+        cached = memo.get(cache_key)
+        if cached is not None:
+            stats["memo_hits"] += 1
+            return cached
+        if floor >= upper:
+            stats["pruned_bound"] += 1
+            return INF, (), floor
+        if max_states is not None and stats["states"] >= max_states:
+            stats["cutoff"] = stats["cutoff"] or "max_states"
+            return INF, (), floor
+        if time_exhausted():
+            return INF, (), floor
+
+        stats["states"] += 1
+        stats[f"{phase}_states"] += 1
+        node = order[depth]
+        if mode == "preferred":
+            labels = preferred[node]
+        else:
+            labels = labels_by_node[node]
+
+        children = []
+        for label in labels:
+            if time_exhausted():
+                assignment.pop(node, None)
+                return INF, (), floor
+            child_mode = "full" if mode == "omitted" and label in outside[node] else mode
+            if child_mode == "omitted" and depth == last_outside:
+                continue
+            assignment[node] = label
+            changed = []
+            closed = []
+            deltas = [floor]
+            for index in touched[depth]:
+                previous = values[index]
+                value = evaluators[index](assignment)
+                if value == INF or value > limits[index]:
+                    stats["pruned_infeasible"] += 1
+                    break
+                changed.append((index, previous, value))
+                if index < len(factors):
+                    deltas.append(previous.copy_negate())
+                    if closes[index] == depth:
+                        closed.append(value)
+                    else:
+                        deltas.append(value)
+            else:
+                new_cost = _sum(closed)
+                child_floor = _sum(deltas)
+                child_bound = _sum((new_cost, child_floor))
+                children.append((child_bound, child_floor, new_cost, label, child_mode, changed))
+        assignment.pop(node, None)
+
+        best = INF
+        suffix = ()
+        proven_floor = INF
+        for child_bound, child_floor, new_cost, label, child_mode, changed in sorted(children, key=lambda c: c[0]):
+            threshold = min(upper, best)
+            if child_bound >= threshold:
+                stats["pruned_bound"] += 1
+                proven_floor = min(proven_floor, child_bound)
+                break
+            assignment[node] = label
+            for index, _, value in changed:
+                values[index] = value
+            cost, path, bound = search(depth + 1, child_mode, child_floor,
+                                       _sum((threshold, new_cost.copy_negate())), phase)
+            for index, previous, _ in changed:
+                values[index] = previous
+            del assignment[node]
+            cost = _sum((new_cost, cost))
+            proven_floor = min(proven_floor, _sum((new_cost, bound)))
+            if cost < best:
+                best, suffix = cost, (label, *path)
+        proven_floor = max(floor, proven_floor)
+        result = best, suffix, proven_floor
+        if best == proven_floor:
+            memo[cache_key] = result
+        return result
+
+    phases = (("omitted", "full"),) if fixed_is_omitted else (("preferred", "preferred"), ("omitted", "omitted"))
+    bounds = {"preferred": INF, "omitted": INF}
+    for phase, mode in phases:
+        cost, path, bound = search(0, mode, root_floor, _sum((score, constant.copy_negate())), phase)
+        cost = _sum((constant, cost))
+        if cost < score:
+            score, witness = cost, fixed | dict(zip(order, path))
+        bounds[phase] = _sum((constant, bound))
+    stats["memo_entries"] = len(memo)
+    return report(score, witness, bounds["preferred"], bounds["omitted"])
+
+
+def solve_ranked(domains, factors, ordinary, wanted, *, warm_starts=(), constraints=(),
+                 signature_labels=None, max_states=None, time_limit=None):
+    """Return the cheapest distinct non-default configurations from one search.
+
+    Signature labels map a subset of variables to physical port configurations.
+    Omitted variables can affect cost, but never create another rank. Bounds on
+    interrupted work describe unseen configurations as well as cheaper witnesses
+    for already observed signatures.
+    """
+    start = monotonic()
+    if wanted < 1 or (max_states is not None and max_states < 0) or (
+            time_limit is not None and time_limit < 0):
+        raise ValueError("Rank count must be positive and budgets nonnegative")
+    domains = {node: tuple(dict.fromkeys(labels)) for node, labels in domains.items()}
+    factors, constraints = tuple(factors), tuple(constraints)
+    scopes = [tuple(term.scope) for term in (*factors, *constraints)]
+    if any(len(set(scope)) != len(scope) or not set(scope).issubset(domains) for scope in scopes):
+        raise ValueError("Invalid ranked factor scope")
+    if signature_labels is None:
+        signature_labels = {node: dict(zip(labels, labels)) for node, labels in domains.items()
+                            if len(labels) > 1}
+    for node, classes in signature_labels.items():
+        if node not in domains or not set(domains[node]).issubset(classes):
+            raise ValueError("Physical signatures must cover the ranked domain")
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, 64)
+        ctx.traps[Inexact] = True
+        return _solve_ranked(domains, factors, ordinary, wanted, warm_starts, constraints,
+                             signature_labels, max_states, start,
+                             None if time_limit is None else start + time_limit, scopes)
+
+
+def _solve_ranked(domains, factors, ordinary, wanted, warm_starts, constraints,
+                  signature_labels, max_states, start, deadline, scopes):
+    stats = dict(states=0, memo_hits=0, memo_entries=0, factor_evaluations=0,
+                 pruned_bound=0, pruned_infeasible=0, warm_starts_evaluated=0,
+                 max_frontier=0, cutoff=None)
+    winners = {}
+    dominance = {}
+    cutoff = INF
+
+    def report(unresolved):
+        stats["elapsed_seconds"] = monotonic() - start
+        stats["memo_entries"] = len(dominance)
+        stats["unresolved_lower_bound"] = unresolved
+        ordered = sorted(winners.values())
+        results = [dict(score=score, assignment=witness, lower_bound=min(score, unresolved),
+                        exact=score <= unresolved, stats=stats)
+                   for score, _, witness in ordered]
+        if len(results) < wanted:
+            results.append(dict(score=None, assignment=None, lower_bound=unresolved,
+                                exact=unresolved == INF, stats=stats))
+        return results
+
+    if any(not labels for labels in domains.values()):
+        return report(INF)
+    if set(ordinary) != set(domains) or any(ordinary[n] not in v for n, v in domains.items()):
+        raise ValueError("The default layout must belong to the ranked domain")
+    fixed = {node: labels[0] for node, labels in domains.items() if len(labels) == 1}
+    variables = {node: labels for node, labels in domains.items() if node not in fixed}
+    order, touched, _, frontiers, components = _scope_schedule(variables, scopes)
+    signature_order = [node for node in order if node in signature_labels]
+    ordinary_signature = tuple(signature_labels[node][ordinary[node]] for node in signature_order)
+    signature_end = max((i + 1 for i, node in enumerate(order) if node in signature_labels), default=0)
+    stats.update(components=components, fixed_variables=len(fixed), search_variables=len(variables),
+                 max_frontier=max(map(len, frontiers)))
+    if not signature_order:
+        return report(INF)
+
+    def time_exhausted():
+        if deadline is not None and monotonic() >= deadline:
+            stats["cutoff"] = "time_limit"
+            return True
+        return False
+
+    serial = 0
+
+    def offer(key, score, assignment):
+        nonlocal serial, cutoff
+        if key == ordinary_signature or score >= cutoff:
+            return
+        prior = winners.get(key)
+        if prior is not None and prior[0] <= score:
+            return
+        serial += 1
+        winners[key] = score, serial, assignment.copy()
+        if len(winners) > wanted:
+            del winners[max(winners, key=winners.__getitem__)]
+        if len(winners) == wanted:
+            cutoff = max(item[0] for item in winners.values())
+
+    evaluators = tuple(_cached_lower(term, scope, stats) for term, scope in
+                       zip((*factors, *constraints), scopes))
+    limits = (INF,) * len(factors) + tuple(_decimal(rule.limit) for rule in constraints)
+    assignment = dict(fixed)
+    values = [evaluate(assignment) for evaluate in evaluators]
+    if any(value == INF or value > limit for value, limit in zip(values, limits)):
+        return report(INF)
+    root_bound = _sum(values[:len(factors)])
+
+    for candidate in warm_starts:
+        if time_exhausted():
+            return report(root_bound)
+        if candidate is None or set(candidate) != set(domains) or any(
+                candidate[node] not in labels for node, labels in domains.items()):
+            continue
+        key = tuple(signature_labels[node][candidate[node]] for node in signature_order)
+        if key == ordinary_signature:
+            continue
+        stats["warm_starts_evaluated"] += 1
+        checks = zip((evaluate(candidate) for evaluate in evaluators[len(factors):]), limits[len(factors):])
+        if any(value == INF or value > limit for value, limit in checks):
+            continue
+        offer(key, _sum(evaluate(candidate) for evaluate in evaluators[:len(factors)]), candidate)
+
+    # Each completed factor stays in the aggregate bound at its exact cost.
+    # At a fixed depth and frontier, all unclosed factors see the same inputs.
+    # Only collapse prefixes in the same physical class, since different
+    # classes may both belong to the requested top ranks.
+    def search(depth, bound, prefix):
+        if bound >= cutoff:
+            stats["pruned_bound"] += 1
+            return INF
+        if depth >= signature_end and prefix == ordinary_signature:
+            return INF
+        if depth == len(order):
+            offer(prefix, bound, assignment)
+            return INF
+        if max_states is not None and stats["states"] >= max_states:
+            stats["cutoff"] = "max_states"
+            return bound
+        if time_exhausted():
+            return bound
+
+        key = depth, tuple(assignment[n] for n in frontiers[depth]), prefix
+        known = dominance.get(key)
+        if known is not None and known <= bound:
+            stats["memo_hits"] += 1
+            return INF
+        if known is not None or len(dominance) < 8192:
+            dominance[key] = bound
+
+        stats["states"] += 1
+        node = order[depth]
+        classes = signature_labels.get(node)
+        children = []
+        for label in domains[node]:
+            if time_exhausted():
+                assignment.pop(node, None)
+                return bound
+            assignment[node] = label
+            changed = []
+            deltas = [bound]
+            for i in touched[depth]:
+                value = evaluators[i](assignment)
+                if value == INF or value > limits[i]:
+                    stats["pruned_infeasible"] += 1
+                    break
+                previous = values[i]
+                if value != previous:
+                    changed.append((i, previous, value))
+                    if i < len(factors):
+                        deltas.extend((previous.copy_negate(), value))
+            else:
+                child_bound = _sum(deltas)
+                children.append((child_bound, label, changed))
+        assignment.pop(node, None)
+        children.sort(key=lambda row: row[0])
+        for index, (child_bound, label, changed) in enumerate(children):
+            if child_bound >= cutoff:
+                stats["pruned_bound"] += 1
+                break
+            if stats["cutoff"] is not None or time_exhausted():
+                return child_bound
+            assignment[node] = label
+            for i, _, value in changed:
+                values[i] = value
+            child_prefix = prefix if classes is None else (*prefix, classes[label])
+            unresolved = search(depth + 1, child_bound, child_prefix)
+            for i, previous, _ in changed:
+                values[i] = previous
+            del assignment[node]
+            if stats["cutoff"] is not None:
+                # Earlier children are finished; this child's unfinished
+                # frontier can be higher than a sibling's initial estimate.
+                sibling_bound = children[index + 1][0] if index + 1 < len(children) else INF
+                return max(bound, min(unresolved, sibling_bound))
+        return INF
+
+    return report(search(0, root_bound, ()))

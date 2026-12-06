@@ -1,5 +1,6 @@
 #include "Utility.h"
 #include "AsyncUtility.h"
+#include "Analysis/MemoryAccess.h"
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "TritonHCUGPUToLLVM/GCNAsmFormat.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
@@ -524,51 +525,16 @@ unsigned getContiguity(Value ptr, ModuleAxisInfoAnalysis &axisAnalysisPass) {
 
 unsigned getContiguity(Value ptr, Value offset,
                        ModuleAxisInfoAnalysis &axisAnalysisPass) {
-
-  Type type = getPointerTypeWithShape(ptr, offset);
-  RankedTensorType tensorTy = cast<RankedTensorType>(type);
-
-  // To compute the contiguity of the scalar/warp-uniform ptr and offset pair we
-  // need to look at the contiguity of the offsets and the alignment of the ptr
-  auto elemNumBits = triton::getPointeeBitWidth(tensorTy);
-  auto contiguity = axisAnalysisPass.getContiguity(offset, elemNumBits);
-
-  // To get the alignment of the scalar ptr we need to look at the divisibility
-  auto *axisInfo = axisAnalysisPass.getAxisInfo(ptr);
-  auto maxMultipleBytes = axisInfo->getDivisibility(0);
-  auto elemNumBytes = std::max<unsigned>(elemNumBits / 8, 1);
-  auto align = std::max<unsigned>(maxMultipleBytes / elemNumBytes, 1);
-
-  // FIXME (Alex): this should not be needed anymore because it's done inside
-  // getContiguity, but we have an order issues with LL, so we keep this
-  // until the LL order issue is fixed
-  auto linearLayout = triton::gpu::toLinearLayout(tensorTy);
-  auto llAttr =
-      triton::gpu::LinearEncodingAttr::get(tensorTy.getContext(), linearLayout);
-  auto order = triton::gpu::getOrder(tensorTy);
-  auto contigPerThread = llAttr.getContigPerThread();
-  assert(order[0] < contigPerThread.size() &&
-         "Unexpected contigPerThread size");
-  contiguity = std::min(contiguity, contigPerThread[order[0]]);
-
-  // Final contiguity is a min of the offset contiguity and pointer alignment
-  return std::min(align, contiguity);
+  return triton::HCU::getBufferMemoryContiguity(ptr, offset, axisAnalysisPass);
 }
 
 unsigned getVectorSize(Value ptr, ModuleAxisInfoAnalysis &axisAnalysisPass) {
-  auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
-  if (!tensorTy)
-    return 1;
-  auto contiguity = getContiguity(ptr, axisAnalysisPass);
-  auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
-  return std::min<unsigned>(128 / pointeeBitWidth, contiguity);
+  return triton::HCU::getPlainMemoryVectorSize(ptr, axisAnalysisPass);
 }
 
 unsigned getVectorSize(Value ptr, Value offset,
                        ModuleAxisInfoAnalysis &axisAnalysisPass) {
-  auto contiguity = getContiguity(ptr, offset, axisAnalysisPass);
-  auto pointeeBitWidth = triton::getPointeeBitWidth(ptr.getType());
-  return std::min<unsigned>(128 / pointeeBitWidth, contiguity);
+  return triton::HCU::getBufferMemoryVectorSize(ptr, offset, axisAnalysisPass);
 }
 
 Type scaleDotElemTypeToMLIRType(MLIRContext *ctx, triton::ScaleDotElemType t) {
@@ -665,46 +631,6 @@ bool isUsedByDotScaledOp(Operation *op) {
         return isa<triton::DotScaledOp, triton::hcugpu::UpcastMXFPOp>(
             operation);
       });
-}
-
-bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
-  auto isInSameRegion = [&dotOp](Operation *op) {
-    return op->getParentRegion() == dotOp->getParentRegion();
-  };
-  ForwardSliceOptions fwdOpt;
-  fwdOpt.filter = isInSameRegion;
-  SetVector<mlir::Operation *> fwdSlices;
-  getForwardSlice(dotOp, &fwdSlices, fwdOpt);
-  for (Operation *op : fwdSlices) {
-    if (auto dOp = dyn_cast<tt::DotOpInterface>(op)) {
-      assert(dOp != dotOp);
-      Operation *dotOperand = (opIdx == 0) ? dOp.getA().getDefiningOp()
-                                           : dOp.getB().getDefiningOp();
-      if (dotOperand && fwdSlices.contains(dotOperand)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-bool isChainDotTail(tt::DotOpInterface dotOp) {
-  auto isInSameRegion = [&dotOp](Operation *op) {
-    return op->getParentRegion() == dotOp->getParentRegion();
-  };
-  BackwardSliceOptions bwdOpt;
-  bwdOpt.omitBlockArguments = true;
-  bwdOpt.filter = isInSameRegion;
-  SetVector<Operation *> bwdSlices;
-  Operation *opA = dotOp.getA().getDefiningOp();
-  if (!opA)
-    return false;
-  (void)getBackwardSlice(opA, &bwdSlices, bwdOpt);
-  if (llvm::find_if(bwdSlices, [](Operation *op) {
-        return isa<tt::DotOpInterface>(op);
-      }) != bwdSlices.end())
-    return true;
-  return false;
 }
 
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,

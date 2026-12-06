@@ -339,6 +339,12 @@ if(TRITON_BUILD_PYTHON_MODULE)
                   ${PYTHON_SRC_PATH}/llvm.cc
                   ${PYTHON_SRC_PATH}/specialize.cc)
 
+  # A HCU Python runtime uses the port probe even when only the extension
+  # target is built (for example in an incremental developer install).
+  if(TARGET package-hcu-wave-probe)
+    add_dependencies(triton package-hcu-wave-probe)
+  endif()
+
   # Link triton with its dependencies
   target_link_libraries(triton PUBLIC ${TRITON_LIBRARIES})  # flagtree: PUBLIC
   flagtree_configure_backend_triton_target(triton)

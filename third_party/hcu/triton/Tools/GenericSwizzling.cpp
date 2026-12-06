@@ -293,8 +293,10 @@ int bankConflictsMemDesc(const LinearLayout &reg, const LinearLayout &smem,
   regNoBroadcast = permutation.apply(regNoBroadcast);
 
   int32_t vecSize = elemsPerVec;
-  int32_t bankSize =
-      std::min(32 * 32 / (vecSize * bitwidth), smem.getTotalInDimSize());
+  // Bank indices count vectors. A small descriptor may contain fewer
+  // vectors than one bank segment even though it has enough scalar elements.
+  int32_t bankSize = std::min(32 * 32 / (vecSize * bitwidth),
+                              smem.getTotalInDimSize() / vecSize);
   int32_t segmentSize = smem.getTotalInDimSize() / (bankSize * vecSize);
   SmallVector<std::pair<StringAttr, int32_t>> newInDims = {
       {S("vector"), vecSize},

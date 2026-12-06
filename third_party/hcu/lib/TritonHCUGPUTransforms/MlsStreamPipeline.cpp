@@ -1,4 +1,5 @@
 #include "TritonHCUGPUTransforms/Passes.h"
+#include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
@@ -61,7 +62,7 @@ Operation *streamPredication(RewriterBase &rewriter, Operation *op,
     return op;
   }
 
-  return tt::wrapInMaskOp(rewriter, op, pred);
+  return tt::HCU::predicateBufferOrWrapInMask(rewriter, op, pred);
 }
 
 //===----------------------------------------------------------------------===//
