@@ -68,11 +68,17 @@ def _descriptor_fields(value, block_shape=None):
 
 
 def _tensor(value, *, include_allocation=True):
-    if not all(hasattr(value, name) for name in ('shape', 'stride', 'element_size')):
-        return None
-    shape = [int(x) for x in value.shape]
-    strides = [int(x) for x in value.stride()]
-    size = int(value.element_size())
+    try:
+        shape = getattr(value, 'shape', None)
+        stride = getattr(value, 'stride', None)
+        element_size = getattr(value, 'element_size', None)
+        if shape is None or not callable(stride) or not callable(element_size):
+            return None
+        shape = [int(x) for x in shape]
+        strides = [int(x) for x in stride()]
+        size = int(element_size())
+    except (AttributeError, OverflowError, RuntimeError, TypeError, ValueError) as error:
+        raise ValueError('invalid tensor metadata in model execution context') from error
     if len(shape) != len(strides) or len(shape) > 32 or size not in (1, 2, 4, 8, 16):
         raise ValueError('invalid tensor metadata in model execution context')
     if any(x < 0 or x > MAX_EXACT for x in shape + strides):

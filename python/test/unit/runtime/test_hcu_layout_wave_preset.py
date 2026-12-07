@@ -152,3 +152,21 @@ def test_rebinding_wave_preserves_the_original_width(report, expected):
 
     assert rebind_compiled_kernel(kernel, (128,), (4096,), backend) is not None
     assert calls == [expected]
+
+
+def test_wave_accepts_a_pointer_without_callable_tensor_metadata():
+    from types import SimpleNamespace
+
+    from triton.runtime._layout_model_context import bind_context, parse_context
+
+    pointer = SimpleNamespace(dtype="float32", data_ptr=lambda: 4096,
+                              shape=(64,), stride=(1,), element_size=lambda: 4)
+    arguments = {"x": pointer}
+    specialization = (("*fp32", "DS"),)
+    context = bind_context(arguments, specialization, (1,))
+    assert parse_context(context)["arguments"][0]["tensor"] is None
+
+    # Invalid optional tensor metadata must take the JIT's ValueError fallback.
+    pointer.stride = lambda: None
+    with pytest.raises(ValueError, match="invalid tensor metadata"):
+        bind_context(arguments, specialization, (1,))
