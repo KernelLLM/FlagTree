@@ -333,6 +333,11 @@ def rebind_compiled_kernel(kernel, grid, args, backend=None):
                for field in fields(type(backend.parse_options({})))
                if hasattr(kernel.metadata, field.name) and
                field.name not in ('layout_execution_context', 'layout_workload_context', 'layout_storage_context')}
+    report = getattr(kernel.metadata, 'layout_analytic_search', None)
+    if report and 'wave_generation' in report and 'initial_num_warps' in report:
+        # Metadata num_warps describes the selected executable. Recompilation
+        # must start from the original width to preserve its ordinary baseline.
+        options['num_warps'] = report['initial_num_warps']
     arguments = dict(zip(source.fn.arg_names, args))
     for name, value in options.items():
         if name in arguments and arguments[name] != value:

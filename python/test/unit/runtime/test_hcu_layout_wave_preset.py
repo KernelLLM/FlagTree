@@ -114,3 +114,41 @@ def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
         backend.bind_layout_num_warps(options | {"layout_wave_k": True})
     with pytest.raises(ValueError, match="layout_wave_x"):
         backend.bind_layout_num_warps(options | {"layout_wave_k": 1, "layout_wave_x": 0})
+
+
+@pytest.mark.parametrize("report, expected", [
+    ({"wave_generation": {}, "initial_num_warps": 4}, 4),
+    ({"wave_generation": {}, "deployed_num_warps": 8}, 8),
+    (None, 8),
+])
+def test_rebinding_wave_preserves_the_original_width(report, expected):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from triton.runtime._layout_model_context import bind_context, rebind_compiled_kernel
+
+    @dataclass
+    class Options:
+        num_warps: int = 4
+
+    def bind(n, grid):
+        return bind_context({"n": n}, (("i32", None),), grid)
+
+    calls = []
+
+    def run(n, num_warps, *, grid, warmup):
+        assert warmup
+        calls.append(num_warps)
+        return SimpleNamespace(metadata=SimpleNamespace(layout_execution_context=bind(n, grid)),
+                               _layout_rebind_backend_hash="wave")
+
+    metadata = SimpleNamespace(layout_execution_context=bind(4096, (64,)), num_warps=8)
+    if report is not None:
+        metadata.layout_analytic_search = report
+    kernel = SimpleNamespace(metadata=metadata, _layout_rebind_backend_hash="wave",
+                             src=SimpleNamespace(fn=SimpleNamespace(arg_names=["n"], run=run)))
+    backend = SimpleNamespace(parse_options=lambda _: Options(), hash=lambda: "wave",
+                              uses_default_layout=lambda _: True)
+
+    assert rebind_compiled_kernel(kernel, (128,), (4096,), backend) is not None
+    assert calls == [expected]
