@@ -1,5 +1,6 @@
 """One event-calendar objective for live search and frozen TTGIR replay."""
 
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -16,6 +17,7 @@ UNIFIED_SCORE_PROJECTION_VERSION = "tle-select-encodings-before-rlc-v1"
 MINIMUM_SPEEDUP = 1.10
 CROSS_W_REVIEW_MARGIN = 0.02
 UNVALIDATED_SCAN_SERVICES = "decomposed-scan-services-unvalidated"
+THROUGHPUT_ADVANTAGE_UNSUPPORTED = "valu-throughput-bound-advantage-below-minimum"
 DEFAULT_TASK_BUDGET = 1_000_000
 MAX_UNIFIED_TASK_BUDGET = 1_500_000
 TASK_BUDGET_ENV = "FLAGTREE_EARLY_ANALYTIC_UNIFIED_TASK_BUDGET"
@@ -69,9 +71,11 @@ class UnifiedEvaluator:
         hardware = profile.get("hardware_profile", {})
         cus = hardware.get("resources", {}).get("compute_units", {}).get("value", 0)
         self.partitions = profile.get("compute_partitioning", {}).get("count", 0)
-        self.partition_saturated_single_cta = (hardware.get("target") == "gfx936" and
-                                               options.arch == "gfx936" and hardware.get("wave_size") == 64 and
-                                               self.partitions > 0 and 0 < math.prod(grid) <= cus)
+        self.has_partition_issue_bounds = (
+            hardware.get("target") == options.arch == "gfx936" and
+            hardware.get("wave_size") == 64 and self.partitions > 0)
+        self.partition_saturated_single_cta = (
+            self.has_partition_issue_bounds and 0 < math.prod(grid) <= cus)
         self.cache = {}
 
     def evaluate(self, module_loader, fingerprint, nominal=None, *, limits=()):
@@ -111,6 +115,7 @@ class UnifiedEvaluator:
                                   service_tasks=raw.get("service_task_count"),
                                   critical_path_ns=raw.get("critical_path_lower_bound_ns"),
                                   resource_demand_ns=raw.get("resource_demand_lower_bound_ns"),
+                                  valu_partition_demand_ns=valu_partition_demand(raw),
                                   coverage=raw.get("semantic_coverage"),
                                   shared_buffer_read=raw.get("shared_buffer_read"))
                 if "calendar_demand_pruned" in raw:
@@ -183,6 +188,30 @@ def calendar_service_conflict(reference, alternative):
     return True
 
 
+def valu_partition_demand(report):
+    """Return the capacity bound of the busiest modeled VALU partition."""
+    return max((item["demand_lower_bound_ns"] for item in report.get("resource_demands", ())
+                if item["resource"].startswith("cu") and ":partition" in item["resource"]
+                and item["resource"].endswith(":valu")), default=None)
+
+
+def throughput_bound_speedup(reference, alternative):
+    """Corroborate calendar gains when partition issue can limit throughput."""
+    reference_path, reference_demand = (reference.get(k) for k in ("critical_path_ns", "resource_demand_ns"))
+    alternative_path, alternative_demand = (alternative.get(k) for k in ("critical_path_ns", "resource_demand_ns"))
+    reference_valu = reference.get("valu_partition_demand_ns")
+    bounds = (reference_path, reference_demand, reference_valu, alternative_path, alternative_demand)
+    if any(value is None or not math.isfinite(value) or value <= 0 for value in bounds):
+        return None
+    # A VALU bound within the admission margin of the total service bound can
+    # limit the proposed gain. A distant VALU bound permits latency-hiding gains
+    # even when the global bandwidth bound stays unchanged.
+    if reference_path > reference_demand or reference_valu * MINIMUM_SPEEDUP < reference_demand:
+        return None
+    # Reducing one service can expose a different resource or dependency as the bottleneck.
+    return reference_demand / max(alternative_path, alternative_demand)
+
+
 def freeze_pool(rows, initial_warps, evaluator):
     """Freeze calendar order and admissible layouts before any backend lowering."""
     baseline = next((r for r in rows if (r["num_warps"], r["trial"]) == (initial_warps, 0)), None)
@@ -194,6 +223,7 @@ def freeze_pool(rows, initial_warps, evaluator):
     qualified = []
     admission = []
     reason = "compiler-default-missing-comparable-score"
+    check_throughput = evaluator.has_partition_issue_bounds and initial_warps >= evaluator.partitions
     if any(row is baseline for row in ranking):
         reason = "compiler-default-best-or-tied" if ranking[0] is baseline else "candidate-advantage-uncertain"
         for candidate in ranking:
@@ -216,6 +246,12 @@ def freeze_pool(rows, initial_warps, evaluator):
                               candidate["num_warps"] > initial_warps)
             support = ([independent_service_speedup(before, after) for before, after in comparisons]
                        if check_services else [])
+            # When the default already addresses every partition and VALU issue
+            # can limit throughput, require a service-envelope gain. Evaluate same-width
+            # alternatives too, since one can become the next choice after rejecting
+            # a width change with the same unsupported gain.
+            throughput = ([throughput_bound_speedup(before, after) for before, after in comparisons]
+                          if check_throughput else [])
             denied = None
             # A complete calendar can still depend on a scan decomposition
             # whose services were priced but never validated for comparisons.
@@ -225,20 +261,23 @@ def freeze_pool(rows, initial_warps, evaluator):
                 denied = "candidate-advantage-below-minimum"
             elif any(calendar_service_conflict(before, after) for before, after in comparisons):
                 denied = "calendar-advantage-conflicts-with-service-bounds"
+            elif any(value is not None and value <= MINIMUM_SPEEDUP for value in throughput):
+                denied = THROUGHPUT_ADVANTAGE_UNSUPPORTED
             elif any(value <= MINIMUM_SPEEDUP for value in support):
                 denied = "single-cta-service-advantage-below-minimum"
             if denied is not None:
                 if reason != UNVALIDATED_SCAN_SERVICES and (
                         denied == UNVALIDATED_SCAN_SERVICES or reason not in {
                             "single-cta-service-advantage-below-minimum",
-                            "calendar-advantage-conflicts-with-service-bounds"}):
+                            "calendar-advantage-conflicts-with-service-bounds",
+                            THROUGHPUT_ADVANTAGE_UNSUPPORTED}):
                     reason = denied
             else:
                 qualified.append(candidate)
             admission.append(dict(num_warps=candidate["num_warps"], trial=candidate["trial"],
                                   calendar_speedups=ratios, supported_service_speedups=[
                                       value if value != float("inf") else None for value in support],
-                                  rejection=denied))
+                                  throughput_bound_speedups=throughput, rejection=denied))
     order = [{k: row[k] for k in ("num_warps", "trial", "input_sha256", "materialized_input_sha256")}
              | {"predicted_ns": row["scenarios"][0]["predicted_ns"]} for row in ranking]
     return dict(unified_model="ttgir-event-calendar-v1", unified_rows=rows,
@@ -444,8 +483,16 @@ def review_cross_w(event_report, options, grid, native, fixed_sha, load_ordinary
     return None, evidence
 
 
+@dataclass(frozen=True)
+class FrozenSeedProjection:
+    raw_sha256: str
+    fixed_program_sha256: str
+    trial: dict
+    trace: Path
+
+
 def score_frozen_branch(native, parse_module, candidates, trace, options, grid, fixed_sha, address_options,
-                        *, defer_calendar=False):
+                        *, defer_calendar=False, frozen_seed_projection=None):
     """Project the sealed physical candidates one at a time with the unified native ABI."""
     trace.mkdir()
     projection = dict(address_options)
@@ -454,12 +501,24 @@ def score_frozen_branch(native, parse_module, candidates, trace, options, grid, 
     if options.layout_analytic_thread_locality:
         projection["project_thread_locality"] = True
     trials = []
+    reused_seed = False
     for index, (path, expected_sha) in enumerate(candidates):
         contents = path.read_bytes()
         if hashlib.sha256(contents).hexdigest() != expected_sha:
             raise ValueError("frozen raw TTGIR does not match its manifest")
         raw_path = trace / f"candidate-{index}.ttgir"
         raw_path.write_bytes(contents)
+        if (index == 0 and defer_calendar and frozen_seed_projection is not None
+                and frozen_seed_projection.fixed_program_sha256 == fixed_sha
+                and frozen_seed_projection.raw_sha256 == expected_sha):
+            trial = frozen_seed_projection.trial
+            projected_sha = trial.get("scored_input_sha256")
+            if projected_sha and projected_sha != trial["materialized_input_sha256"]:
+                projected = frozen_seed_projection.trace / "scored-candidate-0.ttgir"
+                (trace / "scored-candidate-0.ttgir").write_bytes(projected.read_bytes())
+            trials.append(trial.copy())
+            reused_seed = True
+            continue
         module = parse_module(raw_path)
         if not module.verify() or module.get_int_attr("ttg.num-warps") != options.num_warps:
             raise ValueError("frozen raw TTGIR has an invalid width or module")
@@ -480,12 +539,16 @@ def score_frozen_branch(native, parse_module, candidates, trace, options, grid, 
         if projected_sha and projected_sha != canonical_sha:
             (work / "scored-candidate-0.ttgir").replace(trace / f"scored-candidate-{index}.ttgir")
         trials.append(trial | {"trial": index})
-    return dict(fixed_program_sha256=fixed_sha, scoring_projection=UNIFIED_SCORE_PROJECTION_VERSION,
-                backend_lowering_calls=0, ir_committed=False, trials=trials, trials_consumed=len(trials))
+    report = dict(fixed_program_sha256=fixed_sha, scoring_projection=UNIFIED_SCORE_PROJECTION_VERSION,
+                  backend_lowering_calls=0, ir_committed=False, trials=trials, trials_consumed=len(trials))
+    if reused_seed:
+        report["preselection_projection_reused"] = True
+    return report
 
 
 def score_search_pool(branches, root, parse_module, options, grid, native, fixed_sha,
-                      *, deployment_only=False):
+                      *, deployment_only=False, calendar_executor=None, parse_calendar_module=None,
+                      frozen_seed_scores=()):
     evaluator = UnifiedEvaluator(native, options, grid)
     rows = []
     pending = []
@@ -511,13 +574,46 @@ def score_search_pool(branches, root, parse_module, options, grid, native, fixed
                 pending.append((row, None if candidate.get("event_score_deferred") else candidate["score"]))
             rows.append(row)
 
-    def evaluate(row, nominal, **arguments):
+    ordinary_rows = {row["num_warps"]: row for row in rows if row["trial"] == 0}
+    exact_seed_scores = {}
+    seeded = set()
+    for seed in frozen_seed_scores:
+        ordinary = ordinary_rows.get(seed["num_warps"])
+        if (ordinary is None or not seed["input_sha256"]
+                or any(seed[key] != ordinary[key] for key in ("input_sha256", "materialized_input_sha256"))):
+            continue
+        for scenario in seed["scenarios"]:
+            key = (seed["input_sha256"], scenario["profile_sha256"])
+            if seed.get("deferred_only"):
+                if (deployment_only and scenario["task_budget"] == evaluator.task_budget
+                        and "calendar_demand_pruned" not in scenario):
+                    exact_seed_scores[key] = scenario
+            elif scenario["predicted_ns"] is not None and not scenario["failure"]:
+                evaluator.cache[key] = scenario
+                seeded.add(key)
+
+    def evaluate(row, nominal, *, parse=parse_module, limits=()):
+        if exact_seed_scores:
+            for index, (_, profile_sha, _) in enumerate(evaluator.profiles):
+                key = (row["input_sha256"], profile_sha)
+                scenario = exact_seed_scores.get(key)
+                if scenario is None or key in evaluator.cache:
+                    continue
+                # An exact score within the cutoff cannot be pruned by the
+                # calendar's lower bound. Larger times and failures may give
+                # a different receipt when a cutoff is applied.
+                predicted = scenario["predicted_ns"]
+                if limits and not (predicted is not None and predicted <= limits[index]):
+                    continue
+                evaluator.cache[key] = scenario
+                seeded.add(key)
         row["scenarios"] = evaluator.evaluate(
-            lambda: load_candidate(root, row, parse_module, scored=True), row["input_sha256"], nominal,
-            **arguments)
+            lambda: load_candidate(root, row, parse, scored=True), row["input_sha256"], nominal,
+            limits=limits)
         if nominal is None and row["scenarios"]:
             row["failure"] = row["scenarios"][0]["failure"]
 
+    parallel_projections = 0
     if deployment_only:
         # An event winner always needs a scored compiler default in each
         # scenario. The other comparison policies consume the projected pool
@@ -533,23 +629,48 @@ def score_search_pool(branches, root, parse_module, options, grid, native, fixed
             limits = tuple(math.nextafter(case["predicted_ns"] / MINIMUM_SPEEDUP, math.inf)
                            for case in baseline["scenarios"])
             has_distinct_score = False
+            deferred = {}
             for row, nominal in pending:
                 if row is baseline:
                     continue
                 # Keep one exact distinct comparison when available, because
                 # the resource fallback depends on whether one exists.
-                if has_distinct_score:
+                if has_distinct_score and calendar_executor is not None:
+                    deferred.setdefault(row["input_sha256"], []).append((row, nominal))
+                elif has_distinct_score:
                     evaluate(row, nominal, limits=limits)
                 else:
                     evaluate(row, nominal)
                     has_distinct_score = (
                         row["materialized_input_sha256"] != baseline["materialized_input_sha256"]
                         and all(case["predicted_ns"] is not None for case in row["scenarios"]))
+            if deferred:
+                # The default and first comparable candidate fix the same
+                # cutoff as the serial path. Each projection then owns its
+                # cache keys and is scored in an isolated MLIR context.
+                futures = [
+                    (work, calendar_executor.submit(evaluate, *work[0], parse=parse_calendar_module, limits=limits))
+                    for work in deferred.values()
+                ]
+                parallel_projections = len(futures)
+                for work, future in futures:
+                    future.result()
+                    first = work[0][0]
+                    for row, nominal in work[1:]:
+                        row["scenarios"] = first["scenarios"]
+                        if nominal is None and row["scenarios"]:
+                            row["failure"] = row["scenarios"][0]["failure"]
     else:
         comparable = True
         for row, nominal in pending:
             evaluate(row, nominal)
     report = freeze_pool(rows, options.num_warps, evaluator)
+    if parallel_projections:
+        report["parallel_calendar_projections"] = parallel_projections
+    if seeded:
+        consumed = {(row["input_sha256"], scenario["profile_sha256"])
+                    for row in rows for scenario in row["scenarios"]}
+        report["preselection_scores_reused"] = len(seeded & consumed)
     if not comparable:
         report["event_calendar_candidates_skipped"] = len(pending) - int(default is not None)
     report["unified_task_budget"] = evaluator.task_budget

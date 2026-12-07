@@ -101,7 +101,7 @@ def coherent_retiled(model, label_order=False):
                            lower_bound=None, stats={}, family=family)
 
 
-def candidate_portfolio(model, ranked, limit, propagated=(), reserve_order=False):
+def candidate_portfolio(model, ranked, limit, propagated=(), reserve_order=False, *, paired_memory_tiles=False):
     """Always retain the leading price solution and cover physical variations."""
     from producer_coherent import FoldOnlyVariations
 
@@ -109,7 +109,8 @@ def candidate_portfolio(model, ranked, limit, propagated=(), reserve_order=False
     ordinary = model.ordinary
     candidates = {}
     baseline = variations.signature(ordinary)
-    for row in (*ranked, *coherent_retiled(model, reserve_order), *propagated):
+    coherent = list(coherent_retiled(model, reserve_order))
+    for row in (*ranked, *coherent, *propagated):
         sig = variations.signature(row["assignment"])
         if sig != baseline and (sig not in candidates or row["score"] < candidates[sig]["score"]):
             candidates[sig] = row
@@ -148,11 +149,43 @@ def candidate_portfolio(model, ranked, limit, propagated=(), reserve_order=False
         new = features_by_id[id(row)] - seen
         return sum(weights.get(model.native["ops"][feature[0]]["op"], 1) for feature in new)
 
-    while remaining and len(head) < limit:
-        row = max(remaining, key=lambda item: (
-            novelty(item), not families[item.get("family", "price-ranked")], -item["score"]))
+    def memory_geometry(row):
+        if row.get("family") != "coherent-retile":
+            return None
+        assignment = row["assignment"]
+        tiles = [(node, blocked(assignment[node])) for node in focus
+                 if assignment[node] != ordinary[node]
+                 and model.native["ops"][node]["op"] in {"tt.load", "tt.store", "tt.atomic_rmw", "tt.atomic_cas"}]
+        if not tiles or any(layout is None for _, layout in tiles):
+            return None
+        # Pair per-thread tiles only when the memory sites, lane ownership,
+        # and axis order match. Keep the other layout families in the pool.
+        return (tuple((node, layout[1:]) for node, layout in tiles),
+                tuple(layout[0] for _, layout in tiles))
+
+    def include(row):
         remaining.remove(row)
         head.append(row)
         seen.update(features_by_id[id(row)])
         families[row.get("family", "price-ranked")] += 1
-    return head
+
+    while remaining and len(head) < limit:
+        row = max(remaining, key=lambda item: (
+            novelty(item), not families[item.get("family", "price-ranked")], -item["score"]))
+        include(row)
+        if paired_memory_tiles and len(head) == 3 and len(head) < limit:
+            geometry = memory_geometry(row)
+            if geometry is not None:
+                peers = [item for item in remaining if (peer := memory_geometry(item)) is not None
+                         and peer[0] == geometry[0] and peer[1] != geometry[1]]
+                if peers:
+                    include(min(peers, key=lambda item: item["score"]))
+    from wave_policy import register_reduction_pool_enabled
+    if paired_memory_tiles and len(head) >= 4 and register_reduction_pool_enabled():
+        from register_reduction import representative
+        alternate = representative(model, coherent)
+        if alternate is not None:
+            signature = variations.signature(alternate["assignment"])
+            if all(variations.signature(row["assignment"]) != signature for row in head[:4]):
+                head = [*head[:3], alternate, *[row for row in head[3:] if variations.signature(row["assignment"]) != signature]]
+    return head[:limit]

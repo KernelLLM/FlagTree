@@ -32,7 +32,10 @@ def probe_graph(probe, source, env):
                             capture_output=True, timeout=180)
     if result.returncode:
         raise ValueError(f"Native probe failed for {source}: {result.stderr.decode(errors='replace')}")
-    data = result.stdout
+    return decode_port_graph(result.stdout)
+
+
+def decode_port_graph(data):
     return json.loads(data, parse_float=Decimal), sha256(data).hexdigest()
 
 
@@ -41,11 +44,18 @@ def choose_domains(mixed, native, frozen, k, diverse=False, reserve_order=False)
     if diverse:
         from price_diversity import spread_labels
 
+    from wave_policy import register_reduction_pool_enabled
+    axes = {}
+    if diverse and k == 4 and register_reduction_pool_enabled():
+        from register_reduction import preserve_seed, reduction_axes
+        axes = reduction_axes(native)
     audit = {}
     for node, labels in domains.items():
         baseline = ordinary[node]
         ranked = sorted(costs[node], key=lambda label: (costs[node][label], label != baseline, label))
         seeds = spread_labels(ranked, baseline, k, reserve_order) if diverse else ranked[:k]
+        if node in axes:
+            seeds = preserve_seed(native["ops"][node], axes[node], ranked, seeds, costs[node])
         audit[node] = dict(t0=baseline, top=seeds, prices={label: costs[node][label] for label in ranked},
                            physical_labels=len(labels))
 
@@ -187,44 +197,58 @@ def freeze_width(args, width, seed, mixed, memo, prior, verify, *, tag="live", t
     source = args.data / width["early_path"]
     if digest(source) != width["early_sha256"] or seed["early_sha256"] != width["early_sha256"]:
         raise ValueError(f"Frozen t0 changed for W{w}")
-    full_env = os.environ | {"LAYOUT_MIXED_RANK_TWO_CAP": "0", "LAYOUT_BUDGET_CATALOGUE": "1"}
     normal_env = os.environ | {"LAYOUT_MIXED_RANK_TWO_CAP": "7"}
-    catalogue, full_sha = probe_graph(args.probe, source, full_env)
-    pricing = None
-    reserve_order = getattr(args, "component_order", False)
-    effective = {}
-    if args.complete_prices:
-        from pricing_completion import (apply_effective_unary, complete_conversions, complete_execution,
-                                        complete_unary, newly_editable_rank_two_prices, normalize_native,
-                                        wave_equivalent_memory_prices)
+    session_context = nullcontext()
+    if getattr(args, "reuse_native_port_inventory", False):
+        from persistent_port_probe import port_session
 
-        archive = read(args.data / width["prices"]) if width.get("prices") else None
-        catalogue = normalize_native(catalogue)
-        scales = {}
-        packet_bindings = {}
-        if reserve_order:
-            effective, scales = newly_editable_rank_two_prices(catalogue, archive)
-        if args.wave_equivalent_memory:
-            effective, packet_bindings = wave_equivalent_memory_prices(catalogue, archive, effective)
-        if effective:
-            catalogue = apply_effective_unary(catalogue, effective)
-        frozen, unary = complete_unary(catalogue, archive, rank_two_order=reserve_order)
-        pricing = {"unary": unary}
-        if reserve_order:
-            pricing["rank_two_ordinary_price_bindings"] = scales
-        if args.wave_equivalent_memory:
-            pricing["wave_equivalent_memory_price_bindings"] = packet_bindings
-    else:
-        frozen = read(args.data / width["prices"])
-    diverse = getattr(args, "diverse", False)
-    keep, audit = choose_domains(mixed, catalogue, frozen, args.k, diverse, reserve_order)
-    domains_path = directory / "domains.json"
-    write(domains_path, keep)
-    write(directory / "prices.json", audit)
-    env = os.environ | {"LAYOUT_MIXED_RANK_TWO_CAP": "0", "LAYOUT_BUDGET_DOMAINS": str(domains_path)}
-    if pricing is not None:
-        env["LAYOUT_BUDGET_DOT_FACTS"] = "1"
-    graph, graph_sha = probe_graph(args.probe, source, env)
+        session_context = port_session(args.probe, source, directory, args.complete_prices)
+    with session_context as session:
+        data = session.catalogue() if session is not None else None
+        if data is None:
+            session = None
+            full_env = os.environ | {"LAYOUT_MIXED_RANK_TWO_CAP": "0", "LAYOUT_BUDGET_CATALOGUE": "1"}
+            catalogue, full_sha = probe_graph(args.probe, source, full_env)
+        else:
+            catalogue, full_sha = decode_port_graph(data)
+        pricing = None
+        reserve_order = getattr(args, "component_order", False)
+        effective = {}
+        if args.complete_prices:
+            from pricing_completion import (apply_effective_unary, complete_conversions, complete_execution,
+                                            complete_unary, newly_editable_rank_two_prices, normalize_native,
+                                            wave_equivalent_memory_prices)
+
+            archive = read(args.data / width["prices"]) if width.get("prices") else None
+            catalogue = normalize_native(catalogue)
+            scales = {}
+            packet_bindings = {}
+            if reserve_order:
+                effective, scales = newly_editable_rank_two_prices(catalogue, archive)
+            if args.wave_equivalent_memory:
+                effective, packet_bindings = wave_equivalent_memory_prices(catalogue, archive, effective)
+            if effective:
+                catalogue = apply_effective_unary(catalogue, effective)
+            frozen, unary = complete_unary(catalogue, archive, rank_two_order=reserve_order)
+            pricing = {"unary": unary}
+            if reserve_order:
+                pricing["rank_two_ordinary_price_bindings"] = scales
+            if args.wave_equivalent_memory:
+                pricing["wave_equivalent_memory_price_bindings"] = packet_bindings
+        else:
+            frozen = read(args.data / width["prices"])
+        diverse = getattr(args, "diverse", False)
+        keep, audit = choose_domains(mixed, catalogue, frozen, args.k, diverse, reserve_order)
+        domains_path = directory / "domains.json"
+        write(domains_path, keep)
+        write(directory / "prices.json", audit)
+        env = os.environ | {"LAYOUT_MIXED_RANK_TWO_CAP": "0", "LAYOUT_BUDGET_DOMAINS": str(domains_path)}
+        if pricing is not None:
+            env["LAYOUT_BUDGET_DOT_FACTS"] = "1"
+        if session is None:
+            graph, graph_sha = probe_graph(args.probe, source, env)
+        else:
+            graph, graph_sha = decode_port_graph(session.graph())
     if pricing is not None:
         graph = apply_effective_unary(normalize_native(graph), effective)
     for node, labels in keep.items():
@@ -298,7 +322,8 @@ def freeze_width(args, width, seed, mixed, memo, prior, verify, *, tag="live", t
     if diverse:
         from price_diversity import candidate_portfolio
 
-        valid = candidate_portfolio(model, valid, raw_budget * 2, additional or (), reserve_order)
+        valid = candidate_portfolio(model, valid, raw_budget * 2, additional or (), reserve_order,
+                                    paired_memory_tiles=args.k == 4 and args.x == 4)
         summary["raw_budget"] = raw_budget
         summary["additional_propagated_proposals"] = len(additional or ())
         summary["diversity_shortlist"] = len(valid)
@@ -332,6 +357,9 @@ def freeze_width(args, width, seed, mixed, memo, prior, verify, *, tag="live", t
                                          producer_coherent_seed=solution.get("producer_coherent_seed", False)))
         if diverse:
             summary["finalists"][-1]["family"] = family
+        if getattr(args, "online_checkpoint", False):
+            # Only publish candidates whose writeback and readback completed.
+            write(directory / "CHECKPOINT.json", dict(finalists=finalists, summary=summary))
     summary["seconds"] = monotonic() - args.started
     write(directory / "FINAL.json", summary)
     return finalists, summary

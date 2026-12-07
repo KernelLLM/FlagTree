@@ -20,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <iostream>
 #include <map>
 #include <numeric>
 
@@ -391,8 +392,52 @@ bool apply(ModuleOp module, ArrayRef<Node> nodes, const json::Object &selection)
 #include "unary_facts.h"
 #include "port_probe.h"
 
+static bool restrictDomains(PortInventory &inventory, StringRef file) {
+  auto source = llvm::MemoryBuffer::getFile(file);
+  if (!source) return false;
+  auto selected = json::parse((*source)->getBuffer());
+  if (!selected) {
+    llvm::errs() << selected.takeError();
+    return false;
+  }
+  auto *domains = selected->getAsObject();
+  if (!domains) return false;
+  for (auto &[op, entry] : inventory) {
+    if (!entry.variable()) continue;
+    auto *allowed = domains->getArray(entry.id);
+    if (!allowed) return false;
+    Layouts kept;
+    for (auto layout : entry.layouts) {
+      auto key = printed(Attribute(layout));
+      if (llvm::any_of(*allowed, [&](const json::Value &v) {
+            auto label = v.getAsString();
+            return label && *label == key;
+          })) kept.push_back(layout);
+    }
+    if (kept.size() != allowed->size() || kept.empty()) return false;
+    entry.layouts = std::move(kept);
+  }
+  return true;
+}
+
+static bool writePorts(StringRef file, json::Object data) {
+  std::error_code error;
+  llvm::raw_fd_ostream stream(file, error);
+  if (error) {
+    llvm::errs() << error.message() << '\n';
+    return false;
+  }
+  stream << llvm::formatv("{0:2}\n", json::Value(std::move(data)));
+  stream.flush();
+  return !stream.has_error();
+}
+
 int main(int argc, char **argv) {
-  if (argc != 2 && argc != 3) return 2;
+  const bool session = argc == 6 && StringRef(argv[2]) == "--budgeted-port-session";
+  if (!session && argc != 2 && argc != 3) return 2;
+  const bool catalogue = std::getenv("LAYOUT_BUDGET_CATALOGUE");
+  const bool dotFacts = std::getenv("LAYOUT_BUDGET_DOT_FACTS");
+  const char *domainFile = std::getenv("LAYOUT_BUDGET_DOMAINS");
   DialectRegistry registry;
   registry.insert<arith::ArithDialect, cf::ControlFlowDialect, LLVM::LLVMDialect,
                   math::MathDialect, scf::SCFDialect, tensor::TensorDialect,
@@ -408,35 +453,22 @@ int main(int argc, char **argv) {
     ordinals[op] = index;
     if (auto node = identify(op, index)) nodes.push_back(*node);
   });
-  auto inventory = portInventory(*module, nodes, ordinals);
-  if (const char *file = std::getenv("LAYOUT_BUDGET_DOMAINS")) {
-    auto source = llvm::MemoryBuffer::getFile(file);
-    if (!source) return 7;
-    auto selected = json::parse((*source)->getBuffer());
-    if (!selected) {
-      llvm::errs() << selected.takeError();
-      return 7;
-    }
-    auto *domains = selected->getAsObject();
-    if (!domains) return 7;
-    for (auto &[op, entry] : inventory) {
-      if (!entry.variable()) continue;
-      auto *allowed = domains->getArray(entry.id);
-      if (!allowed) return 7;
-      Layouts kept;
-      for (auto layout : entry.layouts) {
-        auto key = printed(Attribute(layout));
-        if (llvm::any_of(*allowed, [&](const json::Value &v) {
-              auto label = v.getAsString();
-              return label && *label == key;
-            })) kept.push_back(layout);
-      }
-      if (kept.size() != allowed->size() || kept.empty()) return 7;
-      entry.layouts = std::move(kept);
-    }
+  auto inventory = portInventory(*module, nodes, ordinals, session || catalogue || domainFile);
+  if (session) {
+    if (!writePorts(argv[3], extractPorts(*module, inventory, ordinals, true, false)))
+      return 8;
+    std::cout << "catalogue\n" << std::flush;
+    std::string command;
+    if (!std::getline(std::cin, command) || command != "graph") return 8;
+    if (!restrictDomains(inventory, argv[4])) return 7;
+    if (!writePorts(argv[5], extractPorts(*module, inventory, ordinals, false, dotFacts)))
+      return 8;
+    std::cout << "graph\n" << std::flush;
+    return 0;
   }
+  if (domainFile && !restrictDomains(inventory, domainFile)) return 7;
   if (argc == 3 && StringRef(argv[2]) == "--port-domains") {
-    auto data = extractPorts(*module, inventory, ordinals);
+    auto data = extractPorts(*module, inventory, ordinals, catalogue, dotFacts);
     llvm::outs() << llvm::formatv("{0:2}\n", json::Value(std::move(data)));
     return 0;
   }

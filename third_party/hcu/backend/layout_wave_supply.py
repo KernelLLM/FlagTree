@@ -102,6 +102,19 @@ def disappearing_shared_conversion(before, after, prefix_resources):
     return True
 
 
+def ready_wave_retention(before, after, old_warps, new_warps):
+    if not before or before.keys() != after.keys():
+        return 0.
+    retained = 1.
+    for key, (old_partitions, old_waves) in before.items():
+        new_partitions, new_waves = after[key]
+        if (new_partitions < max(1, old_partitions)
+                or not 0 < old_waves // old_warps <= new_waves // new_warps):
+            return 0.
+        retained = min(retained, new_waves / old_waves)
+    return retained
+
+
 def prove_collective_exchange(before, after, prefix, caps, groups, partitions, grid, profile,
                               minimum_nominal_speedup, *, prefix_resources=None):
     """Prove a repeated collective or observable conversion loses its LDS exchange."""
@@ -196,8 +209,27 @@ def prove_collective_exchange(before, after, prefix, caps, groups, partitions, g
                               issue_partitions=(base_partitions, new_partitions)))
     preserves_resident_waves = all(new_supply[k][1] >= max(1, s[1]) for k, s in old_supply.items())
     evidence.update(projected_residency=residency, preserves_resident_waves=preserves_resident_waves)
-    if not repeated and not preserves_resident_waves:
-        return dict(evidence, rejection="lost-projected-resident-waves")
+    if not repeated:
+        prefix_before, prefix_after = (
+            supply(record, caps, groups, partitions, align_shared_modes=True)
+            for record in prefix_resources)
+        prefix_loses_waves = any(prefix_after.get(key, (0, 0))[1] < ready
+                                 for key, (_, ready) in prefix_before.items())
+        if not preserves_resident_waves or prefix_loses_waves:
+            # Stress the proved exchange reduction by charging the full loss
+            # of available waves against both service estimates. Retain CTA
+            # and issue-partition capacity in both scoring projections.
+            retained = min(
+                ready_wave_retention(old_supply, new_supply,
+                                     before["resources"]["num_warps"], after["resources"]["num_warps"]),
+                ready_wave_retention(prefix_before, prefix_after,
+                                     prefix_resources[0]["num_warps"], prefix_resources[1]["num_warps"]),
+            )
+            adjusted = min(speedup, shared_speedup) * retained
+            evidence.update(projected_ready_wave_retention=retained, wave_adjusted_service_speedup=adjusted)
+            if adjusted <= max(MARGIN, minimum_nominal_speedup):
+                return dict(evidence, rejection="lost-projected-resident-waves")
+            evidence["accounts_for_wave_loss"] = True
     return dict(evidence, rejection=None,
                 baseline_projection_sha256=before["input_sha256"], candidate_projection_sha256=after["input_sha256"])
 
@@ -288,6 +320,7 @@ def select_wave_supply(trials, waves, footprints, initial, grid_shape, profile, 
         if increased and key not in exchange_proofs:
             gates.append("per-CTA-demand-increases")
         if (comparable_supply and key in exchange_proofs and exchange["kind"] == "disappearing-shared-conversion"
+                and not exchange.get("accounts_for_wave_loss")
                 and any(s[1] < max(1, reference_supply[k][1]) for k, s in supplies.items())):
             gates.append("lost-resident-waves")
         for dimension, policy in enumerate(methods[1:]):

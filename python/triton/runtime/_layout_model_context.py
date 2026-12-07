@@ -268,6 +268,38 @@ def validate_launch(payload, args, grid):
     _validate_launch_context(parse_context(payload), args, grid)
 
 
+def bind_storage_views(doc, args):
+    """Snapshot relative pointer views without storing raw addresses in cache keys."""
+    pointers = [row for row in doc['arguments'] if row['kind'] == 'pointer']
+    if not pointers or len(pointers) > 64:
+        return ''
+    groups = {}
+    views = []
+    for row in pointers:
+        value = _get(args, row['path'])
+        device = getattr(value, 'device', None)
+        if getattr(device, 'type', None) != 'cuda' or row['tensor'] is None:
+            return ''
+        try:
+            storage = value.untyped_storage()
+            base, address, size = storage.data_ptr(), value.data_ptr(), storage.nbytes()
+        except (AttributeError, RuntimeError, TypeError, NotImplementedError):
+            return ''
+        offset = address - base
+        tensor = row['tensor']
+        span = (1 + sum((n - 1)*s for n,s in zip(tensor['shape'], tensor['strides'])))*tensor['element_bytes']
+        if base <= 0 or not 0 <= offset < size <= BUFFER_DESCRIPTOR_BYTES or offset + span > size:
+            return ''
+        for other_device, other_base, other_size in groups:
+            if device != other_device or (base, size) == (other_base, other_size):
+                continue
+            if max(base, other_base) < min(base + size, other_base + other_size):
+                return ''
+        group = groups.setdefault((device,base,size), len(groups))
+        views.append(dict(index=row['index'], group=group, offset_bytes=offset, allocation_bytes=size))
+    return _encode(views)
+
+
 def rebind_compiled_kernel(kernel, grid, args, backend=None):
     """Specialize a host-cached kernel again when its actual workload changes.
 
@@ -282,7 +314,9 @@ def rebind_compiled_kernel(kernel, grid, args, backend=None):
     if len(args) != doc['launch_arity']:
         raise ValueError('model execution context launcher ABI mismatch')
     actual_grid = canonical_grid(list(grid))
-    if actual_grid == doc['grid'] and _matches_bindings(doc, args):
+    storage = getattr(kernel.metadata, 'layout_storage_context', '')
+    if (actual_grid == doc['grid'] and _matches_bindings(doc, args)
+            and (not storage or bind_storage_views(doc, args) == storage)):
         return None
     source = kernel.src
     if not hasattr(source, 'fn') or len(source.fn.arg_names) != len(args):
@@ -298,7 +332,7 @@ def rebind_compiled_kernel(kernel, grid, args, backend=None):
     options = {field.name: getattr(kernel.metadata, field.name)
                for field in fields(type(backend.parse_options({})))
                if hasattr(kernel.metadata, field.name) and
-               field.name not in ('layout_execution_context', 'layout_workload_context')}
+               field.name not in ('layout_execution_context', 'layout_workload_context', 'layout_storage_context')}
     arguments = dict(zip(source.fn.arg_names, args))
     for name, value in options.items():
         if name in arguments and arguments[name] != value:
@@ -314,7 +348,7 @@ def rebind_compiled_kernel(kernel, grid, args, backend=None):
     return rebound
 
 
-def guard_launcher(launcher, source, payload):
+def guard_launcher(launcher, source, payload, storage=''):
     doc = parse_context(payload)
     if not hasattr(source, 'fn') or len(source.fn.arg_names) != doc['launch_arity']:
         raise ValueError('model execution context requires matching ASTSource binding')
@@ -322,5 +356,7 @@ def guard_launcher(launcher, source, payload):
         if len(args) != 9 + doc['launch_arity']:
             raise ValueError('model execution context launcher ABI mismatch')
         _validate_launch_context(doc, args[9:], args[:3])
+        if storage and bind_storage_views(doc, args[9:]) != storage:
+            raise ValueError('model storage view mismatch')
         return launcher(*args)
     return checked

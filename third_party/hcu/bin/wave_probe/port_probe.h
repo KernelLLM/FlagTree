@@ -17,7 +17,7 @@ struct PortOperation {
 using PortInventory = llvm::MapVector<Operation *, PortOperation>;
 
 PortInventory portInventory(ModuleOp module, ArrayRef<Node> nodes,
-                            const llvm::DenseMap<Operation *, unsigned> &ordinals) {
+                            const llvm::DenseMap<Operation *, unsigned> &ordinals, bool admitPricedSubset) {
   llvm::DenseMap<Operation *, const Node *> priced;
   for (const Node &node : nodes) priced[node.op] = &node;
   tt::ModuleAxisInfoAnalysis axes(module);
@@ -54,8 +54,7 @@ PortInventory portInventory(ModuleOp module, ArrayRef<Node> nodes,
           entry.unaryFacts.emplace(key, std::move(facts));
         }
       }
-      if (rankTwo && (std::getenv("LAYOUT_BUDGET_CATALOGUE") ||
-                         std::getenv("LAYOUT_BUDGET_DOMAINS")) &&
+      if (rankTwo && admitPricedSubset &&
           entry.prices.count(entry.original)) {
         entry.status = "priced-rank-two";
         for (auto candidate : choices)
@@ -130,7 +129,7 @@ SmallVector<PortGroup> portGroups(ModuleOp module) {
 }
 
 json::Object extractPorts(ModuleOp module, const PortInventory &inventory,
-                         const llvm::DenseMap<Operation *, unsigned> &ordinals) {
+                         const llvm::DenseMap<Operation *, unsigned> &ordinals, bool catalogue, bool dotFacts) {
   auto opId = [&](Operation *op) { return nodeId(ordinals.lookup(op)); };
   llvm::DenseMap<Block *, unsigned> blockIds;
   llvm::DenseMap<Operation *, unsigned> loopIds;
@@ -198,8 +197,8 @@ json::Object extractPorts(ModuleOp module, const PortInventory &inventory,
   };
   llvm::DenseSet<std::pair<Type, Type>> emitted;
   ConversionTable conversionTable{module->getContext()};
-  auto supported = [](RankedTensorType type) {
-    if (std::getenv("LAYOUT_BUDGET_DOT_FACTS") && type.hasStaticShape() &&
+  auto supported = [dotFacts](RankedTensorType type) {
+    if (dotFacts && type.hasStaticShape() &&
         (type.getRank() == 2 || type.getRank() == 3)) {
       if (auto dot = dyn_cast_or_null<ttg::DotOperandEncodingAttr>(type.getEncoding()))
         return isa<ttg::BlockedEncodingAttr>(dot.getParent());
@@ -223,7 +222,7 @@ json::Object extractPorts(ModuleOp module, const PortInventory &inventory,
       demands.push_back(json::Object{{"op", opId(consumer)},
           {"ordinal", use.operand->getOperandNumber()}, {"port", table(to)},
           {"through", std::move(through)}});
-      if (std::getenv("LAYOUT_BUDGET_CATALOGUE")) continue;
+      if (catalogue) continue;
       for (const auto &[left, src] : from)
         for (const auto &[right, dst] : to) {
           if (src == dst || !supported(src) || !supported(dst) ||

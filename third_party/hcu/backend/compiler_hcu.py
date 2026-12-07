@@ -5,6 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass, replace
+from .layout_wave_policy import WAVE_PASSES, policy_setting
 from .layout_num_warps import bind_num_warps, search_num_warps
 from .layout_wave_supply import SUPPLY_DEPLOYMENTS
 from .layout_analytic import (SERVICE_PROFILE_MAX_BYTES, bind_analytic_options, search_analytic_layouts, unified_deployment, UNIFIED_DISABLED_OPTIONS,
@@ -53,7 +54,7 @@ _LAYOUT_MODEL_STAGE = "after-f32-dot-tc-remove-layout-conversions-before-optimiz
 
 
 def _layout_tuning_pass_kind():
-    if os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") in ("off", "wave-unified"):
+    if os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") in ("off", *WAVE_PASSES):
         # This pipeline is bound from the actual JIT launch, before cache lookup.
         # Its ordinary lowering must not enter a second experimental IR pass.
         return None
@@ -103,6 +104,7 @@ class HIPOptions:
     # Canonical JIT-bound payload. Empty keeps the experiment disabled.
     layout_workload_context: str = ""
     layout_execution_context: str = ""
+    layout_storage_context: str = ""
     layout_analytic_profile: str = ""
     layout_analytic_fallback_profile: str = ""
     layout_analytic_resource_fallback_profile: str = ""
@@ -392,6 +394,7 @@ class HIPOptions:
                                       "layout_analytic_mmac_issue_supply", "layout_analytic_loop_exchange", "layout_analytic_sector_issue_supply", "layout_analytic_wave_pair",
                                       "layout_analytic_resource_fallback_profile", "layout_analytic_r17_special_prices",
                                       "layout_analytic_read_window_review_profiles") or val) and
+                        (name != "layout_storage_context" or val) and
                         (name != "layout_analytic_unified_task_budget" or val != 1_000_000) and
                         (name not in ("layout_workload_context", "layout_execution_context", "layout_num_warps") or val)])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -403,12 +406,12 @@ class HIPBackend(BaseBackend):
     def uses_default_layout(self, options):
         selected = os.getenv("FLAGTREE_LAYOUT_TUNING_PASS")
         enabled = os.getenv("FLAGTREE_LAYOUT_TUNING")
-        wave = (selected == "wave-unified" and enabled not in ("", "0", "false")
+        wave = (selected in WAVE_PASSES and enabled not in ("", "0", "false")
                 or selected is None and enabled is None)
         return (self.target.arch == "gfx936" and (knobs.runtime.override_arch or self.target.arch) == "gfx936"
                 and wave
                 and os.getenv("FLAGTREE_NICETREE_DP", "") in ("", "0", "false")
-                and (selected == "wave-unified" or unified_deployment(options)) and options.get("num_ctas", 1) == 1
+                and (selected in WAVE_PASSES or unified_deployment(options)) and options.get("num_ctas", 1) == 1
                 and not options.get("wasp_enabled") and not options.get("layout_analytic_mmac_operand_placement")
                 and not options.get("layout_workload_context"))
 
@@ -418,6 +421,12 @@ class HIPBackend(BaseBackend):
     def uses_layout_storage_separation(self, options):
         return _layout_tuning_pass_kind() == "early-analytic" and not unified_deployment(options) and (
             read_window_option(options) or masked_vmem_option(options))
+
+    def uses_layout_storage_views(self, execution_context):
+        if policy_setting("FLAGTREE_WAVE_DUAL_PAGED_PRICE") != "1":
+            return False
+        from .layout_dual_paged_price import accepts_context
+        return accepts_context(execution_context)
 
     def bind_layout_num_warps(self, options):
         kind = _layout_tuning_pass_kind()
@@ -1379,7 +1388,43 @@ class HIPBackend(BaseBackend):
         base = f'{version}-{self.target}'
         kind = _layout_tuning_pass_kind()
         if kind is None:
-            return base + "-wave-unified-k16-x12-default-ten-trips-v11" if self.uses_default_layout({}) else base
+            if not self.uses_default_layout({}):
+                return base
+            from .layout_atomic_exchange import selected_policy as atomic_exchange_policy
+            from .layout_grid_predicate import selected_policy as grid_predicate_policy
+            from .layout_keyed_workload import selected_policy as keyed_workload_policy
+            from .layout_loop_operand_span import POLICY as operand_span_policy, enabled as operand_span_enabled
+            from .layout_masked_mean import selected_policy as masked_mean_policy
+            from .layout_matrix_pressure import selected_policy as matrix_pressure_policy
+            from .wave_generator.wave_policy import generator_config, register_reduction_pool_enabled
+
+            grouped_price = None
+            if policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE") == "1":
+                from .layout_grouped_read_price import POLICY as grouped_price
+
+            recurrence_price = None
+            if policy_setting("FLAGTREE_WAVE_DUAL_RECURRENCE_PRICE") == "1":
+                from .layout_dual_recurrence_price import POLICY as recurrence_price
+
+            dual_paged_price = None
+            if policy_setting("FLAGTREE_WAVE_DUAL_PAGED_PRICE") == "1":
+                from .layout_dual_paged_price import POLICY as paged_policy, PRICE_SHA256
+                dual_paged_price = f"{paged_policy}-{PRICE_SHA256}"
+
+            linked_matrix_price = None
+            if policy_setting("FLAGTREE_WAVE_LINKED_MATRIX_PRICE") == "1":
+                from .layout_linked_matrix_price import POLICY, data as linked_stage_data
+
+                linked_matrix_price = f"{POLICY}-{linked_stage_data()['training_sha256']}"
+
+            policies = (matrix_pressure_policy(), masked_mean_policy(), atomic_exchange_policy(),
+                        operand_span_policy if operand_span_enabled() else None, grid_predicate_policy(),
+                        keyed_workload_policy(), grouped_price, recurrence_price, dual_paged_price, linked_matrix_price)
+            generator = generator_config()
+            suffix = "".join(f"-{policy}" for policy in policies if policy)
+            if register_reduction_pool_enabled():
+                suffix += "-register-reduction-pool-v1"
+            return base + f"-wave-unified-k{generator['k']}-x{generator['x']}-late-codegen-score-only-width-v17" + suffix
         keys = ("MODE", "TRIALS", "CANDIDATES", "BEAM", "REPLAY_TRIAL", "ALGORITHM", "DP_VARIABLES", "DP_STATES", "ORACLE_SPT_CAP",
                 "SEMANTIC_FEATURES", "EXTENDED_ACCESS", "CANDIDATE_POLICY", "CANDIDATE_POOL", "NUM_WARPS")
         config = tuple((key, os.environ.get("FLAGTREE_LAYOUT_TUNING_" + key, "")) for key in keys)
@@ -1390,6 +1435,10 @@ class HIPBackend(BaseBackend):
             profile_sha = hashlib.sha256(Path(filename).read_bytes()).hexdigest() if filename else "explicit-in-options"
             payload += ("analytic-service-v1-v2-v3+structural-beam+normal-suffix-equivalence-v1",
                         profile_sha, os.environ.get("FLAGTREE_EARLY_ANALYTIC_ALLOW_ASSUMPTIONS", "0"))
+            if policy_setting("FLAGTREE_WAVE_LINKED_MATRIX_PRICE") == "1":
+                from .layout_linked_matrix_price import POLICY, data as linked_stage_data
+
+                payload += (POLICY, linked_stage_data()['training_sha256'])
         elif kind == "model":
             payload += ("absolute-model-num-warps-search+all-branch-facts+native-unified183", "hcu-current-candidate-projection-v114",
                         "native-prefix-through-first-post-slot-RLC+bounded-direct-call-expansion+symbol-dce+cse-licm-cse+exact-linearlayout-order-reuse-v25+execution-context-v1+distributed-reduce-gather-cat-v159+dot-operand-lds-lookahead-v163+declared-order-register-groups-v165+collective-primitive-pooling-v173")

@@ -781,10 +781,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         bound_args, specialization, options = binder(*args, **kwargs)
 
         model_context = None
+        storage_context = ''
         auto_layout = (getattr(backend, "uses_default_layout", lambda _: False)(options)
                        and not self.is_gluon() and grid is not None and not DistributedRtContext().is_lite_mode)
         if auto_layout or getattr(backend, "uses_layout_execution_context", lambda: False)():
-            from ._layout_model_context import bind_context
+            from ._layout_model_context import bind_context, bind_storage_views, parse_context
             if DistributedRtContext().is_lite_mode:
                 raise ValueError("model execution context does not support distributed lite launches")
             if callable(grid):
@@ -801,6 +802,13 @@ class JITFunction(JITCallable, KernelInterface[T]):
         if model_context is not None:
             options["layout_execution_context"] = model_context
             kwargs["layout_execution_context"] = model_context
+            if auto_layout and getattr(backend, "uses_layout_storage_views", lambda _: False)(model_context):
+                storage_context = bind_storage_views(parse_context(model_context), list(bound_args.values()))
+        if options.get("layout_storage_context", storage_context) != storage_context:
+            raise ValueError("model storage context must come from actual bound pointer views")
+        if storage_context:
+            options["layout_storage_context"] = storage_context
+            kwargs["layout_storage_context"] = storage_context
 
         layout_context = None
         if "layout_workload_context" in options:
@@ -856,6 +864,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 raise ValueError("layout context compiled metadata mismatch")
             if model_context is not None and getattr(kernel.metadata, "layout_execution_context", None) != model_context:
                 raise ValueError("model execution context compiled metadata mismatch")
+            if storage_context and getattr(kernel.metadata, 'layout_storage_context', '') != storage_context:
+                raise ValueError('model storage context compiled metadata mismatch')
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
             # flagtree tle distributed: Add dist_param to kernel.run
             dist_param = []

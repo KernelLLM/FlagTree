@@ -546,7 +546,8 @@ class CompiledKernel:
             self._run = guard_launcher(self._run, self.src, self.metadata.layout_workload_context)
         if getattr(self.metadata, "layout_execution_context", ""):
             from triton.runtime._layout_model_context import guard_launcher
-            self._run = guard_launcher(self._run, self.src, self.metadata.layout_execution_context)
+            self._run = guard_launcher(self._run, self.src, self.metadata.layout_execution_context,
+                                       getattr(self.metadata, 'layout_storage_context', ''))
         max_shared = max_shared_mem(device)
         # not enough shared memory to run the kernel
         if self.metadata.shared > max_shared:

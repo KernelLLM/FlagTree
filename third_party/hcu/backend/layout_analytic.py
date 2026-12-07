@@ -46,6 +46,19 @@ def digest(payload):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def fixed_program_identity(ttir, options, grid):
+    fixed_options = {
+        name: value for name, value in options.__dict__.items()
+        if name not in ("num_warps", "warp_size", "layout_num_warps",
+                        "layout_execution_context", "layout_workload_context")
+        and not name.startswith("layout_analytic_")
+    }
+    fixed = dict(schema="early-fixed-ttir-program-v1", ttir_sha256=digest(ttir),
+                 execution_context_sha256=digest(options.layout_execution_context),
+                 grid=grid, fixed_options=fixed_options)
+    return fixed, digest(json.dumps(fixed, sort_keys=True, separators=(",", ":"), default=str))
+
+
 @lru_cache(maxsize=2)
 def validate_comparison_payloads(profiles):
     for payload in profiles:
@@ -610,7 +623,8 @@ def comparison_scores(native, module, options, grid, profiles, *, default_compos
 
 def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=False,
                             validated_stages=None, structural_beam_only=False, ordinary_prefix=False, _preflight=False,
-                            frozen_candidates=None, on_frozen_scores=None):
+                            frozen_candidates=None, on_frozen_scores=None, parallel_frozen_calendar=False,
+                            frozen_seed_scores=(), frozen_seed_projections=None, frozen_normal=None):
     """Run production beam search. Experiments can stop at the ranking boundary."""
 
     from triton._C.libtriton import ir,hcu,passes
@@ -695,12 +709,7 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
     if structural_beam_only and not rank_only and not supply_policy:
         raise ValueError('structural beam experiments stop at the frozen ranking')
     ttir=str(source)
-    fixed_options={name:value for name,value in options.__dict__.items()
-        if name not in ('num_warps','warp_size','layout_num_warps','layout_execution_context','layout_workload_context')
-        and not name.startswith('layout_analytic_')}
-    fixed=dict(schema='early-fixed-ttir-program-v1',ttir_sha256=digest(ttir),
-               execution_context_sha256=context_sha,grid=grid,fixed_options=fixed_options)
-    fixed_sha=digest(json.dumps(fixed,sort_keys=True,separators=(',',':'),default=str))
+    fixed, fixed_sha = fixed_program_identity(ttir, options, grid)
     report=dict(schema='early-analytic-warp-search-v1',available=False,initial_num_warps=options.num_warps,
         profile_payload_sha256=profile_sha,fixed_program_sha256=fixed_sha,fixed_program=fixed,
         total_trial_budget=options.layout_analytic_trials,branches=[],backend_attempts=[],
@@ -722,13 +731,15 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
                       and os.environ.get("FLAGTREE_EARLY_ANALYTIC_PARALLEL_SCORING") != "1"
                       and os.environ.get("FLAGTREE_EARLY_ANALYTIC_COLLECT_PRICE_KEYS") != "1")
     parallel = os.environ.get('FLAGTREE_EARLY_ANALYTIC_PARALLEL_SCORING') == '1'
-    workers = ThreadPoolExecutor(max_workers=4) if parallel else nullcontext()
+    parallel_calendar = parallel_frozen_calendar and defer_calendar
+    workers = ThreadPoolExecutor(max_workers=4) if parallel or parallel_calendar else nullcontext()
     with tempfile.TemporaryDirectory(prefix='triton-early-analytic-') as temporary, workers as executor:
         root=Path(trace) if trace else Path(temporary)/'candidates';root.mkdir(parents=True,exist_ok=True)
         ttir_file=Path(temporary)/'fixed.ttir';ttir_file.write_text(ttir+'\n')
         branch_options = {warps: replace(options, num_warps=warps, layout_num_warps=()) for warps in choices}
         branch_metadata = {warps: dict(metadata, num_warps=warps) for warps in choices}
-        context_backend = backend_cls(GPUTarget('hip', options.arch, options.warp_size)) if parallel else None
+        context_backend = (backend_cls(GPUTarget('hip', options.arch, options.warp_size))
+                           if parallel or parallel_calendar else None)
 
         def parse_module(path, *, isolated=False):
             if isolated:
@@ -749,7 +760,8 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
                 native = score_frozen_branch(
                     hcu, lambda path: parse_module(path, isolated=parallel), frozen_candidates[warps],
                     root / f"warps-{warps}", opts, grid, fixed_sha, backend_cls._layout_address_options(opts),
-                    defer_calendar=defer_calendar)
+                    defer_calendar=defer_calendar,
+                    frozen_seed_projection=(frozen_seed_projections or {}).get(warps))
                 return row | dict(status="evaluated", report=native, analysis_seconds=time.perf_counter() - begin)
             try:
                 module = parse_module(ttir_file, isolated=parallel)
@@ -790,7 +802,7 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
             row['analysis_seconds'] = time.perf_counter() - begin
             return row
 
-        if executor is None:
+        if not parallel:
             report['branches'] = list(map(evaluate_branch, choices))
         else:
             # Launch branches with more potential wave work first. Consume
@@ -804,7 +816,10 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
 
             report.update(score_search_pool(
                 report["branches"], root, parse_module, options, grid, hcu, fixed_sha,
-                deployment_only=defer_calendar))
+                deployment_only=defer_calendar,
+                calendar_executor=executor if parallel_calendar else None,
+                parse_calendar_module=lambda path: parse_module(path, isolated=True),
+                frozen_seed_scores=frozen_seed_scores))
             if options.layout_analytic_resource_fallback_profile:
                 from .layout_unified_scoring import load_candidate, review_cross_w, score_resource_fallback
 
@@ -923,7 +938,7 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
             return llir, backend_cls.make_amdgcn(llir, metadata, options)
 
         def try_ordinary_winner(selected, load, *, selection_policy=None, scored_projection=None,
-                                read_window_packets=None):
+                                read_window_packets=None, normal_projection_sha=None):
             warps, trial = selected["num_warps"], selected["trial"]
             candidate_metadata = dict(metadata)
             candidate_options = replace(default_options, num_warps=warps)
@@ -935,11 +950,20 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
                 module = load(warps, trial)
                 if digest(module.str_nodebug()) != selected["materialized_input_sha256"]:
                     raise ValueError("frozen ordinary materialization changed")
-                module = backend_cls.make_ttgir_after_layout_slot(module, candidate_metadata, candidate_options)
+                normal = (frozen_normal(warps, trial, candidate_metadata,
+                                        compiler_default=normal_projection_sha is not None and trial == 0)
+                          if frozen_normal is not None else None)
+                if normal is not None:
+                    attempt["normal_ttgir_reused"] = True
+                    module = normal
+                else:
+                    module = backend_cls.make_ttgir_after_layout_slot(module, candidate_metadata, candidate_options)
                 if frozen_candidates is not None and trial != 0 and module.get_int_attr("ttg.layout_pin_conflict"):
                     raise ValueError("Wave pin conflicts with an explicit TLE layout")
                 if not module.verify() or module.get_int_attr("ttg.num-warps") != warps:
                     raise ValueError("ordinary TTGIR suffix rejected selected warp layout")
+                if normal_projection_sha is not None and digest(module.str_nodebug()) != normal_projection_sha:
+                    raise ValueError("normal TTGIR differs from the frozen selection projection")
                 if scored_projection is not None:
                     from .layout_unified_scoring import same_scored_layout
 
@@ -965,6 +989,13 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
         if unified:
             from .layout_unified_scoring import same_scored_layout, load_candidate
 
+            def load_default_normal(target_metadata):
+                if frozen_normal is not None:
+                    normal = frozen_normal(options.num_warps, 0, target_metadata, compiler_default=True)
+                    if normal is not None:
+                        return normal
+                return backend_cls.make_ttgir(parse_module(ttir_file), target_metadata, default_options)
+
             def attempt_frozen(candidates, policy, *, check_scored, read_window_packets=None):
                 nonlocal default_module
                 attempted = set()
@@ -985,8 +1016,7 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
                                     raise ValueError("resource proof differs from the frozen default projection")
                                 if baseline_sha != checked_baseline_projection:
                                     if default_module is None:
-                                        default_module = backend_cls.make_ttgir(
-                                            parse_module(ttir_file), default_metadata, default_options)
+                                        default_module = load_default_normal(default_metadata)
                                     reference = load_candidate(root, baseline, parse_module, scored=True)
                                     if not same_scored_layout(hcu, reference, default_module):
                                         raise ValueError("compiler-default-changes-resource-projection")
@@ -1023,8 +1053,7 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
             admitted = report["unified_admitted"]
             unavailable = report["unified_decision"]
             if admitted:
-                default_source = parse_module(ttir_file)
-                default_module = backend_cls.make_ttgir(default_source, default_metadata, default_options)
+                default_module = load_default_normal(default_metadata)
                 try:
                     baseline_projection = load_candidate(root, baseline, parse_module, scored=True)
                     if not same_scored_layout(hcu, baseline_projection, default_module):
@@ -1129,6 +1158,28 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
                         selection_policy="projected-transport-service")
                     if result is not None:
                         return result
+                from .layout_matrix_pressure import choose as choose_matrix_pressure, enabled as matrix_pressure_enabled
+
+                if frozen_normal is not None and matrix_pressure_enabled():
+                    def load_pressure_normal(row):
+                        warps, trial = row["num_warps"], row["trial"]
+                        module = frozen_normal(warps, trial, dict(metadata), compiler_default=trial == 0)
+                        if module is None or not module.verify() or module.get_int_attr("ttg.num-warps") != warps:
+                            raise ValueError("prevalidated normal TTGIR unavailable for matrix pressure")
+                        return module, digest(module.str_nodebug())
+
+                    def load_pressure_ordinary(row):
+                        return (load_candidate(root, row, parse_module, scored=False), branch_options[row["num_warps"]])
+
+                    selected, evidence = choose_matrix_pressure(
+                        baseline, report["unified_rows"], options, grid, hcu, load_pressure_normal, load_pressure_ordinary)
+                    report["matrix_pressure"] = evidence
+                    if selected is not None:
+                        result = try_ordinary_winner(
+                            selected, lambda _w, _t: load_pressure_ordinary(selected)[0], selection_policy=evidence["policy"],
+                            normal_projection_sha=evidence["selected"]["normal_sha256"])
+                        if result is not None:
+                            return result
             if options.layout_analytic_resource_fallback_profile and any(
                     "loop bounds lack a proof" in failure or "data-dependent mask" in failure
                     for failure in scenario_failures):
@@ -1143,13 +1194,195 @@ def search_analytic_layouts(source,metadata,options,backend_cls,*,rank_only=Fals
                         selection_policy="projected-dynamic-work")
                     if result is not None:
                         return result
+                from .layout_masked_mean import choose as choose_masked_mean, selected_policy as masked_mean_policy
+
+                if frozen_normal is not None and masked_mean_policy():
+                    def load_masked_normal(row):
+                        warps, trial = row["num_warps"], row["trial"]
+                        return frozen_normal(warps, trial, dict(metadata), compiler_default=trial == 0)
+
+                    selected, evidence = choose_masked_mean(
+                        report["unified_rows"], report["dynamic_work"], load_masked_normal)
+                    report["masked_mean"] = evidence
+                    if selected is not None:
+                        result = try_ordinary_winner(
+                            selected, lambda _w, _t: load_candidate(root, selected, parse_module, scored=False),
+                            selection_policy=evidence["policy"], normal_projection_sha=evidence["selected"]["normal_sha256"])
+                        if result is not None:
+                            return result
+            if frozen_normal is not None and baseline and report.get("dynamic_work") and not report["backend_attempts"]:
+                from .layout_atomic_exchange import choose as choose_atomic_exchange, selected_policy as atomic_exchange_policy
+
+                if atomic_exchange_policy():
+                    def load_atomic_normal(row):
+                        warps, trial = row["num_warps"], row["trial"]
+                        candidate_metadata = dict(metadata)
+                        module = frozen_normal(warps, trial, candidate_metadata, compiler_default=trial == 0)
+                        return module, candidate_metadata
+
+                    try:
+                        chosen, evidence = choose_atomic_exchange(
+                            baseline, report["unified_rows"], report["dynamic_work"], load_atomic_normal)
+                        report["atomic_exchange"] = evidence
+                        if chosen is not None:
+                            normal, candidate_metadata, selected = chosen
+                            metadata.update(candidate_metadata)
+                            metadata["num_warps"] = selected["num_warps"]
+                            report.update(available=True, deployment_action="analytic-layout",
+                                          selected_num_warps=selected["num_warps"], selected_trial=selected["trial"],
+                                          elapsed_seconds=time.perf_counter()-started)
+                            persist()
+                            # A single normal module proceeds through the regular
+                            # backend stages. No speculative lowering or retry.
+                            return normal
+                    except (ValueError, RuntimeError, KeyError, IndexError) as error:
+                        report["atomic_exchange"] = dict(policy=atomic_exchange_policy(), decision="compiler-default",
+                                                         unavailable=str(error))
+            if frozen_normal is not None and not report["backend_attempts"]:
+                from .layout_loop_operand_span import choose as choose_operand_span, enabled as operand_span_enabled
+
+                if operand_span_enabled():
+                    operand_metadata = {}
+
+                    def load_operand_normal(row):
+                        warps, trial = row["num_warps"], row["trial"]
+                        candidate_metadata = dict(metadata)
+                        module = frozen_normal(warps, trial, candidate_metadata, compiler_default=trial == 0)
+                        if module is None:
+                            raise ValueError("prevalidated normal TTGIR unavailable for operand span")
+                        operand_metadata[warps, trial] = candidate_metadata
+                        return module
+
+                    selected_module, span_evidence = choose_operand_span(
+                        options.num_warps, report.get("wave_generation", {}).get("normal_ttgir_checked"),
+                        options, hcu, load_operand_normal)
+                    report["loop_operand_span"] = span_evidence
+                    if selected_module is not None:
+                        arm = span_evidence["selected"]
+                        warps, trial = arm["num_warps"], arm["trial"]
+                        metadata.update(operand_metadata[warps, trial])
+                        metadata["num_warps"] = warps
+                        report.update(available=True, deployment_action="analytic-layout", selected_num_warps=warps,
+                                      selected_trial=trial, selection_policy=span_evidence["policy"],
+                                      elapsed_seconds=time.perf_counter()-started)
+                        persist()
+                        return selected_module
+            if frozen_normal is not None and not report["backend_attempts"]:
+                from .layout_grid_predicate import choose as choose_grid_predicate, selected_policy as grid_predicate_policy
+
+                if grid_predicate_policy():
+                    def load_grid_normal(warps, trial):
+                        candidate_metadata = dict(metadata)
+                        module = frozen_normal(warps, trial, candidate_metadata, compiler_default=trial == 0)
+                        return module, candidate_metadata
+
+                    try:
+                        chosen, evidence = choose_grid_predicate(
+                            options.num_warps, report.get("wave_generation", {}).get("normal_ttgir_checked"),
+                            options, grid, hcu, load_grid_normal, root)
+                        report["grid_predicate_direction"] = evidence
+                        if chosen is not None:
+                            normal, candidate_metadata = chosen
+                            selected = evidence["selected"]
+                            metadata.update(candidate_metadata)
+                            metadata["num_warps"] = selected["w"]
+                            report.update(available=True, deployment_action="analytic-layout",
+                                          selected_num_warps=selected["w"], selected_trial=selected["t"],
+                                          selection_policy=evidence["policy"],
+                                          elapsed_seconds=time.perf_counter()-started)
+                            persist()
+                            return normal
+                    except (ValueError, RuntimeError, KeyError, IndexError) as error:
+                        report["grid_predicate_direction"] = dict(
+                            policy=grid_predicate_policy(), decision="compiler-default", unavailable=str(error))
+            if frozen_normal is not None and not report["backend_attempts"]:
+                from .layout_keyed_workload import choose as choose_keyed_workload, selected_policy as keyed_policy
+
+                if keyed_policy():
+                    def load_keyed_normal(warps, trial):
+                        candidate_metadata = dict(metadata)
+                        module = frozen_normal(warps, trial, candidate_metadata, compiler_default=trial == 0)
+                        return module, candidate_metadata
+
+                    chosen, evidence = choose_keyed_workload(
+                        options.num_warps, report.get("wave_generation", {}).get("normal_ttgir_checked"),
+                        options, grid, hcu, load_keyed_normal)
+                    report["keyed_workload"] = evidence
+                    if chosen is not None:
+                        normal, candidate_metadata = chosen
+                        selected = evidence["selected"]
+                        metadata.update(candidate_metadata)
+                        metadata["num_warps"] = selected["w"]
+                        report.update(available=True, deployment_action="analytic-layout",
+                                      selected_num_warps=selected["w"], selected_trial=selected["t"],
+                                      selection_policy=evidence["policy"],
+                                      elapsed_seconds=time.perf_counter()-started)
+                        persist()
+                        return normal
+            if frozen_normal is not None and not report["backend_attempts"]:
+                from .layout_wave_policy import policy_setting
+
+                binding = options.layout_execution_context
+                estimators = []
+                if policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE") == "1":
+                    from . import layout_grouped_read_price as grouped_read
+                    if grouped_read.accepts_context(binding):
+                        estimators.append(("grouped_read_price", grouped_read.choose_grouped_read_price, (binding,), {}))
+                if policy_setting("FLAGTREE_WAVE_DUAL_RECURRENCE_PRICE") == "1":
+                    from . import layout_dual_recurrence_price as recurrence
+                    if recurrence.accepts_context(binding, options):
+                        estimators.append(("dual_recurrence_price", recurrence.choose_dual_recurrence_price,
+                                           (options, grid, hcu, options.layout_analytic_profile), {"stage": STAGE}))
+
+                if policy_setting("FLAGTREE_WAVE_DUAL_PAGED_PRICE") == "1":
+                    from . import layout_dual_paged_price as dual_paged
+                    if dual_paged.accepts_context(binding, options):
+                        estimators.append(("dual_paged_price", dual_paged.choose_dual_paged_price,
+                                           (binding,), {"native": hcu, "stage": STAGE, "options": options,
+                                                        "layout_storage_context": options.layout_storage_context}))
+
+                if policy_setting("FLAGTREE_WAVE_LINKED_MATRIX_PRICE") == "1":
+                    from . import layout_linked_matrix_price as linked_matrix
+                    if linked_matrix.eligible_context(binding) is not None:
+                        estimators.append(("linked_matrix_price", linked_matrix.choose_linked_matrix_price,
+                                           (binding, hcu), {}))
+
+                if estimators:
+                    checked = report.get("wave_generation", {}).get("normal_ttgir_checked", {})
+                    frozen = {}
+                    for width, points in checked.items():
+                        for point in points:
+                            trial = point.get("trial")
+                            if trial is None:
+                                continue
+                            w = int(width)
+                            candidate_metadata = dict(metadata)
+                            module = frozen_normal(w, trial, candidate_metadata, compiler_default=trial == 0)
+                            if module is not None:
+                                frozen[w, trial] = module, candidate_metadata
+                    modules = [(key, item[0]) for key, item in frozen.items()]
+                    for name, estimate, args, kwargs in estimators:
+                        winner, evidence = estimate(modules, (options.num_warps, 0), *args, **kwargs)
+                        report[name] = evidence
+                        if winner is not None:
+                            normal, candidate_metadata = frozen[winner]
+                            metadata.update(candidate_metadata)
+                            metadata["num_warps"] = winner[0]
+                            report.update(available=True, deployment_action="analytic-layout",
+                                          selected_num_warps=winner[0], selected_trial=winner[1],
+                                          selection_policy=evidence["model"]["policy"],
+                                          elapsed_seconds=time.perf_counter()-started)
+                            persist()
+                            return normal
             report.update(deployment_action="compiler-default", deployed_num_warps=options.num_warps,
                           fallback_reason=unavailable, elapsed_seconds=time.perf_counter()-started)
             persist()
             if default_module is not None:
                 metadata.update(default_metadata)
                 return default_module
-            return backend_cls.make_ttgir(source, metadata, default_options)
+            normal = (frozen_normal(options.num_warps, 0, metadata, compiler_default=True)
+                      if frozen_normal is not None else None)
+            return normal if normal is not None else backend_cls.make_ttgir(source, metadata, default_options)
 
         def choose_collective(rows, load, pool, expand_seeds=None):
             from .layout_collective_fallback import POLICY, choose

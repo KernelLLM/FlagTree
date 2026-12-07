@@ -49,3 +49,25 @@ def test_transport_admits_consistent_reduction_and_rejects_capacity_loss():
         advantage, failure = transport.compare(row, row, baseline, {"one residency": change})
         assert advantage is None
         assert reason in failure
+
+
+def test_single_cta_uses_launch_capacity_without_register_scenarios(monkeypatch):
+    profile = dict(caps={"compute_units": 64, "max_waves_per_cu": 32,
+                         "shared_allocation_bytes_per_cta": 256, "shared_bytes_per_cu": 65536},
+                   partitions=4)
+    local = dict(available=True, allocated_bytes=65536)
+    row = dict(key=(8, 0), resource_contract={"resources": {"lds_current": local}})
+
+    def estimate(candidate, prices, issue_partitions, resident_ctas, grid_ctas):
+        assert candidate is row and prices is profile
+        assert (issue_partitions, resident_ctas, grid_ctas) == (4, 1, 1)
+        return {"score_ns": [9., 10.]}
+
+    monkeypatch.setattr(transport, "work_estimate", estimate)
+    scores, details = transport.scenario_estimates(row, 64, profile)
+    assert scores == details == {"single-cta-per-cu": dict(
+        issue_partitions=4, ready_waves=8, resident_ctas=1, score_ns=[9., 10.])}
+
+    local["allocated_bytes"] += 1
+    with pytest.raises(ValueError, match="single-CTA launch capacity"):
+        transport.scenario_estimates(row, 64, profile)

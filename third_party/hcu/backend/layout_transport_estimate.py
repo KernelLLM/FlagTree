@@ -5,7 +5,7 @@ import json
 from math import ceil, isfinite, prod
 
 from .layout_scoped_estimate import MINIMUM_SPEEDUP, bundled_profile, region_weights
-from .layout_wave_supply import supply
+from .layout_wave_supply import round_up, supply
 
 
 UNRESOLVED = {
@@ -218,7 +218,7 @@ def work_estimate(row, profile, issue_partitions, resident_ctas, grid_ctas):
     )
 
 
-def projection(native, row, options, grid, load):
+def projection(native, row, options, grid, load, *, needs_residency):
     ordinary = load(row, False)
     scored = load(row, True)
     closure = json.loads(native.project_layout_transport_closure(
@@ -226,8 +226,10 @@ def projection(native, row, options, grid, load):
         options.kpack, options.mmac_layout_force, options.layout_execution_context))
     physical = json.loads(native.projected_structural_service(
         scored, options.layout_execution_context, options.layout_analytic_resource_fallback_profile, grid))
-    resources = json.loads(native.early_wave_supply_resources(scored))
-    resources["num_warps"] = row["num_warps"]
+    resources = None
+    if needs_residency:
+        resources = json.loads(native.early_wave_supply_resources(scored))
+        resources["num_warps"] = row["num_warps"]
     if not closure.get("shared_transport") or not physical.get("physical_wave_work"):
         raise ValueError("missing transport or physical projection")
     return dict(key=(row["num_warps"], row["trial"]), transport_closure=closure["shared_transport"],
@@ -236,9 +238,25 @@ def projection(native, row, options, grid, load):
 
 
 def scenario_estimates(row, grid, profile):
-    groups = sorted({grid // min(grid, profile["caps"]["compute_units"]),
-                     ceil(grid / min(grid, profile["caps"]["compute_units"]))})
-    capacities = supply(row["resources"], profile["caps"], groups, profile["partitions"], align_shared_modes=True)
+    caps = profile["caps"]
+    partitions = profile["partitions"]
+    if 0 < grid <= caps["compute_units"]:
+        # Each active CU gets one CTA, so packed/unpacked register pressure
+        # cannot change the number of CTA batches of a launchable kernel.
+        # The selected layout still goes through the normal backend.
+        warps = row["key"][0]
+        local = row["resource_contract"]["resources"]["lds_current"]
+        if (not local["available"] or not 0 < warps <= caps["max_waves_per_cu"]
+                or round_up(local["allocated_bytes"], caps["shared_allocation_bytes_per_cta"]) >
+                caps["shared_bytes_per_cu"]):
+            raise ValueError("unproven single-CTA launch capacity")
+        issue = min(warps, partitions)
+        record = dict(issue_partitions=issue, ready_waves=warps, resident_ctas=1,
+                      **work_estimate(row, profile, issue, 1, 1))
+        scenarios = {"single-cta-per-cu": record}
+        return scenarios, scenarios
+    groups = sorted({grid // caps["compute_units"], ceil(grid / caps["compute_units"])})
+    capacities = supply(row["resources"], caps, groups, partitions, align_shared_modes=True)
     if not capacities or any(min(pair) <= 0 for pair in capacities.values()):
         # Keep diagnostic transport timing with one CTA. Selection still
         # requires both sets of usable capacity scenarios.
@@ -299,11 +317,15 @@ def try_frozen_transport_pool(baseline, rows, options, grid, native, load):
     candidates = []
     try:
         profile = physical_profile(options)
-        reference = projection(native, baseline, options, grid, load)
+        grid_ctas = prod(grid)
+        if grid_ctas <= 0:
+            raise ValueError("invalid transport grid")
+        needs_residency = grid_ctas > profile["caps"]["compute_units"]
+        reference = projection(native, baseline, options, grid, load, needs_residency=needs_residency)
         if not any(r["route"] != "register-only-or-identity" for
                    r in reference["transport_closure"]["conversion_routes"]):
             return None, {"rejected": "no retained nonlocal conversion to explain"}
-        old, reference_detail = scenario_estimates(reference, prod(grid), profile)
+        old, reference_detail = scenario_estimates(reference, grid_ctas, profile)
     except (KeyError, OSError, RuntimeError, ValueError) as error:
         return None, {"rejected": str(error)}
     for row in rows:
@@ -312,8 +334,8 @@ def try_frozen_transport_pool(baseline, rows, options, grid, native, load):
                 or row.get("failure") == "candidate changed logical shapes, types, attributes or SSA"):
             continue
         try:
-            alternative = projection(native, row, options, grid, load)
-            new, detail = scenario_estimates(alternative, prod(grid), profile)
+            alternative = projection(native, row, options, grid, load, needs_residency=needs_residency)
+            new, detail = scenario_estimates(alternative, grid_ctas, profile)
             speedup, reason = compare(reference, alternative, old, new)
             if speedup is None:
                 detail = dict(detail, rejected=reason)
