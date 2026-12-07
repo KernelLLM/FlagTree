@@ -135,6 +135,8 @@ class HIPOptions:
     layout_analytic_mmac_operand_placement: bool = False
     num_warps: int = 4
     layout_num_warps: Tuple[int, ...] = ()
+    layout_wave_k: int = None
+    layout_wave_x: int = None
     waves_per_eu: int = 1
     num_stages: int = 2
     num_ctas: int = 1
@@ -394,6 +396,7 @@ class HIPOptions:
                                       "layout_analytic_mmac_issue_supply", "layout_analytic_loop_exchange", "layout_analytic_sector_issue_supply", "layout_analytic_wave_pair",
                                       "layout_analytic_resource_fallback_profile", "layout_analytic_r17_special_prices",
                                       "layout_analytic_read_window_review_profiles") or val) and
+                        (name not in ("layout_wave_k", "layout_wave_x") or val is not None) and
                         (name != "layout_storage_context" or val) and
                         (name != "layout_analytic_unified_task_budget" or val != 1_000_000) and
                         (name not in ("layout_workload_context", "layout_execution_context", "layout_num_warps") or val)])
@@ -438,6 +441,9 @@ class HIPBackend(BaseBackend):
                 bound["layout_analytic_project_layouts"] = True
                 bound["layout_analytic_hoist_loop_offsets"] = False
                 from .layout_unified_scoring import DEFAULT_TASK_BUDGET, unified_task_budget
+                from .wave_generator.wave_policy import generator_config
+                generator = generator_config(k=options.get("layout_wave_k"), x=options.get("layout_wave_x"))
+                bound.update(layout_wave_k=generator["k"], layout_wave_x=generator["x"])
 
                 budget = unified_task_budget(options.get("layout_analytic_unified_task_budget",
                     os.getenv("FLAGTREE_EARLY_ANALYTIC_UNIFIED_TASK_BUDGET", "1500000")))
@@ -1396,7 +1402,7 @@ class HIPBackend(BaseBackend):
             from .layout_loop_operand_span import POLICY as operand_span_policy, enabled as operand_span_enabled
             from .layout_masked_mean import selected_policy as masked_mean_policy
             from .layout_matrix_pressure import selected_policy as matrix_pressure_policy
-            from .wave_generator.wave_policy import generator_config, register_reduction_pool_enabled
+            from .wave_generator.wave_policy import generator_defaults, register_reduction_pool_enabled
 
             grouped_price = None
             if policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE") == "1":
@@ -1420,7 +1426,7 @@ class HIPBackend(BaseBackend):
             policies = (matrix_pressure_policy(), masked_mean_policy(), atomic_exchange_policy(),
                         operand_span_policy if operand_span_enabled() else None, grid_predicate_policy(),
                         keyed_workload_policy(), grouped_price, recurrence_price, dual_paged_price, linked_matrix_price)
-            generator = generator_config()
+            generator = generator_defaults()
             suffix = "".join(f"-{policy}" for policy in policies if policy)
             if register_reduction_pool_enabled():
                 suffix += "-register-reduction-pool-v1"

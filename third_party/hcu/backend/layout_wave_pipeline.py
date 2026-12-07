@@ -45,7 +45,7 @@ def compile_wave(source, metadata, options, backend, validated_stages):
     from triton._C.libtriton import ir
     from triton.backends.compiler import GPUTarget
 
-    generator = generator_config()
+    generator = generator_config(k=options.layout_wave_k, x=options.layout_wave_x)
     pass_name = os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") or "wave-unified"
     probe = Path(libtriton.__file__).with_name("triton-layout-wave-probe")
     if not os.access(probe, os.X_OK):
@@ -55,7 +55,7 @@ def compile_wave(source, metadata, options, backend, validated_stages):
         f.name: f.default for f in fields(options) if f.name.startswith("layout_analytic_")
     })
     widths = options.layout_num_warps or (options.num_warps,)
-    with TemporaryDirectory(prefix="triton-wave-k16-") as temporary:
+    with TemporaryDirectory(prefix="triton-wave-") as temporary:
         root = Path(temporary)
         source_path = root / "fixed.ttir"
         source_path.write_text(str(source))
@@ -112,7 +112,8 @@ def compile_wave(source, metadata, options, backend, validated_stages):
             # Each width has its own process, probe state, output directory,
             # and deadline. Read the results in the original warp order.
             with (root / f"generator-w{w}.log").open("w+") as log:
-                cmd = [sys.executable, str(worker), str(root), str(probe), str(w), "--result", result]
+                cmd = [sys.executable, str(worker), str(root), str(probe), str(w), "--result", result,
+                       "--k", str(generator["k"]), "--x", str(generator["x"])]
                 proc = subprocess.run(cmd, env=os.environ | {"PYTHONHASHSEED": "0"}, stdout=log, stderr=log)
                 if proc.returncode:
                     log.seek(0)

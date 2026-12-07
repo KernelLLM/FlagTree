@@ -43,8 +43,47 @@ def test_unified_ttgir_pass_binds_all_policies_before_cache_lookup(monkeypatch):
     assert layout_loop_operand_span.enabled() and layout_grid_predicate.selected_policy()
     assert layout_keyed_workload.selected_policy() == "keyed-paired-operand-service-v1"
     assert "-k16-x12-" in manual
-    assert backend.hash() == manual.replace("-k16-x12-", "-k4-x4-") + "-register-reduction-pool-v1"
+    assert backend.hash() == manual.replace("-k16-x12-", "-k2-x4-") + "-register-reduction-pool-v1"
 
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING", "0")
     assert not backend.uses_default_layout({})
     assert backend.hash() != manual
+
+
+def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
+    from triton.backends.hcu.wave_generator.wave_policy import generator_arguments
+
+    monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
+    monkeypatch.delenv("FLAGTREE_LAYOUT_TUNING", raising=False)
+    monkeypatch.delenv("FLAGTREE_NICETREE_DP", raising=False)
+    monkeypatch.delenv("FLAGTREE_WAVE_K", raising=False)
+    monkeypatch.delenv("FLAGTREE_WAVE_X", raising=False)
+    monkeypatch.setattr(compiler, "bind_analytic_options", lambda opts: opts)
+
+    backend = compiler.HIPBackend(GPUTarget("hip", "gfx936", 64))
+    options = {"layout_execution_context": "{}"}
+    # The JIT computes its in-memory key from the bound kwargs.
+    default_binding = backend.bind_layout_num_warps(options)
+    assert (default_binding["layout_wave_k"], default_binding["layout_wave_x"]) == (2, 4)
+    monkeypatch.setenv("FLAGTREE_WAVE_K", "4")
+    monkeypatch.setenv("FLAGTREE_WAVE_X", "5")
+    overridden = backend.bind_layout_num_warps(options)
+    assert (overridden["layout_wave_k"], overridden["layout_wave_x"]) == (4, 5)
+    explicit = backend.bind_layout_num_warps(options | {"layout_wave_k": 1, "layout_wave_x": 3})
+    assert (explicit["layout_wave_k"], explicit["layout_wave_x"]) == (1, 3)
+    assert generator_arguments()[:4] == ["--k", "4", "--x", "5"]
+
+    # Direct compile and the JIT pass the same bound values into the disk key.
+    from dataclasses import replace
+
+    option = compiler.HIPOptions(arch="gfx936", layout_wave_k=2, layout_wave_x=4)
+    assert option.hash() != replace(option, layout_wave_k=4).hash()
+    assert option.hash() != replace(option, layout_wave_x=5).hash()
+
+    monkeypatch.setenv("FLAGTREE_WAVE_K", "four")
+    with pytest.raises(ValueError, match="FLAGTREE_WAVE_K must be a positive integer"):
+        backend.bind_layout_num_warps(options)
+    with pytest.raises(ValueError, match="layout_wave_k"):
+        backend.bind_layout_num_warps(options | {"layout_wave_k": True})
+    with pytest.raises(ValueError, match="layout_wave_x"):
+        backend.bind_layout_num_warps(options | {"layout_wave_k": 1, "layout_wave_x": 0})

@@ -18,10 +18,28 @@ def register_reduction_pool_enabled():
     return os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") == TTGIR_PASS
 
 
-def generator_config():
-    if os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") == TTGIR_PASS:
-        return dict(GENERATOR, k=4, x=4)
+def generator_defaults():
+    if register_reduction_pool_enabled():
+        return dict(GENERATOR, k=2, x=4)
     return GENERATOR
+
+
+def _budget_option(name, explicit, default):
+    env = "FLAGTREE_WAVE_" + name.upper()
+    if explicit is None:
+        value = os.environ.get(env, str(default))
+        try:
+            explicit = int(value)
+        except ValueError as error:
+            raise ValueError(f"{env} must be a positive integer") from error
+    if type(explicit) is not int or explicit <= 0:
+        raise ValueError(f"layout_wave_{name} ({env}) must be a positive integer")
+    return explicit
+
+
+def generator_config(*, k=None, x=None):
+    defaults = generator_defaults()
+    return dict(defaults, k=_budget_option("k", k, defaults["k"]), x=_budget_option("x", x, defaults["x"]))
 
 
 def generator_arguments():

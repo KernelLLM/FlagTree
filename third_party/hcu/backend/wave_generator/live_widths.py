@@ -22,9 +22,9 @@ def _width_deadline(_signum, _frame):
     raise WidthDeadlineExceeded("online width generation exceeded its time budget")
 
 
-def generate(root, probe, widths, *, result="generated.json"):
+def generate(root, probe, widths, *, result="generated.json", k=None, x=None):
     args = SimpleNamespace(data=root, output=root, probe=probe, online_checkpoint=True,
-                           reuse_native_port_inventory=True, **generator_config())
+                           reuse_native_port_inventory=True, **generator_config(k=k, x=x))
     rows, summaries = {}, {}
     for w in widths:
         path = Path(f"w{w}.ttgir")
@@ -64,5 +64,7 @@ if __name__ == "__main__":
     parser.add_argument("probe", type=Path)
     parser.add_argument("widths", nargs="+", type=int)
     parser.add_argument("--result", default="generated.json")
+    parser.add_argument("--k", type=int, help="priced layout seed budget per node")
+    parser.add_argument("--x", type=int, help="candidate limit per warp count, excluding its ordinary layout")
     args = parser.parse_args()
-    generate(args.root, args.probe, args.widths, result=args.result)
+    generate(args.root, args.probe, args.widths, result=args.result, k=args.k, x=args.x)
