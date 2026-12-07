@@ -53,11 +53,13 @@ def test_unified_ttgir_pass_binds_all_policies_before_cache_lookup(monkeypatch):
 def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
     from triton.backends.hcu.wave_generator.wave_policy import generator_arguments
 
-    monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
+    monkeypatch.delenv("FLAGTREE_LAYOUT_TUNING_PASS", raising=False)
     monkeypatch.delenv("FLAGTREE_LAYOUT_TUNING", raising=False)
     monkeypatch.delenv("FLAGTREE_NICETREE_DP", raising=False)
+    monkeypatch.delenv("FLAGTREE_EARLY_ANALYTIC_DEPLOYMENT", raising=False)
     monkeypatch.delenv("FLAGTREE_WAVE_K", raising=False)
     monkeypatch.delenv("FLAGTREE_WAVE_X", raising=False)
+    monkeypatch.delenv("FLAGTREE_WAVE_GROUPED_READ_PRICE", raising=False)
     monkeypatch.setattr(compiler, "bind_analytic_options", lambda opts: opts)
 
     backend = compiler.HIPBackend(GPUTarget("hip", "gfx936", 64))
@@ -65,6 +67,15 @@ def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
     # The JIT computes its in-memory key from the bound kwargs.
     default_binding = backend.bind_layout_num_warps(options)
     assert (default_binding["layout_wave_k"], default_binding["layout_wave_x"]) == (2, 4)
+    assert not compiler.policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE")
+
+    monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified")
+    legacy = backend.bind_layout_num_warps(options)
+    assert (legacy["layout_wave_k"], legacy["layout_wave_x"]) == (16, 12)
+
+    monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
+    preset = backend.bind_layout_num_warps(options)
+    assert (preset["layout_wave_k"], preset["layout_wave_x"]) == (2, 4)
     monkeypatch.setenv("FLAGTREE_WAVE_K", "4")
     monkeypatch.setenv("FLAGTREE_WAVE_X", "5")
     overridden = backend.bind_layout_num_warps(options)

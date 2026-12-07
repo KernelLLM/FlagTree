@@ -19,7 +19,7 @@ def register_reduction_pool_enabled():
 
 
 def generator_defaults():
-    if register_reduction_pool_enabled():
+    if os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") in (None, TTGIR_PASS):
         return dict(GENERATOR, k=2, x=4)
     return GENERATOR
 
