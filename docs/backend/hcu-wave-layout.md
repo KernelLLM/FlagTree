@@ -9,4 +9,4 @@ The implicit online Wave pipeline and the TTGIR preset default to K=2 and X=4. K
 | `layout_wave_k` | `FLAGTREE_WAVE_K` | 2 |
 | `layout_wave_x` | `FLAGTREE_WAVE_X` | 4 |
 
-Both options accept positive integers. Explicit JIT or compiler options take precedence over environment values. The compiler binds the effective budget before the JIT cache lookup and records it in `layout_analytic_search.wave_generation`. The width worker uses the bound values for its search. Explicitly selecting `wave-unified` retains K=16 and X=12 when no budget is supplied. Set `FLAGTREE_LAYOUT_TUNING_PASS=off` to use the ordinary compiler pipeline.
+Both options accept positive integers. Explicit JIT or compiler options take precedence over environment values. The compiler binds the effective budget and scoring policy before the JIT cache lookup and records the budget in `layout_analytic_search.wave_generation`. The width worker uses the bound values for its search. Explicitly selecting `wave-unified` retains K=16 and X=12 when no budget is supplied. Set `FLAGTREE_LAYOUT_TUNING_PASS=off` to use the ordinary compiler pipeline.

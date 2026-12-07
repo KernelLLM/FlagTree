@@ -76,6 +76,22 @@ def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
     preset = backend.bind_layout_num_warps(options)
     assert (preset["layout_wave_k"], preset["layout_wave_x"]) == (2, 4)
+
+    from triton.runtime.jit import compute_cache_key
+
+    cache = {}
+    specialization = [("*fp32", "")]
+    implicit_key = compute_cache_key(cache, specialization, default_binding)
+    preset_key = compute_cache_key(cache, specialization, preset)
+    assert implicit_key != preset_key
+    assert compute_cache_key(cache, specialization, default_binding) == implicit_key
+
+    monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified")
+    equal_budget_legacy = backend.bind_layout_num_warps(options | {"layout_wave_k": 2, "layout_wave_x": 4})
+    assert equal_budget_legacy["layout_wave_policy"] == default_binding["layout_wave_policy"]
+    assert compute_cache_key(cache, specialization, equal_budget_legacy) != preset_key
+
+    monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
     monkeypatch.setenv("FLAGTREE_WAVE_K", "4")
     monkeypatch.setenv("FLAGTREE_WAVE_X", "5")
     overridden = backend.bind_layout_num_warps(options)
