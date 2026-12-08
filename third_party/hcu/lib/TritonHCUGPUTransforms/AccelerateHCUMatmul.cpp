@@ -1,3 +1,4 @@
+#include "Analysis/MatrixLayout.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/MfmaGroup.h"
 #include "TritonHCUGPUTransforms/Passes.h"
@@ -19,8 +20,6 @@
 
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
-using ::mlir::LLVM::HCU::isChainDotHead;
-using ::mlir::LLVM::HCU::isChainDotTail;
 using ::mlir::LLVM::HCU::scaleDotElemTypeToMLIRType;
 using mlir::triton::gpu::chooseScaledMfmaScaleLayout;
 using mlir::triton::gpu::MmacLayout;
@@ -119,42 +118,6 @@ std::optional<MatrixLoadInfo> getDotOperandMatrixLoadInfo(DotOp dotOp,
   return MatrixLoadInfo{matrixOp, kMajor, dotMfmaKWidth, nonKDimMinMax, 0};
 }
 
-/* HCU support: mmac v1 dont have chaindot or has special accel mode */
-bool hasReduceInChainDots(Operation *dotOp) {
-  if (!isa<mlir::triton::DotOpInterface>(dotOp))
-    return false;
-
-  auto filter = [dotOp](Operation *op) {
-    return op->getParentRegion() == dotOp->getParentRegion();
-  };
-
-  // step 1. collect chain dots
-  SmallVector<Operation *, 4> chainDots{dotOp};
-
-  ForwardSliceOptions fwdOpt;
-  fwdOpt.filter = filter;
-  BackwardSliceOptions bwdOpt;
-  bwdOpt.omitBlockArguments = true;
-  bwdOpt.filter = filter;
-  auto slices = getSlice(dotOp, bwdOpt, fwdOpt);
-  for (Operation *op : slices) {
-    if (isa<mlir::triton::DotOpInterface>(op) && (op != dotOp))
-      chainDots.push_back(op);
-  }
-
-  // step 2. check reduce exist in chain dots.
-  for (auto dot : chainDots) {
-    SetVector<mlir::Operation *> fwdSlices;
-    getForwardSlice(dot, &fwdSlices);
-    for (Operation *op : fwdSlices) {
-      if (isa<tt::ReduceOp>(op))
-        return true;
-    }
-  }
-
-  return false;
-}
-
 bool hasTransInDefChain(tt::DotOpInterface dotOp, unsigned opIdx) {
   SmallVector<Value> worklist{dotOp->getOperand(opIdx)};
   DenseSet<Value> seen;
@@ -208,87 +171,15 @@ FailureOr<ScaleDotElemType> mlirTypeToScaledElemType(Type type) {
 }
 
 SmallVector<unsigned, 3>
-warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
-             std::pair<int64_t, int64_t> shapePerWarp) {
-  auto rank = shape.size();
-  // Case 1: Early exit for batched matmul
-  if (rank == 3)
-    return {static_cast<unsigned>(numWarps), 1, 1};
-
-  // ZTODO: Need check to remove ?
-  // Case for HCUs
-  // FIXME: This is primarily an optimization for HCUs(gfx926/928/936), as more
-  // mmac
-  //        layouts are supported on new-generation HCUs, here we need to return
-  //        the appropriate warps based on different layouts currently in use.
-  if (hasReduceInChainDots(dotOp))
-    return {static_cast<unsigned>(numWarps), 1};
-
-  // Case 2: For FA-like pattern, i.e. result of 1st tl.dot is used as the opA
-  // of the 2nd dot, we will set warpsPerCTA differently for 1st and 2nd dot
-  auto ttDotOp = cast<tt::DotOpInterface>(dotOp);
-  bool isHeadDot = isChainDotHead(ttDotOp);
-  bool isTailDot = isChainDotTail(ttDotOp);
-  // For the 1st dot in chain-dot, we always set warpsPerCTA={numWarps, 1}
-  // because this eliminates
-  // 1) inter-warp reduction in the softmax step.
-  // 2) layout conversion from #mma to #dot_op of the second dot.
-  if (isHeadDot)
-    return {static_cast<unsigned>(numWarps), 1};
-  // For the 2nd dot in chain-dot, we always distribute warp along dim0 first,
-  // then dim1. Because
-  // 1) This is how we distribute the warps for the 1st dot. Now the
-  //    warpsPerCTA for the 1st dot become the warp layout of the dotOperand
-  //    layout of the 2nd dot, which must match the warpsPerCTA of the 2nd dot.
-  // 2) When shape[0] is small, as in decode kernels, we don't want to
-  //    distribute more warps than shape[0] // mDim. If we do so, each warp
-  //    needs to hold more elements in the final output, which increases
-  //    register pressure, especially for large head dim (e.g. 512) attention
-  //    kernels.
-  if (isTailDot) {
-    SmallVector<unsigned, 3> ret = {1, 1};
-    ret[0] = static_cast<unsigned>(std::min(
-        static_cast<int64_t>(numWarps),
-        static_cast<int64_t>(llvm::divideCeil(shape[0], shapePerWarp.first))));
-    ret[1] = numWarps / ret[0];
-    return ret;
-  }
-
-  // Case 3: Regular cases
-  SmallVector<int64_t, 2> tensorShape = {shape[0], shape[1]};
-  SmallVector<unsigned, 3> ret = {1, 1};
-  do {
-    if (ret[0] * ret[1] >= numWarps)
-      break;
-    if (tensorShape[0] / (shapePerWarp.first * 2) / ret[0] >=
-        tensorShape[1] / shapePerWarp.second / ret[1]) {
-      if (ret[0] < tensorShape[0] / shapePerWarp.first) {
-        ret[0] *= 2;
-      } else {
-        ret[1] *= 2;
-      }
-    } else {
-      ret[1] *= 2;
-    }
-  } while (true);
-
-  if (ret[1] * shapePerWarp.second > tensorShape[1]) {
-    return {ret[1], ret[0]};
-  }
-
-  return ret;
-}
-
-SmallVector<unsigned, 3>
 warpsPerTileMFMA(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
                  std::pair<int64_t, int64_t> shapePerWarp) {
-  return warpsPerTile(dotOp, shape, numWarps, shapePerWarp);
+  return LLVM::HCU::chooseMatrixWarpsPerTile(dotOp, shape, numWarps, shapePerWarp);
 }
 
 SmallVector<unsigned, 3>
 warpsPerTileWMMA(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
                  std::pair<int64_t, int64_t> shapePerWarp) {
-  return warpsPerTile(dotOp, shape, numWarps, shapePerWarp);
+  return LLVM::HCU::chooseMatrixWarpsPerTile(dotOp, shape, numWarps, shapePerWarp);
 }
 
 std::optional<ttg::DotOperandEncodingAttr>
@@ -999,23 +890,8 @@ public:
     //        can only consume kBase elements from each thread.
     //    Note that we cannot have larger kPack since kPack = 2 means
     //    ds_read_b128, which is the largest vector size for shared memory load.
-    auto kWidth = kBase;
-
-    // We want to extend kWidth by kPack (kPack=1 means no extension)
-    // to increase ds_read vector size
-    // However, in FA, the second dot can only use kWidth = kBase since it's
-    // limited by the result of the first dot, which is of mfmaLayout.
-    auto isDotChainTail = isChainDotTail(dotOp);
-    if (!isDotChainTail)
-      kWidth *= kPack;
-
-    // For FA fwd kernel with f16 elementTy, we limit the 2nd dot to have
-    // kWidth = 4 so that the coversion from #mma (result of 1st dot)
-    // to #dotOp (operand 0 of 2nd dot) is a no-op.
-    // TODO (lixun): relax the condition for 8-bit elementTy.
-    if (is16BitElemTy && isDotChainTail) {
-      kWidth = 4;
-    }
+    auto kWidth =
+        LLVM::HCU::chooseMatrixOperandKWidth(dotOp, kBase, kPack, is16BitElemTy);
     // TODO: HCU need check!
     // // For FA bwd kernel (detected using hasTransInDefChain), depending on
     // // whether the dot is a head or tail in the chain, we adjust the kWidth

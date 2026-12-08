@@ -1,4 +1,5 @@
 #include "TritonHCUGPUTransforms/Passes.h"
+#include "Analysis/MemoryAccess.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -204,85 +205,25 @@ bool isByteOffsetSmallerThan2GB(triton::AddPtrOp addPtrOp,
   return byteOfst <= szLimit2GB;
 }
 
-bool isFuncArgWith32bitPtrRange(mlir::Value value) {
-  if (value.getDefiningOp())
-    return false;
-
-  mlir::BlockArgument blockArg = mlir::cast<mlir::BlockArgument>(value);
-  auto blk = blockArg.getOwner();
-  auto funcOp = dyn_cast_or_null<tt::FuncOp>(blk->getParentOp());
-
-  if (funcOp && blk == &funcOp->getRegion(0).front()) {
-    for (auto [idx, arg] : llvm::enumerate(funcOp.getArguments())) {
-      if (arg != value)
-        continue;
-      auto attr = funcOp.getArgAttrOfType<IntegerAttr>(idx, "tt.pointer_range");
-      return attr && attr.getInt() <= 32;
-    }
-  }
-
-  return false;
-}
-
-// Quick analysis on the Triton IR to decide if we can safely use
-// buffer operations
+// Check the shared address form before consulting the pass's range facts.
 bool canUseBufferOps(Value ptr,
                      const DenseMap<Value, SetVector<Operation *>> &assumptions,
                      std::shared_ptr<DataFlowSolver> solver,
                      bool analyzeSmallTensorOfst) {
-  // 1. Check if the pointer is uniform: i.e., if it comes from a uniform
-  // pointer(splatted) and non-uniform offset addition
-
   LDBG("Buffer op checks for: " << ptr);
-  // flagtree tle:
-  // tt.store(smem_ptr + offsets) matches the buffer op rewrite pattern,
-  // check the ptr's address space to avoid incorrectly matching a
-  // shared-memory write as a buffer store.
-  if (auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType()))
-    if (auto ptrTy = dyn_cast<triton::PointerType>(tensorTy.getElementType()))
-      if (ptrTy.getAddressSpace() == 3) // 3 = shared/LDS
-        return false;
-
-  auto addPtrOp = ptr.getDefiningOp<triton::AddPtrOp>();
-  if (!addPtrOp)
+  auto address = triton::HCU::matchBufferAddress(ptr);
+  if (!address)
     return false;
 
-  auto maybeSplatOp = addPtrOp.getPtr().getDefiningOp<triton::SplatOp>();
-  if (!maybeSplatOp)
-    return false;
-  LDBG("Pattern matched");
-
-  // 2. check if the offset is either 32 or 64-bit.
-  Value offset = addPtrOp.getOffset();
-  auto ofstBit =
-      cast<RankedTensorType>(offset.getType()).getElementTypeBitWidth();
-  LLVM_DEBUG(llvm::dbgs() << "offset bits:" << ofstBit << "\n");
-
-  // TODO: step 3 and 4 can be reversed to further optimize for performance.
-  // When the base-ptr is func argument and has tt.pointer_range=32 attribute,
-  // it's safe to promote the mem-op into buffer-op even if offset is a 64-bit
-  // value. If this is the case, offset need to be cast down to 32-bit.
-
-  // 3. Bail out if ofst cannot fit in 32-bit.
-  if (ofstBit != 32)
-    return false;
-
-  // 4. If the base is function formal argument which has attribute
-  //  tt.point_range=32, then it's safe to promote this memory op into
-  //  bufferOp. In this case, if offset is 64-bit, we should cast it down to
-  //  32-bit.
   if (!analyzeSmallTensorOfst &&
-      isFuncArgWith32bitPtrRange(maybeSplatOp.getSrc())) {
+      triton::HCU::hasBufferArgumentRange(address->base)) {
     LDBG("base-ptr as tt.pointer_range=32 attribute");
     return true;
   }
-
-  // Note: seeem unnecessary to check this here. current reserve this feature
-  // and need remove in future ?
-  if (isFuncArgPtrWithNonNegativeAssumption(maybeSplatOp.getSrc(), assumptions))
+  if (isFuncArgPtrWithNonNegativeAssumption(address->base, assumptions))
     return true;
-
-  return isByteOffsetSmallerThan2GB(addPtrOp, std::move(solver));
+  return isByteOffsetSmallerThan2GB(ptr.getDefiningOp<triton::AddPtrOp>(),
+                                   std::move(solver));
 }
 
 // Extract stride of the blocked offset of LD/ST ops.
@@ -598,9 +539,13 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
 
       auto bufferLoadOp = [&]() {
         if constexpr (std::is_same_v<SourceOp, triton::LoadOp>) {
-          return triton::hcugpu::BufferLoadOp::create(
+          auto load = triton::hcugpu::BufferLoadOp::create(
               rewriter, op->getLoc(), op.getType(), basePtr, tensorOffset,
               blockStride, op.getCache(), maybeMask, maybeOther);
+          if (!analyzeSmallTensorOfst &&
+              triton::HCU::hasBufferArgumentRange(basePtr) && !op.getIsVolatile())
+            load->setAttr(triton::HCU::kBufferLoadFromSmallTensor, rewriter.getUnitAttr());
+          return load;
         } else if constexpr (std::is_same_v<
                                  SourceOp,
                                  triton::gpu::AsyncCopyGlobalToLocalOp>) {

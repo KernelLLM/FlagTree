@@ -4,10 +4,18 @@ from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from .layout_wave_policy import WAVE_PASSES, policy_setting
+from .layout_num_warps import bind_num_warps, search_num_warps
+from .layout_wave_supply import SUPPLY_DEPLOYMENTS
+from .layout_analytic import (SERVICE_PROFILE_MAX_BYTES, bind_analytic_options, search_analytic_layouts, unified_deployment, UNIFIED_DISABLED_OPTIONS,
+                              READ_WINDOW_SCENARIOS, masked_vmem_option, read_window_option, take_validated_stage,
+                              validate_compact_profiles, validate_comparison_payloads, validate_composition_profiles,
+                              validate_masked_vmem_profiles, validate_read_window_profiles)
 from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
+import json
 import tempfile
 import re
 import subprocess
@@ -42,11 +50,134 @@ def _retarget_clang_args(clang_args, asm_text):
     if not m:
         return args
     return [f"-mcpu={m.group(1)}" if str(a).startswith("-mcpu=") else a for a in args]
+_LAYOUT_MODEL_STAGE = "after-f32-dot-tc-remove-layout-conversions-before-optimize-thread-locality-v1"
+
+
+def _layout_tuning_pass_kind():
+    if os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") in ("off", *WAVE_PASSES):
+        # This pipeline is bound from the actual JIT launch, before cache lookup.
+        # Its ordinary lowering must not enter a second experimental IR pass.
+        return None
+    if os.environ.get("FLAGTREE_LAYOUT_TUNING", "") in ("", "0", "false"):
+        return None
+    if os.environ.get("FLAGTREE_NICETREE_DP", "") not in ("", "0", "false"):
+        raise ValueError("Select one layout pass per compilation; native tuning and NiceTree DP are mutually exclusive")
+    kind = os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS", "model")
+    if kind not in ("model", "program-cost", "early-analytic"):
+        raise ValueError("FLAGTREE_LAYOUT_TUNING_PASS must be model, program-cost or early-analytic")
+    model = tuple(os.environ.get("FLAGTREE_LAYOUT_TUNING_" + key, "")
+                  for key in ("JOINT_MODEL", "JOINT_MODEL_SHA256", "JOINT_POLICY"))
+    if kind == "early-analytic":
+        if any(model) or os.environ.get("FLAGTREE_LAYOUT_TUNING_PRICE", ""):
+            raise ValueError("early analytic search forbids learned weights and ProgramCost prices")
+        if os.environ.get("FLAGTREE_LAYOUT_TUNING_MODE", "search") != "search":
+            raise ValueError("early analytic runtime requires search mode")
+        if os.environ.get("FLAGTREE_LAYOUT_TUNING_ALGORITHM", "beam") != "beam":
+            raise ValueError("early analytic runtime currently supports structural beam search")
+        if os.environ.get("FLAGTREE_LAYOUT_TUNING_CANDIDATE_POLICY", "legacy") != "legacy":
+            raise ValueError("early analytic runtime requires structural legacy proposals")
+        return kind
+    if kind == "program-cost" and any(model):
+        raise ValueError("ProgramCost pass forbids learned-model options; no mixed scoring")
+    if kind == "model":
+        if os.environ.get("FLAGTREE_LAYOUT_TUNING_PRICE", ""):
+            raise ValueError("Model pass forbids price tables and ProgramCost fallback")
+        if any(os.environ.get("FLAGTREE_LAYOUT_TUNING_" + key, "0") != "0"
+               for key in ("SEMANTIC_FEATURES", "EXTENDED_ACCESS")):
+            raise ValueError("Model pass uses its own fact analysis; historical experimental feature flags are forbidden")
+        mode = os.environ.get("FLAGTREE_LAYOUT_TUNING_MODE", "analyze")
+        if mode in ("probe", "replay") and any(model):
+            raise ValueError("Unranked layout probe/replay forbids model weights")
+        replay_trial = os.environ.get("FLAGTREE_LAYOUT_TUNING_REPLAY_TRIAL", "")
+        if mode == "replay" and (not replay_trial.isdigit() or int(replay_trial) < 0):
+            raise ValueError("Replay mode requires a non-negative layout trial number")
+        if mode != "replay" and replay_trial:
+            raise ValueError("FLAGTREE_LAYOUT_TUNING_REPLAY_TRIAL is valid only in replay mode")
+        facts_only = mode in ("analyze", "enumerate", "probe", "replay") and not any(model)
+        if not facts_only and (not all(model) or model[2] != "generic-current-layout-v114"):
+            raise ValueError("Model pass requires stage-bound generic-current-layout-v114 weights; older facts require retraining")
+    return kind
+
+
+def _wave_policy_cache_suffix():
+    from .layout_atomic_exchange import selected_policy as atomic_exchange_policy
+    from .layout_grid_predicate import selected_policy as grid_predicate_policy
+    from .layout_keyed_workload import selected_policy as keyed_workload_policy
+    from .layout_loop_operand_span import POLICY as operand_span_policy, enabled as operand_span_enabled
+    from .layout_masked_mean import selected_policy as masked_mean_policy
+    from .layout_matrix_pressure import selected_policy as matrix_pressure_policy
+    from .wave_generator.wave_policy import online_wave_pass, rank_state_budget, register_reduction_pool_enabled
+
+    grouped_price = None
+    if policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE") == "1":
+        from .layout_grouped_read_price import POLICY as grouped_price
+
+    recurrence_price = None
+    if policy_setting("FLAGTREE_WAVE_DUAL_RECURRENCE_PRICE") == "1":
+        from .layout_dual_recurrence_price import POLICY as recurrence_price
+
+    dual_paged_price = None
+    if policy_setting("FLAGTREE_WAVE_DUAL_PAGED_PRICE") == "1":
+        from .layout_dual_paged_price import POLICY as paged_policy, PRICE_SHA256
+        dual_paged_price = f"{paged_policy}-{PRICE_SHA256}"
+
+    linked_matrix_price = None
+    if policy_setting("FLAGTREE_WAVE_LINKED_MATRIX_PRICE") == "1":
+        from .layout_linked_matrix_price import POLICY, data as linked_stage_data
+
+        linked_matrix_price = f"{POLICY}-{linked_stage_data()['training_sha256']}"
+
+    policies = (matrix_pressure_policy(), masked_mean_policy(), atomic_exchange_policy(),
+                operand_span_policy if operand_span_enabled() else None, grid_predicate_policy(),
+                keyed_workload_policy(), grouped_price, recurrence_price, dual_paged_price, linked_matrix_price)
+    suffix = ""
+    pass_name = online_wave_pass()
+    if register_reduction_pool_enabled(pass_name):
+        suffix += "-register-reduction-pool-v1"
+    if (state_cap := rank_state_budget(pass_name)) is not None:
+        suffix += f"-rank-states{state_cap}-no-deadline"
+    return suffix + "".join(f"-{policy}" for policy in policies if policy)
 
 
 @dataclass(frozen=True)
 class HIPOptions:
+    # Canonical JIT-bound payload. Empty keeps the experiment disabled.
+    layout_workload_context: str = ""
+    layout_execution_context: str = ""
+    layout_storage_context: str = ""
+    layout_analytic_profile: str = ""
+    layout_analytic_fallback_profile: str = ""
+    layout_analytic_resource_fallback_profile: str = ""
+    layout_analytic_r17_special_prices: str = ""
+    layout_analytic_read_window_review_profiles: Tuple[str, ...] = ()
+    layout_analytic_fallback_ties: bool = False
+    layout_analytic_sector_prices: str = ""
+    layout_analytic_collective_fallback: bool = False
+    layout_analytic_mmac_fallback: bool = False
+    layout_analytic_mmac_issue_supply: str = ""
+    layout_analytic_wave_pair: bool = False
+    layout_analytic_loop_exchange: bool = False
+    layout_analytic_sector_issue_supply: str = ""
+    layout_analytic_allow_assumptions: bool = False
+    layout_analytic_project_layouts: bool = False
+    layout_analytic_hoist_loop_offsets: bool = True
+    layout_analytic_thread_locality: bool = False
+    layout_analytic_buffer_composition: bool = False
+    layout_analytic_compact_mask: bool = False
+    layout_analytic_masked_vmem: bool = False
+    layout_analytic_buffer_read_window: bool = False
+    layout_analytic_deployment: str = "guarded"
+    layout_analytic_unified_task_budget: int = 1_000_000
+    layout_analytic_comparison_profiles: Tuple[str, ...] = ()
+    layout_analytic_trials: int = 64
+    layout_analytic_candidates: int = 12
+    layout_analytic_beam: int = 3
+    layout_analytic_mmac_operand_placement: bool = False
     num_warps: int = 4
+    layout_num_warps: Tuple[int, ...] = ()
+    layout_wave_k: int = None
+    layout_wave_x: int = None
+    layout_wave_policy: str = ""
     waves_per_eu: int = 1
     num_stages: int = 2
     num_ctas: int = 1
@@ -120,6 +251,156 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
+        placement = self.layout_analytic_mmac_operand_placement
+        if type(placement) is not bool:
+            raise ValueError("early MMAC operand placement option must be bool")
+        if placement and (self.arch != "gfx936" or self.layout_analytic_profile or self.layout_num_warps
+                          or self.wasp_enabled or self.num_ctas != 1):
+            raise ValueError("early MMAC operand placement requires ordinary single-CTA gfx936 compilation")
+        if self.layout_analytic_sector_prices:
+            from .layout_sector_search import validate_prices
+            if not self.layout_analytic_fallback_profile or not self.layout_analytic_fallback_ties or self.arch != "gfx936":
+                raise ValueError("sector service requires the calibrated BW1000 fallback comparison")
+            validate_prices(self.layout_analytic_sector_prices)
+        if type(self.layout_analytic_collective_fallback) is not bool or (
+                self.layout_analytic_collective_fallback and (not self.layout_analytic_fallback_profile or
+                                                              self.arch != "gfx936")):
+            raise ValueError("projected collective fallback requires an ordinary BW1000 fallback profile")
+        if type(self.layout_analytic_mmac_fallback) is not bool or (
+                self.layout_analytic_mmac_fallback and (not self.layout_analytic_collective_fallback or
+                                                        self.wasp_enabled or self.num_ctas != 1)):
+            raise ValueError("projected MMAC fallback requires the single-CTA BW1000 collective path")
+        if type(self.layout_analytic_sector_issue_supply) is not str:
+            raise ValueError("sector issue supply mode must be a string")
+        if self.layout_analytic_sector_issue_supply:
+            from .layout_mmac_issue_supply import ISSUE_SUPPLY_DEPTH
+            if self.layout_analytic_sector_issue_supply not in ISSUE_SUPPLY_DEPTH or not self.layout_analytic_sector_prices:
+                raise ValueError("sector issue supply requires a supported depth and measured sector prices")
+        if type(self.layout_analytic_wave_pair) is not bool or (
+                self.layout_analytic_wave_pair and not self.layout_analytic_collective_fallback):
+            raise ValueError("wave-pair comparison requires the ordinary projected-layout pool")
+        if type(self.layout_analytic_loop_exchange) is not bool or (
+                self.layout_analytic_loop_exchange and not self.layout_analytic_mmac_issue_supply):
+            raise ValueError("loop collective exchange requires the ordinary issue-supply path")
+        if type(self.layout_analytic_mmac_issue_supply) is not str:
+            raise ValueError("projected MMAC issue supply mode must be a string")
+        if self.layout_analytic_mmac_issue_supply:
+            from .layout_mmac_issue_supply import ISSUE_SUPPLY_DEPTH
+            if (not self.layout_analytic_mmac_fallback or
+                    self.layout_analytic_mmac_issue_supply not in ISSUE_SUPPLY_DEPTH):
+                raise ValueError("projected MMAC issue supply requires an enabled replica fallback and a known mode")
+        if type(self.layout_analytic_fallback_ties) is not bool or (
+                self.layout_analytic_fallback_ties and not self.layout_analytic_fallback_profile):
+            raise ValueError("shared-traffic tie selection requires a fallback profile")
+        if self.layout_analytic_unified_task_budget != 1_000_000:
+            from .layout_unified_scoring import unified_task_budget
+
+            unified_task_budget(self.layout_analytic_unified_task_budget)
+        if self.layout_analytic_read_window_review_profiles != ():
+            from .layout_analytic import validate_read_window_review_profiles
+
+            if self.layout_analytic_deployment != "unified" or not self.layout_analytic_resource_fallback_profile:
+                raise ValueError("cross-W read window review requires unified scoring and the resource profile")
+            validate_read_window_review_profiles(self.layout_analytic_read_window_review_profiles)
+        if self.layout_analytic_r17_special_prices != "":
+            from .layout_sector_search import validate_prices
+
+            if (not isinstance(self.layout_analytic_r17_special_prices, str)
+                    or len(self.layout_analytic_r17_special_prices.encode()) > SERVICE_PROFILE_MAX_BYTES
+                    or self.layout_analytic_deployment != "unified"
+                    or not self.layout_analytic_resource_fallback_profile):
+                raise ValueError("invalid unified R17 mechanism options")
+            validate_prices(self.layout_analytic_r17_special_prices)
+        if self.layout_analytic_resource_fallback_profile != "":
+            from .layout_analytic import validate_resource_fallback_profile
+
+            validate_resource_fallback_profile(self.layout_analytic_resource_fallback_profile)
+            if (self.layout_analytic_deployment != "unified" or not self.layout_analytic_profile
+                    or self.arch != "gfx936"):
+                raise ValueError("resource fallback requires unified gfx936 analytic scoring")
+        if self.layout_analytic_fallback_profile:
+            fallback = self.layout_analytic_fallback_profile
+            if (not self.layout_analytic_profile or self.layout_analytic_deployment != "guarded"
+                    or not isinstance(fallback, str) or len(fallback.encode()) > SERVICE_PROFILE_MAX_BYTES):
+                raise ValueError("calibrated-first selection requires guarded and structural profiles")
+            if json.loads(fallback).get("structural_wave_exposure") != "bw1000-issue-dependency-v1" or (
+                    json.loads(fallback).get("structural_service_demand") != "rank-only-v1"):
+                raise ValueError("calibrated fallback requires a BW1000 wave supply profile")
+        if self.layout_analytic_profile:
+            if (not isinstance(self.layout_analytic_profile, str) or
+                len(self.layout_analytic_profile.encode()) > SERVICE_PROFILE_MAX_BYTES):
+                raise ValueError("invalid analytic service profile payload")
+            if self.arch != "gfx936":
+                raise ValueError("early analytic version 1 currently targets gfx936")
+            if type(self.layout_analytic_allow_assumptions) is not bool:
+                raise ValueError("analytic assumption mode must be bool")
+            if self.layout_analytic_deployment in SUPPLY_DEPLOYMENTS:
+                profile = json.loads(self.layout_analytic_profile)
+                if (not self.layout_analytic_allow_assumptions or profile.get("structural_service_demand") != "rank-only-v1"
+                        or profile.get("structural_wave_exposure") != "bw1000-issue-dependency-v1"):
+                    raise ValueError("wave supply selection requires the conditional BW1000 issue and dependency profile")
+            if self.layout_analytic_deployment == "unified" and any(
+                    getattr(self, name) != value for name, value in UNIFIED_DISABLED_OPTIONS.items()):
+                raise ValueError("unified analytic deployment requires legacy selectors to be disabled")
+            if self.layout_analytic_deployment not in ("guarded", "unified", "preserved", *SUPPLY_DEPLOYMENTS):
+                raise ValueError("invalid analytic deployment mode")
+            if type(self.layout_analytic_project_layouts) is not bool or (
+                self.layout_analytic_project_layouts and self.layout_analytic_deployment not in ("guarded", "unified")
+            ):
+                raise ValueError("pre-score layout cleanup requires guarded analytic deployment")
+            if type(self.layout_analytic_hoist_loop_offsets) is not bool or (
+                not self.layout_analytic_hoist_loop_offsets and not self.layout_analytic_project_layouts
+            ):
+                raise ValueError("changing early loop offset hoisting requires pre-score layout cleanup")
+            if type(self.layout_analytic_thread_locality) is not bool or (
+                self.layout_analytic_thread_locality and not self.layout_analytic_project_layouts
+            ):
+                raise ValueError("early thread locality requires pre-score layout cleanup")
+            profiles = self.layout_analytic_comparison_profiles
+            if (not isinstance(profiles, tuple) or
+                any(not isinstance(p, str) or not 0 < len(p.encode()) <= SERVICE_PROFILE_MAX_BYTES for p in profiles)):
+                raise ValueError("invalid analytic comparison profile payload")
+            validate_comparison_payloads(profiles)
+            if profiles and self.layout_analytic_deployment not in ("guarded", "unified"):
+                raise ValueError("comparison profiles require guarded analytic deployment")
+            if type(self.layout_analytic_buffer_composition) is not bool:
+                raise ValueError("analytic buffer composition option must be bool")
+            if type(self.layout_analytic_buffer_read_window) is not bool:
+                raise ValueError("analytic buffer read window option must be bool")
+            if type(self.layout_analytic_compact_mask) is not bool:
+                raise ValueError("analytic compact mask option must be bool")
+            if self.layout_analytic_masked_vmem:
+                if (self.arch != "gfx936" or not self.layout_analytic_allow_assumptions or
+                        self.layout_analytic_deployment != "guarded"):
+                    raise ValueError("masked VMEM experiment requires guarded gfx936 service comparison")
+                validate_masked_vmem_profiles((self.layout_analytic_profile, *profiles))
+            if self.layout_analytic_compact_mask:
+                if (self.arch != "gfx936" or not self.layout_analytic_allow_assumptions or
+                    not self.layout_analytic_project_layouts or self.layout_analytic_hoist_loop_offsets):
+                    raise ValueError("compact mask comparison requires the gfx936 profile and both early loop projections")
+                validate_compact_profiles((self.layout_analytic_profile, *profiles))
+            composition_primary = self.layout_analytic_profile
+            composition_profiles = profiles
+            if self.layout_analytic_buffer_read_window:
+                if not self.layout_analytic_allow_assumptions or not self.layout_analytic_project_layouts:
+                    raise ValueError("buffer read window requires the experimental profile and early layout cleanup")
+                composition_primary = validate_read_window_profiles(composition_primary, profiles[:READ_WINDOW_SCENARIOS])
+                composition_profiles = profiles[READ_WINDOW_SCENARIOS:]
+            if self.layout_analytic_buffer_composition:
+                if not self.layout_analytic_allow_assumptions or not self.layout_analytic_project_layouts:
+                    raise ValueError("buffer composition requires the experimental profile and early layout cleanup")
+                validate_composition_profiles(composition_primary, composition_profiles)
+            elif self.layout_analytic_buffer_read_window and composition_profiles:
+                raise ValueError("additional profile scenarios require the buffer composition experiment")
+            for value, limit in ((self.layout_analytic_trials, 4096), (self.layout_analytic_candidates, 32), (self.layout_analytic_beam, 32)):
+                if type(value) is not int or not 1 <= value <= limit:
+                    raise ValueError("invalid analytic search budget")
+        if self.layout_execution_context:
+            from triton.runtime._layout_model_context import parse_context
+            parse_context(self.layout_execution_context)
+        if self.layout_workload_context:
+            from triton.runtime._layout_context import parse_context
+            parse_context(self.layout_workload_context)
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -149,11 +430,90 @@ class HIPOptions:
     def hash(self):
         values = dict(self.__dict__)
         values["extern_libs"] = extern_libs_hash(self.extern_libs)
-        key = '_'.join([f'{name}-{val}' for name, val in values.items()])
+        key = '_'.join([f'{name}-{val}' for name, val in values.items()
+                        if (not name.startswith("layout_analytic_") or self.layout_analytic_profile or
+                            (name == "layout_analytic_mmac_operand_placement" and val)) and
+                        (name not in ("layout_analytic_collective_fallback", "layout_analytic_mmac_fallback",
+                                      "layout_analytic_mmac_issue_supply", "layout_analytic_loop_exchange", "layout_analytic_sector_issue_supply", "layout_analytic_wave_pair",
+                                      "layout_analytic_resource_fallback_profile", "layout_analytic_r17_special_prices",
+                                      "layout_analytic_read_window_review_profiles") or val) and
+                        (name not in ("layout_wave_k", "layout_wave_x") or val is not None) and
+                        (name != "layout_wave_policy" or val) and
+                        (name != "layout_storage_context" or val) and
+                        (name != "layout_analytic_unified_task_budget" or val != 1_000_000) and
+                        (name not in ("layout_workload_context", "layout_execution_context", "layout_num_warps") or val)])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 class HIPBackend(BaseBackend):
+    supports_layout_workload_context = True
+
+    def uses_default_layout(self, options):
+        selected = os.getenv("FLAGTREE_LAYOUT_TUNING_PASS")
+        enabled = os.getenv("FLAGTREE_LAYOUT_TUNING")
+        wave = (selected in WAVE_PASSES and enabled not in ("", "0", "false")
+                or selected is None and enabled is None)
+        return (self.target.arch == "gfx936" and (knobs.runtime.override_arch or self.target.arch) == "gfx936"
+                and wave
+                and os.getenv("FLAGTREE_NICETREE_DP", "") in ("", "0", "false")
+                and (selected in WAVE_PASSES or unified_deployment(options)) and options.get("num_ctas", 1) == 1
+                and not options.get("wasp_enabled") and not options.get("layout_analytic_mmac_operand_placement")
+                and not options.get("layout_workload_context"))
+
+    def uses_layout_execution_context(self):
+        return _layout_tuning_pass_kind() in ("model", "early-analytic")
+
+    def uses_layout_storage_separation(self, options):
+        return _layout_tuning_pass_kind() == "early-analytic" and not unified_deployment(options) and (
+            read_window_option(options) or masked_vmem_option(options))
+
+    def uses_layout_storage_views(self, execution_context):
+        if policy_setting("FLAGTREE_WAVE_DUAL_PAGED_PRICE") != "1":
+            return False
+        from .layout_dual_paged_price import accepts_context
+        return accepts_context(execution_context)
+
+    def bind_layout_num_warps(self, options):
+        kind = _layout_tuning_pass_kind()
+        if kind == "early-analytic" or (options.get("layout_execution_context") and self.uses_default_layout(options)):
+            wave = kind is None
+            bound = bind_analytic_options(dict(options, layout_analytic_deployment="unified") if wave else options)
+            if bound["layout_analytic_deployment"] == "unified":
+                # The Wave scorer consumes the same projected IR as its frozen pool.
+                bound["layout_analytic_project_layouts"] = True
+                bound["layout_analytic_hoist_loop_offsets"] = False
+                from .layout_unified_scoring import DEFAULT_TASK_BUDGET, unified_task_budget
+                from .wave_generator.wave_policy import generator_config
+                generator = generator_config(k=options.get("layout_wave_k"), x=options.get("layout_wave_x"))
+                bound.update(layout_wave_k=generator["k"], layout_wave_x=generator["x"],
+                             layout_wave_policy=_wave_policy_cache_suffix())
+
+                budget = unified_task_budget(options.get("layout_analytic_unified_task_budget",
+                    os.getenv("FLAGTREE_EARLY_ANALYTIC_UNIFIED_TASK_BUDGET", "1500000")))
+                if budget != DEFAULT_TASK_BUDGET or "layout_analytic_unified_task_budget" in options:
+                    bound["layout_analytic_unified_task_budget"] = budget
+            elif options.get("layout_analytic_unified_task_budget", 1_000_000) != 1_000_000:
+                raise ValueError("an increased analytic task budget requires unified scoring")
+            return bound
+        if (options.get("layout_analytic_unified_task_budget", 1_000_000) != 1_000_000 or
+                options.get("layout_analytic_profile") or options.get("layout_analytic_fallback_profile") or
+                options.get("layout_analytic_resource_fallback_profile") or
+                options.get("layout_analytic_r17_special_prices") or
+                options.get("layout_analytic_read_window_review_profiles") or
+                options.get("layout_analytic_fallback_ties") or options.get("layout_analytic_sector_prices") or
+                options.get("layout_analytic_collective_fallback") or options.get("layout_analytic_mmac_fallback") or
+                options.get("layout_analytic_mmac_issue_supply") or options.get("layout_analytic_loop_exchange") or options.get("layout_analytic_sector_issue_supply") or
+                options.get("layout_analytic_wave_pair") or
+                options.get("layout_analytic_allow_assumptions") or
+                options.get("layout_analytic_comparison_profiles") or options.get("layout_analytic_project_layouts") or
+                not options.get("layout_analytic_hoist_loop_offsets", True) or
+                options.get("layout_analytic_thread_locality") or
+                options.get("layout_analytic_buffer_composition") or options.get("layout_analytic_buffer_read_window") or
+                options.get("layout_analytic_compact_mask") or options.get("layout_analytic_masked_vmem")):
+            raise ValueError("analytic options require the independent early-analytic pass")
+        enabled = (kind == "model" and
+                   os.environ.get("FLAGTREE_LAYOUT_TUNING_MODE", "analyze") == "search")
+        return bind_num_warps(options, enabled=enabled)
     instrumentation = None
     supports_native_tensor_specialization = False
 
@@ -203,6 +563,7 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+        args.update(self.bind_layout_num_warps(opts))
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -429,7 +790,7 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_ttgir(mod, metadata, options):
+    def _make_ttgir_before_layout_slot(mod, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse node transfers before inserting the implicit runtime arguments,
@@ -456,21 +817,148 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_process_shared_memory_hint(pm)  # flagtree hints
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
-        # begin flagtree tle
-        tle.passes.add_select_encodings(pm)
-        tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
-        tle.passes.add_optimize_local_pointer_stores(pm)
-        # end flagtree tle
-        hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
-                                                 options.mmac_layout_force)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        return pm
+
+    @staticmethod
+    def make_ttgir_layout_prefix(mod, options, *, prepare_addresses=True):
+        pm = HIPBackend._make_ttgir_before_layout_slot(mod, options)
+        if (prepare_addresses and options.layout_analytic_profile and options.layout_analytic_deployment == "guarded"
+                and not options.layout_analytic_thread_locality
+                and knobs.hcu.use_buffer_ops):
+            profile = json.loads(options.layout_analytic_profile)
+            if "buffer_memory" in profile or "buffer_concurrency" in profile:
+                # Normalize addresses once per wave branch. Layout trials only
+                # materialize encodings and score the resulting early TTGIR.
+                HIPBackend._add_ttgir_address_passes(pm, options)
+        pm.run(mod, 'make_ttgir_layout_prefix')
+
+    @staticmethod
+    def _layout_address_options(options):
+        return dict(arch=options.arch, buffer_ops=knobs.hcu.use_buffer_ops,
+                    buffer_atomics=knobs.hcu.use_buffer_atomics,
+                    small_tensor_range=knobs.hcu.buffer_ops_analyze_small_tensor_range)
+
+    @staticmethod
+    def _add_ttgir_address_passes(pm, options):
+        hcu.passes.ttgpuir.add_layout_address_passes(pm, **HIPBackend._layout_address_options(options))
+
+    @staticmethod
+    def make_ttgir(mod, metadata, options, *, validated_stages=None):
+        if options.layout_analytic_profile:
+            if options.layout_analytic_deployment == "unified":
+                from .layout_wave_pipeline import compile_wave
+                return compile_wave(mod, metadata, options, HIPBackend, validated_stages)
+            return search_analytic_layouts(mod, metadata, options, HIPBackend,
+                                           validated_stages=validated_stages)
+        if options.layout_num_warps:
+            return search_num_warps(mod, metadata, options, HIPBackend)
+        pm = HIPBackend._make_ttgir_before_layout_slot(mod, options)
+        # Both independent scoring passes run at the user-selected early slot.
+        # Model scoring has no operator-family or ProgramCost fallback route.
+        _layout_kind = _layout_tuning_pass_kind()
+        if options.layout_analytic_mmac_operand_placement:
+            if _layout_kind is not None or os.environ.get("FLAGTREE_NICETREE_DP", "") not in ("", "0", "false"):
+                raise ValueError("early MMAC operand placement requires the ordinary early layout pipeline")
+            pm.run(mod, 'make_ttgir_layout_prefix')
+            plan = hcu.select_early_mmac_operand_placement(mod, options.kpack, options.matrix_instr_nonkdim,
+                                                           options.mmac_layout_force)
+            mod = HIPBackend.make_ttgir_after_layout_slot(mod, metadata, options)
+            selection = json.loads(plan)
+            metadata["layout_analytic_mmac_placement"] = {
+                "early_selection": selection,
+                "materialization": (json.loads(hcu.apply_early_mmac_operand_placement(mod, plan))
+                                    if selection["available"] else {"available": False}),
+            }
+            return mod
+        if _layout_kind == "model":
+            hcu.passes.ttgpuir.add_layout_model_tuning(
+                pm, options.num_stages, options.arch, options.matrix_instr_nonkdim,
+                options.kpack, options.mmac_layout_force, options.layout_execution_context)
+        elif _layout_kind == "program-cost":
+            hcu.passes.ttgpuir.add_layout_program_cost_tuning(pm)
+        return HIPBackend.make_ttgir_after_layout_slot(mod, metadata, options, pm)
+
+    @staticmethod
+    def make_ttgir_after_layout_slot(mod, metadata, options, pm=None):
+        """Shared production suffix starting at the layout tuning slot.
+
+        Ordinary compilation passes its existing manager to preserve the
+        complete pass sequence. Explicit candidate replay starts a manager
+        here and therefore runs exactly the same following transforms.
+        """
+        if options.layout_analytic_profile:
+            if pm is not None:
+                raise ValueError("analytic candidates must already be at the declared early slot")
+            # Version 1 is a closed blocked/slice semantic scope. Preserve its
+            # exact ownership until direct LLVM conversion; later layout and
+            # thread-locality choices would invalidate early service geometry.
+            metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+            metadata["layout_analytic_pipeline"] = "preserved-early-blocked-v1"
+            return mod
+        if pm is None:
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+        # Same native builders as the model's read-only candidate projection.
+        hcu.passes.ttgpuir.add_layout_thread_locality_and_tle(pm)
+        #: ---- nice 树 DP 的**独立开关**（论文 §3.2.1，实验用） ------------------
+        #:
+        #: ⚠️ 注意**改这里**，不是 `compiler.py`：那个文件末尾把 `HIPBackend` 整个替换成了
+        #: `compiler_hcu.HIPBackend`（`from .compiler_hcu import HIPBackend ... HIPBackend =
+        #: HCUHIPBackend`），所以在 `compiler.py` 里改 `make_ttgir` 是一段**死代码** ——
+        #: 症状是"开关设了、pass 也注册了，但一次都不跑"。
+        #:
+        #: `FLAGTREE_NICETREE_DP=1` 时用 DP 取代**做 layout 决策的那一步**；
+        #: `FLAGTREE_NICETREE_DP_SLOT` 选换哪一格（两格看到的 IR 完全不同）：
+        #:
+        #:   `matmul`（默认）：取代 `accelerate-matmul`（**早**）。这时 IR 里 dot 的累加器
+        #:       是 `#blocked`、操作数是 `#ttg.dot_op<{parent = #blocked}>`，**没有 smem
+        #:       流水线、没有 `hcug.buffer_*`** —— 和"在最终形态 dump 上测出来的价表"
+        #:       对不上（见 HANDOFF §3.5）。
+        #:   `mls`：取代 `mls-encoding-insertion`（**晚**，`accelerate-matmul` 照旧跑）。
+        #:       这时 dot 已经是 `#mma`/`dot_op@#mma`，但 `ttg.local_*` 还没被流水线造出来。
+        #:
+        #: 两条路后面那条 `remove_layout_conversions` 照旧收尾（convert 由"相邻两端 layout
+        #: 不同"在收尾时插，所以 DP 看到的都是**还没有 convert** 的 IR）。
+        #: 不设开关时走原管线，逐字节可比（A/B 与回退）。
+        #: `..._PRICE` / `..._GRAPH` / `..._DUMP` 分别是价表 JSON / 决策图 JSON / dump 路径。
+        _dp_on = os.environ.get("FLAGTREE_NICETREE_DP", "") not in ("", "0", "false")
+        _dp_slot = os.environ.get("FLAGTREE_NICETREE_DP_SLOT", "matmul")
+        _dp_at_matmul = _dp_on and _dp_slot == "matmul"
+        _dp_at_mls = _dp_on and _dp_slot == "mls"
+        if _dp_at_matmul:
+            if os.environ.get("FLAGTREE_NICETREE_DP_DEBUG"):
+                import sys as _sys
+                print("[nice-tree-dp] switch: slot=matmul env=%r price=%r graph=%r dump=%r topk=%r"
+                      % (os.environ.get("FLAGTREE_NICETREE_DP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_PRICE"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_GRAPH"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_DUMP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_TOPK")),
+                      file=_sys.stderr)
+            hcu.passes.ttgpuir.add_nice_tree_layout_dp(pm)
+            passes.ttgpuir.add_remove_layout_conversions(pm)
+        else:
+            hcu.passes.ttgpuir.add_layout_matmul_prefix(
+                pm, options.arch, options.matrix_instr_nonkdim,
+                options.kpack, options.mmac_layout_force)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
 
-        hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
+        #: 第二格：`FLAGTREE_NICETREE_DP_SLOT=mls` 时由 DP 接手这一步要定的 encoding。
+        if _dp_at_mls:
+            if os.environ.get("FLAGTREE_NICETREE_DP_DEBUG"):
+                import sys as _sys
+                print("[nice-tree-dp] switch: slot=mls env=%r price=%r graph=%r dump=%r topk=%r"
+                      % (os.environ.get("FLAGTREE_NICETREE_DP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_PRICE"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_GRAPH"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_DUMP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_TOPK")),
+                      file=_sys.stderr)
+            hcu.passes.ttgpuir.add_nice_tree_layout_dp(pm)
+        else:
+            hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
@@ -530,20 +1018,7 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
             hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
 
-        if knobs.hcu.use_buffer_ops:
-            hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
-            passes.common.add_canonicalizer(pm)
-            hcu.passes.ttgpuir.add_convert_to_buffer_ops(
-                pm,
-                options.arch,
-                knobs.hcu.use_buffer_atomics,
-                knobs.hcu.buffer_ops_analyze_small_tensor_range,
-            )
-
-        hcu.passes.ttgpuir.add_fold_true_cmpi(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_symbol_dce(pm)
+        HIPBackend._add_ttgir_address_passes(pm, options)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
@@ -922,18 +1397,80 @@ class HIPBackend(BaseBackend):
         return ret
 
     def add_stages(self, stages, options, language):
+        # The stage dictionary is created for a single compilation. Keep the
+        # validated outputs here, outside persistent metadata and cache keys.
+        validated = {} if (
+            options.layout_analytic_profile and not knobs.compilation.override
+            and not knobs.compilation.use_ir_loc and knobs.runtime.add_stages_inspection_hook is None
+        ) else None
         if language == Language.TRITON:
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
-            stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
+            if validated is None:
+                stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
+            else:
+                stages["ttgir"] = lambda src, metadata: self.make_ttgir(
+                    src, metadata, options, validated_stages=None if metadata.get("ir_override") else validated)
         elif language == Language.GLUON:
+            if options.layout_num_warps:
+                raise ValueError("num_warps layout search requires the Triton TTIR frontend")
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options)
-        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options)
-        stages["amdgcn"] = lambda src, metadata: self.make_amdgcn(src, metadata, options)
-        stages["hsaco"] = lambda src, metadata: self.make_hsaco(src, metadata, options)
+        def selected_options(metadata):
+            warps = metadata.get("num_warps", options.num_warps)
+            return options if warps == options.num_warps else replace(options, num_warps=warps)
+        def lower(name, stage, src, metadata):
+            if validated:
+                output = take_validated_stage(validated, name, src)
+                report = metadata["layout_analytic_search"]
+                if output is not None:
+                    report.setdefault("validated_backend_stages_reused", []).append(name)
+                    return output
+                report["normal_pipeline_repeats_frozen_winner_lowering"] = True
+            return stage(src, metadata, selected_options(metadata))
+        stages["llir"] = lambda src, metadata: lower("llir", self.make_llir, src, metadata)
+        stages["amdgcn"] = lambda src, metadata: lower("amdgcn", self.make_amdgcn, src, metadata)
+        stages["hsaco"] = lambda src, metadata: lower("hsaco", self.make_hsaco, src, metadata)
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
     def hash(self):
         version = subprocess.check_output([HIPBackend.path_to_rocm_clang(), "--version"], encoding='utf-8')
-        return f'{version}-{self.target}'
+        base = f'{version}-{self.target}'
+        kind = _layout_tuning_pass_kind()
+        if kind is None:
+            if not self.uses_default_layout({}):
+                return base
+            from .wave_generator.wave_policy import generator_defaults
+
+            generator = generator_defaults()
+            suffix = _wave_policy_cache_suffix()
+            return base + f"-wave-unified-k{generator['k']}-x{generator['x']}-late-codegen-score-only-width-v18" + suffix
+        keys = ("MODE", "TRIALS", "CANDIDATES", "BEAM", "REPLAY_TRIAL", "ALGORITHM", "DP_VARIABLES", "DP_STATES", "ORACLE_SPT_CAP",
+                "SEMANTIC_FEATURES", "EXTENDED_ACCESS", "CANDIDATE_POLICY", "CANDIDATE_POOL", "NUM_WARPS")
+        config = tuple((key, os.environ.get("FLAGTREE_LAYOUT_TUNING_" + key, "")) for key in keys)
+        revision = "v186" if kind == "model" else "v6.6" if kind == "early-analytic" else "v100"
+        payload = ("independent-layout-passes-" + revision, _LAYOUT_MODEL_STAGE, kind, config)
+        if kind == "early-analytic":
+            filename = os.environ.get("FLAGTREE_EARLY_ANALYTIC_PROFILE", "")
+            profile_sha = hashlib.sha256(Path(filename).read_bytes()).hexdigest() if filename else "explicit-in-options"
+            payload += ("analytic-service-v1-v2-v3+structural-beam+normal-suffix-equivalence-v1",
+                        profile_sha, os.environ.get("FLAGTREE_EARLY_ANALYTIC_ALLOW_ASSUMPTIONS", "0"))
+            if policy_setting("FLAGTREE_WAVE_LINKED_MATRIX_PRICE") == "1":
+                from .layout_linked_matrix_price import POLICY, data as linked_stage_data
+
+                payload += (POLICY, linked_stage_data()['training_sha256'])
+        elif kind == "model":
+            payload += ("absolute-model-num-warps-search+all-branch-facts+native-unified183", "hcu-current-candidate-projection-v114",
+                        "native-prefix-through-first-post-slot-RLC+bounded-direct-call-expansion+symbol-dce+cse-licm-cse+exact-linearlayout-order-reuse-v25+execution-context-v1+distributed-reduce-gather-cat-v159+dot-operand-lds-lookahead-v163+declared-order-register-groups-v165+collective-primitive-pooling-v173")
+            model = tuple(os.environ.get("FLAGTREE_LAYOUT_TUNING_" + key, "")
+                          for key in ("JOINT_MODEL", "JOINT_MODEL_SHA256", "JOINT_POLICY"))
+            if any(model):
+                actual = hashlib.sha256(Path(model[0]).read_bytes()).hexdigest()
+                if actual != model[1]:
+                    raise ValueError("Learned layout deployment SHA256 mismatch")
+                payload += (model, actual)
+        else:
+            price_path = os.environ.get("FLAGTREE_LAYOUT_TUNING_PRICE", "")
+            digest = hashlib.sha256(Path(price_path).read_bytes()).hexdigest() if price_path else ""
+            payload += (price_path, digest)
+        # DUMP/TRACE paths affect diagnostics only, not the compiled cache key.
+        return base + "-layout-" + kind + "-" + revision + "-" + hashlib.sha256(repr(payload).encode()).hexdigest()

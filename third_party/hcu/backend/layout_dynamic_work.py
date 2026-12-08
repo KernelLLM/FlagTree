@@ -1,0 +1,131 @@
+"""Sensitivity of the frozen TTGIR pool to dynamic control and masks."""
+
+import json
+import math
+
+from .layout_unified_scoring import MINIMUM_SPEEDUP
+from .layout_wave_supply import supply
+
+
+POLICY = "structured-dynamic-work"
+SCENARIOS = ("empty", "sparse", "nominal", "dense", "stress")
+
+
+def projection(row, options, grid, native, load, caps, groups, partitions):
+    module = load(row, True)
+    if not module.verify() or module.get_int_attr("ttg.num-warps") != row["num_warps"]:
+        raise ValueError("invalid frozen dynamic work projection")
+    report = json.loads(native.projected_structural_service(
+        module, options.layout_execution_context,
+        options.layout_analytic_resource_fallback_profile, grid))
+    dynamic = report.get("dynamic_control")
+    if dynamic is None:
+        return None
+    if (report.get("available") is not True or
+            dynamic["schema"] != "hcu-early-dynamic-control-v1" or
+            dynamic["runtime_tensor_contents_used"] is not False or
+            set(dynamic["scenarios"]) != set(SCENARIOS)):
+        raise ValueError("incomplete dynamic work projection")
+    reasons = []
+    if dynamic["unmodeled_control"]:
+        reasons.append("unmodeled control")
+    if dynamic["unprojected_data_mask"]:
+        reasons.append("unprojected data-dependent mask")
+    if dynamic["unpriced_dynamic_atomics"]:
+        reasons.append("unpriced dynamic atomics")
+    if dynamic["has_opaque_addresses"]:
+        reasons.append("unpriced indirect address geometry")
+    if not report.get("physical_wave_work", {}).get("complete"):
+        reasons.append("incomplete physical work")
+    if any(loop["max_trips"] > loop["trips_by_scenario"][-1] for loop in dynamic["loops"]):
+        reasons.append("loop sensitivity does not cover the proved range")
+    if any(not math.isfinite(scenario["service_demand_ns"]) or scenario["service_demand_ns"] <= 0
+           for scenario in dynamic["scenarios"].values()):
+        reasons.append("nonpositive or nonfinite service")
+    layout = json.loads(native.early_wave_supply_resources(module))
+    layout["num_warps"] = row["num_warps"]
+    capacity = supply(layout, caps, groups, partitions, align_shared_modes=True)
+    ready = {
+        "/".join(map(str, key)): (issue, waves, waves // layout["num_warps"])
+        for key, (issue, waves) in capacity.items()
+    }
+    if not ready or any(min(arm) <= 0 for arm in ready.values()):
+        reasons.append("unavailable issue and residency scenarios")
+    return {"work": dynamic, "ready_issue_waves_ctas": ready, "unavailable": reasons}
+
+
+def contract(report):
+    work = report["work"]
+    return (
+        [(loop["source"], loop["min_trips"], loop["max_trips"], loop["trips_by_scenario"])
+         for loop in work["loops"]],
+        [loop["trips"] for loop in work["exact_loops"]],
+        sorted((op["kind"], op["data_dependent_address"]) for op in work["memory_operations"]),
+    )
+
+
+def try_frozen_pool(baseline, rows, options, grid, native, load):
+    """Compare only the already generated pool under the same activity scenarios."""
+    if options.arch != "gfx936" or not baseline.get("input_sha256"):
+        return None, None
+    try:
+        profile = json.loads(options.layout_analytic_resource_fallback_profile)
+        hardware = profile["hardware_profile"]
+        caps = {name: resource["value"] for name, resource in hardware["resources"].items()}
+        caps["wave_size"] = hardware["wave_size"]
+        grid_ctas = math.prod(grid)
+        active_cus = min(grid_ctas, caps["compute_units"])
+        if active_cus <= 0:
+            raise ValueError("invalid dynamic work grid")
+        full, remainder = divmod(grid_ctas, active_cus)
+        groups = sorted({full, full + int(bool(remainder))})
+        partitions = profile["compute_partitioning"]["count"]
+        reference = projection(baseline, options, grid, native, load, caps, groups, partitions)
+    except (ValueError, RuntimeError, KeyError) as error:
+        return None, {"policy": POLICY, "unavailable": str(error)}
+    if reference is None:
+        return None, None
+    evidence = {"policy": POLICY, "baseline": reference, "candidates": []}
+    accepted = []
+    for row in rows:
+        if (row["num_warps"], row["trial"]) == (baseline["num_warps"], baseline["trial"]):
+            continue
+        if (not row.get("input_sha256")
+                or row.get("failure") == "candidate changed logical shapes, types, attributes or SSA"):
+            continue
+        result = {key: row[key] for key in ("num_warps", "trial", "input_sha256")}
+        evidence["candidates"].append(result)
+        try:
+            candidate = projection(row, options, grid, native, load, caps, groups, partitions)
+            if candidate is None:
+                raise ValueError("missing dynamic work projection")
+            result.update(candidate)
+            if contract(reference) != contract(candidate):
+                result["unavailable"].append("dynamic work differs from the reference contract")
+            old_supply = reference["ready_issue_waves_ctas"]
+            new_supply = candidate["ready_issue_waves_ctas"]
+            if old_supply.keys() != new_supply.keys():
+                result["unavailable"].append("incomparable issue and residency scenarios")
+            elif any(after < before for key in old_supply
+                     for before, after in zip(old_supply[key], new_supply[key])):
+                # Dynamic service demand only gives the amount of work. It does
+                # not price worse latency hiding or fewer active partitions.
+                result["unavailable"].append("dynamic service reduces issue or resident supply")
+            if reference["unavailable"] or result["unavailable"]:
+                continue
+            speeds = {
+                name: (reference["work"]["scenarios"][name]["service_demand_ns"] /
+                       candidate["work"]["scenarios"][name]["service_demand_ns"])
+                for name in SCENARIOS
+            }
+            result["estimated_speedup"] = speeds
+            if min(speeds.values()) >= MINIMUM_SPEEDUP:
+                accepted.append((min(speeds.values()), row))
+        except (ValueError, RuntimeError, KeyError) as error:
+            result["unavailable"] = [str(error)]
+    if not accepted:
+        evidence["decision"] = "compiler-default"
+        return None, evidence
+    _, selected = min(accepted, key=lambda entry: (-entry[0], entry[1]["num_warps"], entry[1]["trial"]))
+    evidence["decision"] = POLICY
+    return selected, evidence

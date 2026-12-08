@@ -611,7 +611,24 @@ class JitFunctionInfo:
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    key = (tuple(specialization), str(options))
+    option_text = None
+    profile = options.get("layout_analytic_profile")
+    comparisons = options.get("layout_analytic_comparison_profiles")
+    if type(profile) is str and profile and type(comparisons) is tuple and all(type(p) is str for p in comparisons):
+        # Keep the exact immutable payloads in the lookup key. Reuse their
+        # string hashes instead of rebuilding a multi-megabyte repr per launch.
+        small_options = dict(options, layout_analytic_profile=None, layout_analytic_comparison_profiles=None)
+        # The unified policy also binds several MB of immutable resource prices.
+        extra = tuple(small_options.pop(name, None) for name in (
+            "layout_analytic_resource_fallback_profile", "layout_analytic_r17_special_prices",
+            "layout_analytic_read_window_review_profiles"))
+        if isinstance(extra[-1], list):
+            extra = extra[:-1] + (tuple(extra[-1]),)
+        option_key = (str(small_options), profile, comparisons, extra)
+    else:
+        option_text = str(options)
+        option_key = option_text
+    key = (tuple(specialization), option_key)
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
         return cache_key
@@ -629,7 +646,7 @@ def compute_cache_key(kernel_key_cache, specialization, options):
             return obj.cache_key
         return obj
 
-    cache_key = str(replace_callables(specialization)) + str(options)
+    cache_key = str(replace_callables(specialization)) + (str(options) if option_text is None else option_text)
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -763,6 +780,54 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
 
+        model_context = None
+        storage_context = ''
+        auto_layout = (getattr(backend, "uses_default_layout", lambda _: False)(options)
+                       and not self.is_gluon() and grid is not None and not DistributedRtContext().is_lite_mode)
+        if auto_layout or getattr(backend, "uses_layout_execution_context", lambda: False)():
+            from ._layout_model_context import bind_context, bind_storage_views, parse_context
+            if DistributedRtContext().is_lite_mode:
+                raise ValueError("model execution context does not support distributed lite launches")
+            if callable(grid):
+                grid = grid(bound_args)
+            storage_check = getattr(backend, "uses_layout_storage_separation", lambda _: False)(options)
+            try:
+                model_context = bind_context(bound_args, specialization, grid, check_storage=storage_check)
+            except ValueError:
+                if not auto_layout:
+                    raise
+                # The ordinary compiler also supports launches outside the model's ABI.
+            if options.get("layout_execution_context", model_context) != model_context:
+                raise ValueError("model execution context must come from actual bound arguments and grid")
+        if model_context is not None:
+            options["layout_execution_context"] = model_context
+            kwargs["layout_execution_context"] = model_context
+            if auto_layout and getattr(backend, "uses_layout_storage_views", lambda _: False)(model_context):
+                storage_context = bind_storage_views(parse_context(model_context), list(bound_args.values()))
+        if options.get("layout_storage_context", storage_context) != storage_context:
+            raise ValueError("model storage context must come from actual bound pointer views")
+        if storage_context:
+            options["layout_storage_context"] = storage_context
+            kwargs["layout_storage_context"] = storage_context
+
+        layout_context = None
+        if "layout_workload_context" in options:
+            from ._layout_context import bind_context
+            if DistributedRtContext().is_lite_mode:
+                raise ValueError("layout workload context does not support distributed lite launches")
+            layout_context = bind_context(self, backend, device, options["layout_workload_context"], bound_args)
+            options["layout_workload_context"] = layout_context
+            # _pack_args reparses kwargs, while the in-memory key uses options.
+            kwargs["layout_workload_context"] = layout_context
+
+        # HCU model search may select a different total warp count. Bind its
+        # normalized candidate set before the in-memory JIT key, as well as
+        # before the disk compiler key; environment-only keys are insufficient.
+        layout_warps_hook = getattr(backend, "bind_layout_num_warps", None)
+        if layout_warps_hook is not None:
+            layout_options = layout_warps_hook(options)
+            options.update(layout_options)
+            kwargs.update(layout_options)
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
 
@@ -795,6 +860,12 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 kernel = kernel.result()
             validate_node_launch_bindings(kernel, bound_args, specialization)
             # launch kernel
+            if layout_context is not None and getattr(kernel.metadata, "layout_workload_context", None) != layout_context:
+                raise ValueError("layout context compiled metadata mismatch")
+            if model_context is not None and getattr(kernel.metadata, "layout_execution_context", None) != model_context:
+                raise ValueError("model execution context compiled metadata mismatch")
+            if storage_context and getattr(kernel.metadata, 'layout_storage_context', '') != storage_context:
+                raise ValueError('model storage context compiled metadata mismatch')
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
             # flagtree tle distributed: Add dist_param to kernel.run
             dist_param = []

@@ -337,4 +337,145 @@ def TritonHCUGPUMlsLowering: Pass<"tritonhcugpu-mls-lowering", "mlir::ModuleOp">
   let dependentDialects = ["mlir::triton::hcugpu::TritonHCUGPUDialect"];
 }
 
+// ============================================================================
+// nice 树 DP（论文 §3.2.1）的实验入口
+//
+// **独立开关**：默认不接进管线，只有显式打开（`FLAGTREE_NICETREE_DP=1`，见
+// `third_party/hcu/backend/compiler.py`）时才插到 TTGIR 入口，用来和现管线
+// （`accelerate-matmul` + `remove-layout-conversions`）做 A/B 对比。
+//
+// 这一版先落**决策侧**：把 TTGIR 折成决策图（单元 / ins / outs / 价槽）、按
+// `op_microbench/selection/dp_paper.py` 的 nice 树四转移跑 DP，然后把决定写进
+// `dump-json` 指定的文件 —— 和离线权威解逐格对比。
+// 布局回写（把 encoding 落回 IR、由 `RemoveLayoutConversions` 插 convert）是下一步。
+// ============================================================================
+def TritonHCUGPUNiceTreeLayoutDP : Pass<"tritonhcugpu-nice-tree-layout-dp", "mlir::ModuleOp"> {
+  let summary = "Layout 选择的 nice 树 DP（论文 §3.2.1，实验开关）";
+
+  let description = "把 TTGIR 折成决策图后跑 nice 树 treewidth DP（leaf/introduce/forget/join）。"
+                    "价表来自离线实测（JSON），DP 只做决策；这一版把 decision 写到 dump-json 便于和"
+                    " selection/dp_paper.py 对比，布局回写随后接。";
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::hcugpu::TritonHCUGPUDialect"];
+
+  let options = [
+    Option<"priceTablePath", "price-table",
+           "std::string", /*default=*/"std::string{}",
+           "离线价表 JSON 的路径（空 = 不跑 DP，只 dump 决策图）。">,
+    Option<"graphJsonPath", "graph-json",
+           "std::string", /*default=*/"std::string{}",
+           "决策图 JSON 的路径（selection/export_graph.py 产出）。IR -> 图 那一步还没落地，"
+           "这一版先用它把价表 / DP / 回写三段各自验通。">,
+    Option<"dumpJsonPath", "dump-json",
+           "std::string", /*default=*/"std::string{}",
+           "决策图 / DP 结果写到哪（空 = 不写）。">,
+    Option<"topK", "top-k",
+           "int", /*default=*/"3",
+           "每个槽位保留的候选数（0 = 全域；大了很慢，见 dp_paper.py 的复杂度账）。">,
+  ];
+}
+
+def TritonHCUGPULayoutTuning : Pass<"tritonhcugpu-layout-tuning", "mlir::ModuleOp"> {
+  let summary = "Native bounded layout tuning with transactional rewriting";
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::hcugpu::TritonHCUGPUDialect",
+                           "mlir::arith::ArithDialect", "mlir::scf::SCFDialect"];
+  let options = [
+    Option<"numStages", "num-stages", "unsigned", "0", "Explicit launch pipeline stages for typed scorer">,
+    Option<"workloadContext", "workload-context", "std::string", "std::string{}",
+           "Explicit JIT-bound workload context; no environment fallback">,
+    Option<"mode", "mode", "std::string", "std::string{\"analyze\"}",
+           "analyze, replay, bounded search, or read-only enumerate">,
+    Option<"algorithm", "algorithm", "std::string", "std::string{\"beam\"}",
+           "beam or native local-projection DP plus full-program rerank">,
+    Option<"dpVariables", "dp-variables", "unsigned", "3", "DP local-variable budget (1..8)">,
+    Option<"dpStates", "dp-states", "unsigned", "4096", "DP transition/state budget">,
+    Option<"pricePath", "price-table", "std::string", "std::string{}",
+           "Optional existing price-table JSON">,
+    Option<"jointModelPath", "joint-model", "std::string", "std::string{}",
+           "Experimental joint deployment artifact; default disabled">,
+    Option<"jointModelSHA256", "joint-model-sha256", "std::string", "std::string{}",
+           "Required deployment file byte SHA256">,
+    Option<"jointPolicy", "joint-policy", "std::string", "std::string{}",
+           "Explicit cold-support-v2 deployment assumption">,
+    Option<"oracleSptCap", "oracle-spt-cap", "unsigned", "1",
+           "Enumerate all component blocked choices with SPT powers of two <= cap (1..16), union seed">,
+    Option<"dumpPath", "dump-json", "std::string", "std::string{}",
+           "Native constraints, plans, costs and rejection report">,
+    Option<"tracePath", "trace-dir", "std::string", "std::string{}",
+           "Optional verified candidate TTGIR snapshots and per-trial details">,
+    Option<"maxTrials", "max-trials", "unsigned", "64", "Proposal budget">,
+    Option<"maxCandidates", "max-candidates", "unsigned", "12", "Candidates per anchor">,
+    Option<"beamWidth", "beam-width", "unsigned", "3", "Search beam width">
+  ];
+}
+
+def TritonHCUGPULayoutModelTuning : Pass<"tritonhcugpu-layout-model-tuning", "mlir::ModuleOp"> {
+  let summary = "Learned current-layout scoring only; no ProgramCost fallback";
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::hcugpu::TritonHCUGPUDialect",
+                           "mlir::arith::ArithDialect", "mlir::scf::SCFDialect"];
+  let options = [
+    Option<"projectionArch", "projection-arch", "std::string", "std::string{}", "Explicit actual backend architecture for candidate projection">,
+    Option<"executionContext", "execution-context", "std::string", "std::string{}", "Generic JIT-bound execution context; never an operator-family adapter">,
+    Option<"projectionMatrixInstructionSize", "projection-matrix-instruction-size", "int", "0", "Actual backend matrix instruction size">,
+    Option<"projectionKPack", "projection-kpack", "int", "1", "Actual backend K packing">,
+    Option<"projectionMmacLayoutForce", "projection-mmac-layout-force", "int", "-1", "Actual backend forced MMAC layout">,
+    Option<"numStages", "num-stages", "unsigned", "0", "Explicit launch pipeline stages for typed scorer">,
+    Option<"workloadContext", "workload-context", "std::string", "std::string{}",
+           "Explicit JIT-bound workload context; no environment fallback">,
+    Option<"mode", "mode", "std::string", "std::string{\"analyze\"}",
+           "analyze, replay, bounded search, or read-only enumerate">,
+    Option<"algorithm", "algorithm", "std::string", "std::string{\"beam\"}",
+           "beam or native local-projection DP plus full-program rerank">,
+    Option<"dpVariables", "dp-variables", "unsigned", "3", "DP local-variable budget (1..8)">,
+    Option<"dpStates", "dp-states", "unsigned", "4096", "DP transition/state budget">,
+    Option<"jointModelPath", "joint-model", "std::string", "std::string{}",
+           "Experimental joint deployment artifact; default disabled">,
+    Option<"jointModelSHA256", "joint-model-sha256", "std::string", "std::string{}",
+           "Required deployment file byte SHA256">,
+    Option<"jointPolicy", "joint-policy", "std::string", "std::string{}",
+           "Explicit cold-support-v2 deployment assumption">,
+    Option<"oracleSptCap", "oracle-spt-cap", "unsigned", "1",
+           "Enumerate all component blocked choices with SPT powers of two <= cap (1..16), union seed">,
+    Option<"dumpPath", "dump-json", "std::string", "std::string{}",
+           "Native constraints, plans, costs and rejection report">,
+    Option<"tracePath", "trace-dir", "std::string", "std::string{}",
+           "Optional verified candidate TTGIR snapshots and per-trial details">,
+    Option<"maxTrials", "max-trials", "unsigned", "64", "Proposal budget">,
+    Option<"maxCandidates", "max-candidates", "unsigned", "12", "Candidates per anchor">,
+    Option<"beamWidth", "beam-width", "unsigned", "3", "Search beam width">
+  ];
+}
+
+def TritonHCUGPULayoutProgramCostTuning : Pass<"tritonhcugpu-layout-program-cost-tuning", "mlir::ModuleOp"> {
+  let summary = "Explicit ProgramCost layout tuning; learned weights forbidden";
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::hcugpu::TritonHCUGPUDialect",
+                           "mlir::arith::ArithDialect", "mlir::scf::SCFDialect"];
+  let options = [
+    Option<"numStages", "num-stages", "unsigned", "0", "Explicit launch pipeline stages for typed scorer">,
+    Option<"workloadContext", "workload-context", "std::string", "std::string{}",
+           "Explicit JIT-bound workload context; no environment fallback">,
+    Option<"mode", "mode", "std::string", "std::string{\"analyze\"}",
+           "analyze, replay, bounded search, or read-only enumerate">,
+    Option<"algorithm", "algorithm", "std::string", "std::string{\"beam\"}",
+           "beam or native local-projection DP plus full-program rerank">,
+    Option<"dpVariables", "dp-variables", "unsigned", "3", "DP local-variable budget (1..8)">,
+    Option<"dpStates", "dp-states", "unsigned", "4096", "DP transition/state budget">,
+    Option<"pricePath", "price-table", "std::string", "std::string{}",
+           "Optional existing price-table JSON">,
+    Option<"oracleSptCap", "oracle-spt-cap", "unsigned", "1",
+           "Enumerate all component blocked choices with SPT powers of two <= cap (1..16), union seed">,
+    Option<"dumpPath", "dump-json", "std::string", "std::string{}",
+           "Native constraints, plans, costs and rejection report">,
+    Option<"tracePath", "trace-dir", "std::string", "std::string{}",
+           "Optional verified candidate TTGIR snapshots and per-trial details">,
+    Option<"maxTrials", "max-trials", "unsigned", "64", "Proposal budget">,
+    Option<"maxCandidates", "max-candidates", "unsigned", "12", "Candidates per anchor">,
+    Option<"beamWidth", "beam-width", "unsigned", "3", "Search beam width">
+  ];
+}
+
 #endif

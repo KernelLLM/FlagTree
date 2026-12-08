@@ -15,6 +15,13 @@ inline bool isF8F6F4(mlir::Type type) {
                    Float6E2M3FNType, Float4E2M1FNType>(type);
 }
 
+inline bool usesMfmaFp16ForOcpFp8(unsigned version, Type a, Type b,
+                                HCUISAFeature features) {
+  return version <= 3 && !(features & HCUISAFeature::MAMC_FP8) &&
+         llvm::isa<Float8E4M3FNType, Float8E5M2Type>(a) &&
+         llvm::isa<Float8E4M3FNType, Float8E5M2Type>(b);
+}
+
 struct MfmaIntrinsic {
   // Chooses a suitable mfma instrinsic for the given input case.s
   static FailureOr<MfmaIntrinsic>

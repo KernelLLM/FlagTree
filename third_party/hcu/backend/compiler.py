@@ -216,6 +216,10 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
+        #: ⚠️ 这个文件里的 `HIPBackend` 在**文件末尾会被 `compiler_hcu.HIPBackend` 整个替换**
+        #: （`from .compiler_hcu import HIPBackend as HCUHIPBackend; HIPBackend = HCUHIPBackend`）。
+        #: 所以管线改动要写在 `compiler_hcu.py` 里 —— 在这里改是**死代码**（踩过：
+        #: "开关设了、pass 也注册了，但一次都不跑"）。nice 树 DP 的开关在那边。
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_optimize_epilogue(pm)
