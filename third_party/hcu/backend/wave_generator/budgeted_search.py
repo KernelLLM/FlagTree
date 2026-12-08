@@ -28,8 +28,10 @@ def write(path, data):
 
 
 def probe_graph(probe, source, env):
+    from wave_policy import generation_timeout
+
     result = subprocess.run([probe, source, "--port-domains"], env=env,
-                            capture_output=True, timeout=180)
+                            capture_output=True, timeout=generation_timeout(180))
     if result.returncode:
         raise ValueError(f"Native probe failed for {source}: {result.stderr.decode(errors='replace')}")
     return decode_port_graph(result.stdout)
@@ -95,7 +97,7 @@ def choose_domains(mixed, native, frozen, k, diverse=False, reserve_order=False)
 
 
 def ranked_solutions(model, memo, wanted, seconds, *, seeds=None, audit=None, additional=None,
-                     eliminate_leaves=False):
+                     eliminate_leaves=False, max_states=None):
     nodes = tuple(node for node, labels in model.domains.items() if len(labels) > 1)
     signature_labels = None
     coherent = []
@@ -133,7 +135,7 @@ def ranked_solutions(model, memo, wanted, seconds, *, seeds=None, audit=None, ad
         warm = [folded.restrict(assignment) for assignment in warm]
     for result in memo.solve_ranked(domains, factors, ordinary, wanted, constraints=model.constraints,
                                     warm_starts=warm, signature_labels=signature_labels,
-                                    time_limit=seconds):
+                                    max_states=max_states, time_limit=seconds):
         assignment = result["assignment"]
         if assignment is not None and folded is not None and folded.elimination:
             assignment = result["assignment"] = folded.restore(assignment)
@@ -301,11 +303,13 @@ def freeze_width(args, width, seed, mixed, memo, prior, verify, *, tag="live", t
     raw_budget = args.x * expansion if expanded else args.x
     additional = [] if expanded else None
     rank_budget = min(args.x, 5) if diverse else args.x
+    state_budget = getattr(args, "rank_state_budget", None)
     for rank, result in enumerate(ranked_solutions(model, memo, rank_budget, args.solve_seconds,
                                                   seeds=seeds, audit=summary, additional=additional,
-                                                  eliminate_leaves=args.eliminate_leaves), 1):
+                                                  eliminate_leaves=args.eliminate_leaves, max_states=state_budget), 1):
         if rank == 1:
-            summary["rank_search"] = result["stats"] | {"time_budget_seconds": args.solve_seconds}
+            summary["rank_search"] = result["stats"] | {
+                "time_budget_seconds": args.solve_seconds, "state_budget": state_budget}
         summary["ranks_exact"] &= result["exact"]
         print("W", w, "rank", rank, "score", result["score"], "exact", result["exact"], flush=True)
         stats = result["stats"] if rank == 1 else {"shared_with_rank": 1, "elapsed_seconds": 0.}

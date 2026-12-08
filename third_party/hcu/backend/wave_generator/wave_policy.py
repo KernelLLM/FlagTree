@@ -12,15 +12,31 @@ GENERATOR = dict(k=16, x=12, diverse=True, rank2_expansion=1, producer_coherent=
 
 
 ONLINE_WIDTH_SECONDS = 45.0
+ONLINE_RANK_STATES = 10_000
 
 
-def register_reduction_pool_enabled():
-    return os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") == TTGIR_PASS
+def online_wave_pass():
+    """Resolve the default once a compilation is already routed to Wave."""
+    return os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS", TTGIR_PASS)
+
+
+def register_reduction_pool_enabled(pass_name=None):
+    if pass_name is None:
+        pass_name = os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS")
+    return pass_name == TTGIR_PASS
+
+
+def generation_timeout(seconds, pass_name=None):
+    return None if register_reduction_pool_enabled(pass_name) else seconds
+
+
+def rank_state_budget(pass_name=None):
+    return ONLINE_RANK_STATES if register_reduction_pool_enabled(pass_name) else None
 
 
 def generator_defaults():
-    if os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") in (None, TTGIR_PASS):
-        return dict(GENERATOR, k=2, x=4)
+    if online_wave_pass() == TTGIR_PASS:
+        return dict(GENERATOR, k=1, x=4)
     return GENERATOR
 
 

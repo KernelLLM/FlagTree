@@ -106,7 +106,7 @@ def _wave_policy_cache_suffix():
     from .layout_loop_operand_span import POLICY as operand_span_policy, enabled as operand_span_enabled
     from .layout_masked_mean import selected_policy as masked_mean_policy
     from .layout_matrix_pressure import selected_policy as matrix_pressure_policy
-    from .wave_generator.wave_policy import register_reduction_pool_enabled
+    from .wave_generator.wave_policy import online_wave_pass, rank_state_budget, register_reduction_pool_enabled
 
     grouped_price = None
     if policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE") == "1":
@@ -130,10 +130,13 @@ def _wave_policy_cache_suffix():
     policies = (matrix_pressure_policy(), masked_mean_policy(), atomic_exchange_policy(),
                 operand_span_policy if operand_span_enabled() else None, grid_predicate_policy(),
                 keyed_workload_policy(), grouped_price, recurrence_price, dual_paged_price, linked_matrix_price)
-    suffix = "".join(f"-{policy}" for policy in policies if policy)
-    if register_reduction_pool_enabled():
+    suffix = ""
+    pass_name = online_wave_pass()
+    if register_reduction_pool_enabled(pass_name):
         suffix += "-register-reduction-pool-v1"
-    return suffix
+    if (state_cap := rank_state_budget(pass_name)) is not None:
+        suffix += f"-rank-states{state_cap}-no-deadline"
+    return suffix + "".join(f"-{policy}" for policy in policies if policy)
 
 
 @dataclass(frozen=True)
@@ -1440,7 +1443,7 @@ class HIPBackend(BaseBackend):
 
             generator = generator_defaults()
             suffix = _wave_policy_cache_suffix()
-            return base + f"-wave-unified-k{generator['k']}-x{generator['x']}-late-codegen-score-only-width-v17" + suffix
+            return base + f"-wave-unified-k{generator['k']}-x{generator['x']}-late-codegen-score-only-width-v18" + suffix
         keys = ("MODE", "TRIALS", "CANDIDATES", "BEAM", "REPLAY_TRIAL", "ALGORITHM", "DP_VARIABLES", "DP_STATES", "ORACLE_SPT_CAP",
                 "SEMANTIC_FEATURES", "EXTENDED_ACCESS", "CANDIDATE_POLICY", "CANDIDATE_POOL", "NUM_WARPS")
         config = tuple((key, os.environ.get("FLAGTREE_LAYOUT_TUNING_" + key, "")) for key in keys)

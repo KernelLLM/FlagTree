@@ -6,6 +6,8 @@ import select
 import subprocess
 from tempfile import TemporaryFile
 
+from wave_policy import generation_timeout
+
 
 class PortSession:
     def __init__(self, worker, log, catalogue, graph):
@@ -15,13 +17,13 @@ class PortSession:
         self.graph_path = graph
 
     def _read(self, expected, path, *, allow_legacy=False):
-        ready, _, _ = select.select([self.worker.stdout], [], [], 180)
+        ready, _, _ = select.select([self.worker.stdout], [], [], generation_timeout(180))
         if not ready:
             raise RuntimeError("Native port probe did not respond")
         status = self.worker.stdout.readline()
         if status != expected:
             # Older probes exit with status 2 for a command they do not support.
-            if allow_legacy and not status and self.worker.wait(timeout=5) == 2:
+            if allow_legacy and not status and self.worker.wait(timeout=generation_timeout(5)) == 2:
                 return None
             self.log.seek(0)
             reason = self.log.read(2048).decode(errors="replace")
@@ -37,7 +39,7 @@ class PortSession:
         self.worker.stdin.write(b"graph\n")
         self.worker.stdin.flush()
         data = self._read(b"graph\n", self.graph_path)
-        if self.worker.wait(timeout=5):
+        if self.worker.wait(timeout=generation_timeout(5)):
             raise RuntimeError("Native port probe failed after graph output")
         return data
 

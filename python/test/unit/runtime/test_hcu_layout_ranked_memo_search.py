@@ -89,3 +89,17 @@ def test_single_rank_solver_keeps_preferred_and_omitted_proofs():
     assert result["stats"]["preferred_lower_bound"] == 2
     assert result["stats"]["omitted_lower_bound"] == 0
     assert result["exact"]
+
+
+def test_state_capped_rank_search_accepts_graphs_deeper_than_the_call_stack():
+    nodes = tuple(range(1100))
+    domains = dict.fromkeys(nodes, (0, 1))
+    ordinary = dict.fromkeys(nodes, 0)
+    factors = [TableFactor((node,), {(0,): 0, (1,): 1}) for node in nodes]
+
+    result, = solve_ranked(domains, factors, ordinary, 1, max_states=10_000)
+
+    assert result["assignment"] == ordinary | {nodes[-1]: 1}
+    assert result["score"] == result["lower_bound"] == 1
+    assert result["exact"]
+    assert len(nodes) <= result["stats"]["states"] <= 10_000

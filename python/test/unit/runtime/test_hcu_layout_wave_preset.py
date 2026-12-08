@@ -43,7 +43,10 @@ def test_unified_ttgir_pass_binds_all_policies_before_cache_lookup(monkeypatch):
     assert layout_loop_operand_span.enabled() and layout_grid_predicate.selected_policy()
     assert layout_keyed_workload.selected_policy() == "keyed-paired-operand-service-v1"
     assert "-k16-x12-" in manual
-    assert backend.hash() == manual.replace("-k16-x12-", "-k2-x4-") + "-register-reduction-pool-v1"
+    named = backend.hash()
+    online_suffix = "-register-reduction-pool-v1-rank-states10000-no-deadline"
+    assert online_suffix in named
+    assert named.replace(online_suffix, "") == manual.replace("-k16-x12-", "-k1-x4-")
 
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING", "0")
     assert not backend.uses_default_layout({})
@@ -66,7 +69,7 @@ def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
     options = {"layout_execution_context": "{}"}
     # The JIT computes its in-memory key from the bound kwargs.
     default_binding = backend.bind_layout_num_warps(options)
-    assert (default_binding["layout_wave_k"], default_binding["layout_wave_x"]) == (2, 4)
+    assert (default_binding["layout_wave_k"], default_binding["layout_wave_x"]) == (1, 4)
     assert not compiler.policy_setting("FLAGTREE_WAVE_GROUPED_READ_PRICE")
 
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified")
@@ -75,7 +78,7 @@ def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
 
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
     preset = backend.bind_layout_num_warps(options)
-    assert (preset["layout_wave_k"], preset["layout_wave_x"]) == (2, 4)
+    assert (preset["layout_wave_k"], preset["layout_wave_x"]) == (1, 4)
 
     from triton.runtime.jit import compute_cache_key
 
@@ -87,9 +90,10 @@ def test_wave_budget_is_bound_before_both_cache_lookups(monkeypatch):
     assert compute_cache_key(cache, specialization, default_binding) == implicit_key
 
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified")
-    equal_budget_legacy = backend.bind_layout_num_warps(options | {"layout_wave_k": 2, "layout_wave_x": 4})
-    assert equal_budget_legacy["layout_wave_policy"] == default_binding["layout_wave_policy"]
-    assert compute_cache_key(cache, specialization, equal_budget_legacy) != preset_key
+    equal_budget_legacy = backend.bind_layout_num_warps(options | {"layout_wave_k": 1, "layout_wave_x": 4})
+    assert equal_budget_legacy["layout_wave_policy"] != default_binding["layout_wave_policy"]
+    legacy_key = compute_cache_key(cache, specialization, equal_budget_legacy)
+    assert legacy_key not in (implicit_key, preset_key)
 
     monkeypatch.setenv("FLAGTREE_LAYOUT_TUNING_PASS", "wave-unified-ttgir")
     monkeypatch.setenv("FLAGTREE_WAVE_K", "4")

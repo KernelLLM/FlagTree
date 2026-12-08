@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from .layout_analytic import search_analytic_layouts
-from .wave_generator.wave_policy import generator_config
+from .wave_generator.wave_policy import (
+    ONLINE_WIDTH_SECONDS, generation_timeout, generator_config, online_wave_pass, rank_state_budget,
+)
 
 
 PARALLEL_IR_MIN_BYTES = 192 * 1024
@@ -46,7 +48,7 @@ def compile_wave(source, metadata, options, backend, validated_stages):
     from triton.backends.compiler import GPUTarget
 
     generator = generator_config(k=options.layout_wave_k, x=options.layout_wave_x)
-    pass_name = os.environ.get("FLAGTREE_LAYOUT_TUNING_PASS") or "wave-unified"
+    pass_name = online_wave_pass()
     probe = Path(libtriton.__file__).with_name("triton-layout-wave-probe")
     if not os.access(probe, os.X_OK):
         raise RuntimeError(f"wave-unified requires its packaged layout probe at {probe}")
@@ -110,11 +112,12 @@ def compile_wave(source, metadata, options, backend, validated_stages):
         def generate_width(w):
             result = f"generated-w{w}.json"
             # Each width has its own process, probe state, output directory,
-            # and deadline. Read the results in the original warp order.
+            # and ranking budget. Read the results in the original warp order.
             with (root / f"generator-w{w}.log").open("w+") as log:
                 cmd = [sys.executable, str(worker), str(root), str(probe), str(w), "--result", result,
                        "--k", str(generator["k"]), "--x", str(generator["x"])]
-                proc = subprocess.run(cmd, env=os.environ | {"PYTHONHASHSEED": "0"}, stdout=log, stderr=log)
+                worker_env = os.environ | {"PYTHONHASHSEED": "0", "FLAGTREE_LAYOUT_TUNING_PASS": pass_name}
+                proc = subprocess.run(cmd, env=worker_env, stdout=log, stderr=log)
                 if proc.returncode:
                     log.seek(0)
                     raise RuntimeError(f"Wave W{w} candidate generation failed: " + log.read()[-2000:])
@@ -169,6 +172,9 @@ def compile_wave(source, metadata, options, backend, validated_stages):
 
         def freeze(report):
             report["wave_generation"] = dict(policy=pass_name, k=generator["k"], x=generator["x"],
+                generation_budget_seconds=generation_timeout(ONLINE_WIDTH_SECONDS, pass_name),
+                rank_search_budget_seconds=generation_timeout(generator["solve_seconds"], pass_name),
+                rank_search_state_budget=rank_state_budget(pass_name),
                 widths=generated["widths"], rejected_widths=rejected_widths,
                 deduplication_stage="normal-ttgir", normal_ttgir_checked=checked,
                 parallel_layout_prefix=parallel_prefix, layout_prefix_seconds=prefix_seconds,

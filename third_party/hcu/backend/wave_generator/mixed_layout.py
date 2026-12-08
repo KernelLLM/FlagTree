@@ -11,6 +11,7 @@ import subprocess
 
 from memo_search import SharedConversionFactor, TableFactor, solve
 from priority_domains import propagate
+from wave_policy import generation_timeout
 
 
 FIXED = "ordinary"
@@ -35,7 +36,7 @@ def write(path, data):
 
 def native_readback(probe, source):
     result = subprocess.run([probe, source, "--port-domains"], capture_output=True,
-                            check=True, timeout=60)
+                            check=True, timeout=generation_timeout(60))
     return json.loads(result.stdout, parse_float=Decimal)
 
 
@@ -375,7 +376,7 @@ def materialize(root, name, source, problem, result, probe, native, verify):
     write(plan_path, plan)
     if plan:
         rewritten = subprocess.run([probe, source, plan_path], capture_output=True,
-                                   check=True, timeout=60)
+                                   check=True, timeout=generation_timeout(60))
         early_path.write_bytes(rewritten.stdout)
     else:
         early_path.write_bytes(source.read_bytes())

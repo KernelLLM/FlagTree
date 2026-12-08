@@ -580,7 +580,7 @@ def _solve_ranked(domains, factors, ordinary, wanted, warm_starts, constraints,
             for i, _, value in changed:
                 values[i] = value
             child_prefix = prefix if classes is None else (*prefix, classes[label])
-            unresolved = search(depth + 1, child_bound, child_prefix)
+            unresolved = yield depth + 1, child_bound, child_prefix
             for i, previous, _ in changed:
                 values[i] = previous
             del assignment[node]
@@ -591,4 +591,17 @@ def _solve_ranked(domains, factors, ordinary, wanted, warm_starts, constraints,
                 return max(bound, min(unresolved, sibling_bound))
         return INF
 
-    return report(search(0, root_bound, ()))
+    # Suspend each DFS frame explicitly so graph depth is independent of
+    # Python's recursion limit, including when a state cap is active.
+    pending = [search(0, root_bound, ())]
+    unresolved = None
+    while pending:
+        try:
+            child = pending[-1].send(unresolved)
+        except StopIteration as completed:
+            pending.pop()
+            unresolved = completed.value
+        else:
+            pending.append(search(*child))
+            unresolved = None
+    return report(unresolved)
