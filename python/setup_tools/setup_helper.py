@@ -93,6 +93,10 @@ def init_backends(backend_installer):
 def get_backend_packages(backend):
     package_prefix = f"triton.backends.{backend.name}"
     excluded_dirs = set()
+    # Keep checkout-relative resource paths intact inside an HCU wheel.
+    # The optional model is data, never an externally importable dependency.
+    if backend.name == "hcu" and os.path.isfile("cost_model/src/cost_model_ttgir/__init__.py"):
+        yield f"{package_prefix}.layout_search._model", "cost_model"
     if backend.name == "nvidia" and flagtree_backend not in ("", "nvidia", "tileir"):
         excluded_dirs = {"bin", "include", "lib.cupti"}
 
