@@ -1,0 +1,60 @@
+import copy
+import importlib
+import unittest
+from _support import PACKAGE_NAME, load_package
+load_package()
+a = importlib.import_module(PACKAGE_NAME + '.audit')
+
+
+def tensor(dtype='f32', basis=None):
+    return {'tensor': True, 'shape': [64], 'element_type': dtype,
+            'physical': basis or {'register': [], 'lane': [[1], [2], [4], [8], [16], [32]], 'warp': [[0], [0]], 'block': []}}
+
+
+class AuditTests(unittest.TestCase):
+    def test_buffer_store_data_role_not_assumed_pointer_position(self):
+        signature = {'shape': [64], 'element_type': 'f32', 'physical': tensor()['physical']}
+        expected = {'op7': {'store-value': [signature]}}
+        final = {'operations': [{'id': 'lowered', 'name': 'hcug.buffer_store', 'origin_ids': ['op7'],
+                  'operands': [tensor(), {'tensor': False}, tensor('i32')], 'results': [],
+                  'semantic_roles': {'store-value': [{'side': 'operand', 'index': 0}]}}]}
+        self.assertTrue(a.audit_lowered_anchors(expected, final).passed)
+        final['operations'][0]['operands'][0]['physical']['lane'][0] = [2]
+        self.assertFalse(a.audit_lowered_anchors(expected, final).passed)
+
+    def test_async_address_basis_can_prove_logical_load_ownership(self):
+        signature = {'shape': [64], 'element_type': 'i8', 'physical': tensor()['physical']}
+        final = {'operations': [{'id': 'copy', 'name': 'ttg.async_copy_global_to_local', 'origin_ids': ['op4'],
+                  'operands': [tensor('!tt.ptr<i8>')], 'results': [{'tensor': False}],
+                  'semantic_roles': {'load-value': [{'side': 'operand', 'index': 0, 'logical_dtype': 'i8'}]}}]}
+        self.assertTrue(a.audit_lowered_anchors({'op4': {'load-value': [signature]}}, final).passed)
+
+    def test_missing_origin_is_not_accepted_as_dead_code(self):
+        result = a.audit_lowered_anchors({'op3': {'reduce-input': []}}, {'operations': []})
+        self.assertFalse(result.passed)
+        self.assertIn('without_equivalence', result.failures[0]['reason'])
+
+    def test_pure_transfer_inheriting_load_location_is_not_a_second_anchor(self):
+        port=tensor();port['encoding']='#old'
+        source={'operations':[{'id':'op0','name':'tt.load','kind':'soft-memory',
+            'operands':[],'results':[port], 'semantic_roles':{'load-value':[{'side':'result','index':0}]}}]}
+        spec={'operations':[{'id':'op0','operands':[],'results':['#new']}]}
+        actual=copy.deepcopy(source['operations'][0]);actual['origin_ids']=['op0'];actual['id']='load'
+        transfer={'id':'convert','name':'ttg.convert_layout','origin_ids':['op0'],
+                  'semantic_roles':{},'operands':[tensor('i32')],'results':[tensor('i32')]}
+        expected=a.capture_expectations(source,spec,{'operations':[actual,transfer]})
+        self.assertIn('op0',expected)
+        duplicate=copy.deepcopy(actual);duplicate['id']='another-load'
+        with self.assertRaisesRegex(ValueError,'ambiguous'):
+            a.capture_expectations(source,spec,{'operations':[actual,duplicate,transfer]})
+
+    def test_every_clone_must_match(self):
+        signature = {'shape': [64], 'element_type': 'f32', 'physical': tensor()['physical']}
+        op = {'id': 'a', 'name': 'tt.load', 'origin_ids': ['op0'], 'operands': [], 'results': [tensor()],
+              'semantic_roles': {'load-value': [{'side': 'result', 'index': 0}]}}
+        other = copy.deepcopy(op); other['id'] = 'b'; other['results'][0]['shape'] = [32]
+        self.assertFalse(a.audit_lowered_anchors({'op0': {'load-value': [signature]}},
+                                                {'operations': [op, other]}).passed)
+
+
+if __name__ == '__main__': unittest.main()
