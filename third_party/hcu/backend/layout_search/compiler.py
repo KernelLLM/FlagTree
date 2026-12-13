@@ -36,11 +36,21 @@ def _file_identity(path):
     return _content_identity(str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def planning_point():
+    # With OptimizeEpilogue on, even the pre-MLS graph can have lost the
+    # original Blocked store and its joint assignments. Use a single pre-RLC2
+    # planning point. Other cuts exist only for same-build ablation workers.
+    cut = os.environ.get("HCU_LAYOUT_PLANNING_POINT", "mma")
+    if cut not in ("mma", "before-mls", "hoist"):
+        raise ValueError("Unknown HCU layout planning point")
+    return cut
+
+
 def pipeline_identity():
     """Bind process-local sessions and persistent artifacts to one cut."""
     from triton import knobs
     return {'policy': 'hcu-frozen-ports.v1',
-            'cut': os.environ.get('HCU_LAYOUT_PLANNING_POINT', 'hoist'),
+            'cut': planning_point(),
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
                 'use_block_pingpong', 'use_in_thread_transpose', 'use_async_copy',

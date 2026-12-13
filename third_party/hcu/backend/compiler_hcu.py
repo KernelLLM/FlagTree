@@ -604,11 +604,8 @@ class HIPBackend(BaseBackend):
                 or options.wasp_enabled or options.wdra_enabled or is_in_thread_transpose_enabled(options.arch)
                 or COMMON_IR_ENABLED or DistributedRtContext().is_lite_mode):
             raise ValueError("Unsupported HCU layout search configuration")
-        # Diagnostic workers run exactly one policy per process.
-        cut = os.environ.get("HCU_LAYOUT_PLANNING_POINT", "hoist")
-        if cut not in ("hoist", "before-mls", "mma"):
-            raise ValueError("Unknown HCU layout planning point")
-        return cut
+        from .layout_search.compiler import planning_point
+        return planning_point()
 
     @staticmethod
     def make_layout_planning_ttgir(mod, metadata, options, *, candidate_mode=False):

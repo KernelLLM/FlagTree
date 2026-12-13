@@ -23,7 +23,7 @@ class Recorder:
         self.trace.append((self.prefix, *args[1:]))
 
 
-def registrations(path, flags, candidate=False):
+def registrations(path, flags, candidate=False, cut='hoist'):
     buffer, asynchronous, epilogue, pingpong, transpose, lite = flags
     trace = []
     module = ast.parse(Path(path).read_text())
@@ -44,8 +44,8 @@ def registrations(path, flags, candidate=False):
                           get_tensordesc_metadata=lambda: [])
     cls = env['HIPBackend']
     if candidate:
-        pm = cls._ttgir_prefix(mod, options, cut='hoist', candidate=True)
-        cls._ttgir_remaining(pm, options, cut='hoist')
+        pm = cls._ttgir_prefix(mod, options, cut=cut, candidate=True)
+        cls._ttgir_remaining(pm, options, cut=cut)
     else:
         cls.make_ttgir(mod, {}, options)
     return trace
@@ -55,6 +55,17 @@ BACKEND = Path(__file__).resolve().parents[3] / 'backend/compiler_hcu.py'
 
 
 class PipelineTests(unittest.TestCase):
+    def test_pre_epilogue_cut_preserves_store_choice(self):
+        flags = (True, False, True, False, False, False)
+        trace = registrations(BACKEND, flags, True, 'mma')
+        names = [entry[0].split('.')[-1] for entry in trace]
+        self.assertNotIn('add_optimize_epilogue', names)
+        self.assertEqual(names.count('add_remove_layout_conversions'), 1)
+        self.assertEqual(names.count('add_accelerate_matmul_candidates'), 1)
+        self.assertEqual(names.count('add_mls_encoding_insertion'), 1)
+        self.assertEqual(names.count('add_schedule_loops'), 1)
+        self.assertEqual(names.count('add_mls_lowering_pass'), 1)
+
     def test_registration_matrix(self):
         for flags in product((False, True), repeat=6):
             with self.subTest(flags=flags):
