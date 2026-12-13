@@ -88,6 +88,12 @@ struct CoalesceAsyncCopyWrites
     loadContig =
         fitToValidDirectToLdsVecSize(loadContig, elemBitWidth, targetInfo);
 
+    if (copyOp->hasAttr("hcu_layout_frozen") &&
+        (!loadContig || loadContig * elemBitWidth != 32 ||
+         !LLVM::HCU::canCoalesceWriteIntoSharedMemory(rewriter, regToSharedLayout, 64, loadContig))) {
+      copyOp->setAttr("hcu_layout_invalid_copy", rewriter.getUnitAttr());
+      return failure();
+    }
     if (loadContig == 0) {
       return rewriter.notifyMatchFailure(
           copyOp, "could not find layout config to create coalesced writes");

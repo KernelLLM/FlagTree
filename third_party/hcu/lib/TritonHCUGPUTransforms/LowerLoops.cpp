@@ -1,5 +1,6 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "Utility.h"
+#include "hcu/lib/TritonHCUGPUToLLVM/Utility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
@@ -59,6 +60,8 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
       builder, loc, loadOp.getPtr(), viewLoad, loadOp.getMask(),
       loadOp.getOther(), loadOp.getCache(), loadOp.getEvict(),
       loadOp.getIsVolatile(), contiguity);
+  if (loadOp->hasAttr("hcu_layout_frozen"))
+    copyOp->setAttr("hcu_layout_frozen", builder.getUnitAttr());
   auto commitOp =
       ttg::AsyncCommitGroupOp::create(builder, loc, copyOp->getResult(0));
   ttg::AsyncWaitOp waitOp =
@@ -295,6 +298,17 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
     if (paddedEnc)
       vecSize = std::min(vecSize, paddedEnc.getMinInterval());
 
+    if (loadOp->hasAttr("hcu_layout_frozen")) {
+      // The generic path may subsequently redistribute a load. A frozen
+      // load must already have a legal gfx936 direct-to-LDS transaction.
+      unsigned width = axisInfoAnalysis.getContiguity(loadOp.getPtr());
+      if (auto mask = loadOp.getMask())
+        width = std::min<unsigned>(width, axisInfoAnalysis.getMaskAlignment(mask));
+      IRRewriter rewriter(loadOp.getContext());
+      if (width * elemBitWidth != 32 || width > vecSize ||
+          !LLVM::HCU::canCoalesceWriteIntoSharedMemory(rewriter, regToSharedLayout, 64, width))
+        return false;
+    }
     if (fitToValidDirectToLdsVecSize(vecSize, elemBitWidth, targetInfo) == 0)
       return false;
   }

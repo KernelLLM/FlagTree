@@ -542,7 +542,7 @@ void pipelineLoop(scf::ForOp forOp, int numStages) {
   LoadToInfoMap loadToInfo;
   for (const auto &[load, info] : loadOpToIndLevel) {
     auto [distance, use] = info;
-    auto newLoad = bypassLDS(load, use);
+    auto newLoad = load->hasAttr("hcu_layout_frozen") ? nullptr : bypassLDS(load, use);
     if (newLoad) {
       loadToInfo[newLoad] = {nullptr, distance, use};
     } else {

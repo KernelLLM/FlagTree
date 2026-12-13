@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
+import json
 import tempfile
 import re
 import subprocess
@@ -429,7 +430,7 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_ttgir(mod, metadata, options):
+    def _ttgir_prefix(mod, options, *, cut=None, candidate=False):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse node transfers before inserting the implicit runtime arguments,
@@ -455,6 +456,8 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_process_shared_memory_hint(pm)  # flagtree hints
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
+        if candidate:
+            passes.common.add_canonicalizer(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
         # begin flagtree tle
@@ -463,18 +466,39 @@ class HIPBackend(BaseBackend):
         tle.passes.add_optimize_local_pointer_loads(pm)
         tle.passes.add_optimize_local_pointer_stores(pm)
         # end flagtree tle
-        hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
-                                                 options.mmac_layout_force)
+        if candidate:
+            hcu.passes.ttgpuir.add_accelerate_matmul_candidates(
+                pm, options.arch, options.matrix_instr_nonkdim, options.kpack, options.mmac_layout_force, True)
+        else:
+            hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
+                                                     options.mmac_layout_force)
+        if cut is not None:
+            passes.common.add_canonicalizer(pm)
+            if cut == "mma":
+                return pm
         passes.ttgpuir.add_remove_layout_conversions(pm)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
 
+        if cut == "before-mls":
+            return pm
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
 
+        return pm
+
+    @staticmethod
+    def _ttgir_remaining(pm, options, *, cut=None):
+        if cut == "mma":
+            hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+            hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
+            passes.common.add_canonicalizer(pm)
+        elif cut == "before-mls":
+            hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
+            hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
         passes.ttgpuir.add_fuse_nested_loops(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttir.add_triton_licm(pm)
@@ -507,7 +531,8 @@ class HIPBackend(BaseBackend):
         if options.schedule_hint.lower() != "none":
             for hint in options.schedule_hint.split(","):
                 hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        if cut is None:
+            passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
@@ -546,10 +571,51 @@ class HIPBackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
-        pm.run(mod, 'make_ttgir')
+
+    @staticmethod
+    def _ttgir_metadata(mod, metadata):
         metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
+
+    @staticmethod
+    def make_ttgir(mod, metadata, options):
+        pm = HIPBackend._ttgir_prefix(mod, options)
+        HIPBackend._ttgir_remaining(pm, options)
+        pm.run(mod, 'make_ttgir')
+        return HIPBackend._ttgir_metadata(mod, metadata)
+
+    @staticmethod
+    def layout_cut(options):
+        if (options.arch != 'gfx936' or options.warp_size != 64 or options.num_ctas != 1
+                or options.wasp_enabled or options.wdra_enabled or is_in_thread_transpose_enabled(options.arch)
+                or COMMON_IR_ENABLED or DistributedRtContext().is_lite_mode):
+            raise ValueError("Unsupported HCU layout search configuration")
+        # Diagnostic workers run exactly one policy per process.
+        cut = os.environ.get("HCU_LAYOUT_PLANNING_POINT", "hoist")
+        if cut not in ("hoist", "before-mls", "mma"):
+            raise ValueError("Unknown HCU layout planning point")
+        return cut
+
+    @staticmethod
+    def make_layout_planning_ttgir(mod, metadata, options, *, candidate_mode=False):
+        cut = HIPBackend.layout_cut(options)
+        pm = HIPBackend._ttgir_prefix(mod, options, cut=cut, candidate=candidate_mode)
+        pm.run(mod, "hcu_layout_planning_snapshot")
+        planned = hcu.layout.prepare(mod)
+        planned.context = mod.context
+        return HIPBackend._ttgir_metadata(planned, metadata)
+
+    @staticmethod
+    def make_layout_suffix(mod, metadata, options):
+        cut = HIPBackend.layout_cut(options)
+        hcu.layout.prepare_in_place(mod)
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+        HIPBackend._ttgir_remaining(pm, options, cut=cut)
+        pm.run(mod, "hcu_layout_selected_suffix")
+        hcu.layout.cse_in_place(mod)
+        return HIPBackend._ttgir_metadata(mod, metadata)
 
     @staticmethod
     def gluon_to_ttgir(src, metadata, options):
@@ -569,7 +635,7 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_llir(src, metadata, options):
+    def make_llir(src, metadata, options, *, _layout_candidate=False):
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
@@ -642,7 +708,14 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_builtin_func_to_llvmir(pm, __HIP_FTZ)
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
+        observe_lds = None
+        if _layout_candidate and metadata.get("layout_shared_allocations"):
+            observe_lds = hcu.layout.observe_lds(pm, list(metadata["layout_shared_allocations"]))
         pm.run(mod, 'make_llir')
+        if observe_lds is not None:
+            from .layout_search.audit import check_shared_allocations
+            metadata["layout_observed_lds"] = check_shared_allocations(
+                metadata["layout_shared_allocations"], json.loads(observe_lds()))
 
         finish_deferred_raw_materialize()
 
@@ -665,6 +738,8 @@ class HIPBackend(BaseBackend):
             pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
+        if _layout_candidate:
+            hcu.layout.reconcile_casts(mod)
         llvm.init_targets()
         context = llvm.context()
         llvm_mod = llvm.to_module(mod, context)
