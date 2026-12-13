@@ -100,4 +100,3 @@ def catalog_anchors(catalog, trace_roots=False):
             if dot:
                 values.append(json.dumps(['dot', dot if trace_roots else sorted(item[1] for item in dot)]))
     return Counter(values)
-

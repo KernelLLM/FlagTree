@@ -110,10 +110,10 @@ public:
 
   LogicalResult matchAndRewrite(tt::PrintOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getArgs().size() != 1)
+    if (op->hasAttr("hcu.layout.frozen") || op.getArgs().size() != 1)
       return failure();
     auto convert = op.getArgs().front().getDefiningOp<ttg::ConvertLayoutOp>();
-    if (!convert ||
+    if (!convert || convert->hasAttr("hcu.layout.frozen") ||
         !isa<DotOperandEncodingAttr>(convert.getSrc().getType().getEncoding()))
       return failure();
     rewriter.replaceOpWithNewOp<triton::PrintOp>(

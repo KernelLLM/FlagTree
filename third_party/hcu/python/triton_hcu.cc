@@ -1,3 +1,4 @@
+#include "TritonHCUGPUTransforms/LayoutCapabilities.h"
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
@@ -471,9 +472,9 @@ void init_triton_hcu(py::module &&m) {
     bool waits = false;
     module.walk([&](Operation *op) {
       waits |= op->getName().getStringRef().contains("async_wait");
-      if (op->hasAttr("hcu.layout.invalid_copy"))
-        throw std::invalid_argument("Frozen async copy cannot write coalesced LDS");
     });
+    if (!mlir::triton::HCU::checkFrozenAsyncCopies(module))
+      throw std::invalid_argument("Unsupported frozen direct-to-LDS transfer");
     if (waits) {
       OwningOpRef<ModuleOp> probe(cast<ModuleOp>(module->clone()));
       auto before = hcuLayoutModuleFingerprint(*probe);

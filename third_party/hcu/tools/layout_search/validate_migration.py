@@ -74,6 +74,12 @@ def run(case, output, mode):
     (output / 'official.json').write_text(json.dumps(dict(
         artifacts=artifacts, metadata=kernel.metadata._asdict(), registers=kernel.n_regs,
         spills=kernel.n_spills, compiler=triton.__file__), default=str, indent=2))
+    # Reuse the exact specialization and check that a hot lookup does not
+    # enter search outside an explicit region.
+    args['y'].zero_()
+    assert function(**args) is kernel
+    torch.testing.assert_close(args['y'], ref, **tol)
+    assert 'cost_model_ttgir' not in sys.modules
     if mode == 'official':
         return
     from triton.backends.hcu.layout_search import prepare_operator
@@ -89,6 +95,18 @@ def run(case, output, mode):
     torch.testing.assert_close(args['y'], ref, **tol)
     print('choice', prepared.bundle.choice, flush=True)
     print('report', prepared.bundle.report_path, flush=True)
+    report = json.loads(prepared.bundle.report_path.read_text())
+    assert report['candidate_pool']['complete'], report.get('diagnostics')
+    assert report['model_selection']['status'] == 'selected', report['model_selection']
+    assert report['scored_ttgir_sha256']
+    assert report['benchmark']['status'] == 'measured' or report['benchmark']['reason'] == 'identical_executables'
+    from triton.backends.hcu.layout_search import save_prepared_operator, load_prepared_operator_isolated
+    save_prepared_operator(prepared)
+    replay = load_prepared_operator_isolated(function, args, output / 'prepared', validation_inputs=private)
+    args['y'].zero_()
+    replay(**args)
+    torch.testing.assert_close(args['y'], ref, **tol)
+    print('verified reload', replay.bundle.choice, flush=True)
 
 
 if __name__ == '__main__':
