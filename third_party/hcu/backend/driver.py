@@ -192,10 +192,16 @@ class HIPUtils(object):
         src = src.replace('/*py_hip_get_device_properties_sym*/ NULL', f'"{hip_dev_props_sym}"', 1)
         mod = compile_module_from_src(src=src, name="hip_utils", include_dirs=include_dirs)
         self.load_binary = mod.load_binary
+        self.unload_binary = mod.unload_binary
+        self.is_stream_capturing = mod.is_stream_capturing
         self.get_device_properties = mod.get_device_properties
         self.create_tdm_descriptor = mod.create_tdm_descriptor
         global PyTDMDescriptor
         PyTDMDescriptor = mod.PyTDMDescriptor
+
+    def own_binary(self, module, device):
+        from .module_lifetime import HIPModule
+        return HIPModule(module, device, self.unload_binary, self.is_stream_capturing)
 
 
 # -------------------- Launcher ----------------------------

@@ -133,6 +133,10 @@ static const char *hipLibSearchPaths[] = {"/*py_libhip_search_path*/"};
                   void **optionValues)                                         \
   FOR_EACH_ERR_FN(hipModuleGetFunction, hipFunction_t *function,               \
                   hipModule_t module, const char *kname)                       \
+  FOR_EACH_ERR_FN(hipModuleUnload, hipModule_t module)                          \
+  FOR_EACH_ERR_FN(hipGetDevice, int *device)                                    \
+  FOR_EACH_ERR_FN(hipSetDevice, int device)                                     \
+  FOR_EACH_ERR_FN(hipDeviceSynchronize, void)                                   \
   FOR_EACH_ERR_FN(hipFuncGetAttribute, int *, hipFunction_attribute attr,      \
                   hipFunction_t function)
 
@@ -149,6 +153,10 @@ struct HIPSymbolTable {
 };
 
 static struct HIPSymbolTable hipSymbolTable;
+// Older DTK runtimes may not export this graph API. In that case an untracked
+// launch cannot safely promise that no graph will use the module again.
+static hipError_t (*hipStreamIsCapturingOptional)(hipStream_t stream,
+                                                hipStreamCaptureStatus *status);
 // HCU: compatible with DTK and ROCm for device properties.
 // ROCm 6.0+: hipDeviceProp_tR0600 / hipGetDevicePropertiesR0600
 // DTK:       hipDeviceProp_t_v2  / hipGetDeviceProperties_v2
@@ -209,6 +217,7 @@ bool initSymbolTable() {
     return false;
   }
 
+  *(void **)&hipStreamIsCapturingOptional = dlsym(lib, "hipStreamIsCapturing");
   return true;
 }
 
@@ -290,8 +299,14 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
   // launch HIP Binary
   hipModule_t mod;
   hipFunction_t fun;
-  HIP_CHECK(hipSymbolTable.hipModuleLoadDataEx(&mod, data, 5, opt, optval))
-  HIP_CHECK(hipSymbolTable.hipModuleGetFunction(&fun, mod, name));
+  HIP_CHECK(hipSymbolTable.hipModuleLoadDataEx(&mod, data, 5, opt, optval));
+  hipError_t status = hipSymbolTable.hipModuleGetFunction(&fun, mod, name);
+  if (status != hipSuccess) {
+    // No function handle has escaped this call; there is nothing to drain.
+    hipSymbolTable.hipModuleUnload(mod);
+    gpuAssert(status, __FILE__, __LINE__);
+    return NULL;
+  }
 
   // get allocated registers and spilled registers from the function
   int n_regs = 0;
@@ -303,11 +318,55 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
   hipSymbolTable.hipFuncGetAttribute(
       &n_max_threads, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fun);
   n_spills /= 4;
-  if (PyErr_Occurred()) {
+  PyObject *result = Py_BuildValue("(KKiii)", (unsigned long long)(uintptr_t)mod,
+                                  (unsigned long long)(uintptr_t)fun, n_regs,
+                                  n_spills, n_max_threads);
+  if (result == NULL)
+    hipSymbolTable.hipModuleUnload(mod);
+  return result;
+}
+
+static PyObject *unloadBinary(PyObject *self, PyObject *args) {
+  unsigned long long module;
+  int device;
+  int synchronize;
+  if (!PyArg_ParseTuple(args, "Kip", &module, &device, &synchronize))
     return NULL;
+
+  hipError_t status;
+  hipError_t restore = hipSuccess;
+  int previous;
+  bool switched = false;
+  // CUDA/HIP device selection is thread-local. The final reference may die
+  // on a different Python thread or with a different current device.
+  Py_BEGIN_ALLOW_THREADS
+  status = hipSymbolTable.hipGetDevice(&previous);
+  if (status == hipSuccess && device != previous) {
+    status = hipSymbolTable.hipSetDevice(device);
+    switched = status == hipSuccess;
   }
-  return Py_BuildValue("(KKiii)", (uint64_t)mod, (uint64_t)fun, n_regs,
-                       n_spills, n_max_threads);
+  if (status == hipSuccess && synchronize)
+    status = hipSymbolTable.hipDeviceSynchronize();
+  if (status == hipSuccess)
+    status = hipSymbolTable.hipModuleUnload((hipModule_t)(uintptr_t)module);
+  if (switched)
+    restore = hipSymbolTable.hipSetDevice(previous);
+  Py_END_ALLOW_THREADS
+
+  HIP_CHECK(status);
+  HIP_CHECK(restore);
+  Py_RETURN_NONE;
+}
+
+static PyObject *isStreamCapturing(PyObject *self, PyObject *arg) {
+  unsigned long long stream = PyLong_AsUnsignedLongLong(arg);
+  if (PyErr_Occurred())
+    return NULL;
+  hipStreamCaptureStatus capture;
+  if (!hipStreamIsCapturingOptional ||
+      hipStreamIsCapturingOptional((hipStream_t)(uintptr_t)stream, &capture) != hipSuccess)
+    Py_RETURN_NONE; // Unknown is not evidence that unloading is safe.
+  return PyBool_FromLong(capture != hipStreamCaptureStatusNone);
 }
 
 static PyObject *createTDMDescriptor(PyObject *self, PyObject *args) {
@@ -419,6 +478,10 @@ cleanup:
 static PyMethodDef ModuleMethods[] = {
     {"load_binary", loadBinary, METH_VARARGS,
      "Load provided hsaco into HIP driver"},
+    {"unload_binary", unloadBinary, METH_VARARGS,
+     "Release a module on its loading device, optionally draining the device"},
+    {"is_stream_capturing", isStreamCapturing, METH_O,
+     "Return capture status, or None when the status cannot be verified"},
     {"get_device_properties", getDeviceProperties, METH_VARARGS,
      "Get the properties for a given device"},
     {"create_tdm_descriptor", createTDMDescriptor, METH_VARARGS,
