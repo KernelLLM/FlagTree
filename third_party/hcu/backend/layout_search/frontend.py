@@ -245,6 +245,9 @@ def _export_specialization(kernel, packed_options, directory, *, reference=None)
     backend = make_backend(kernel.metadata.target)
     context = ir.context(); ir.load_dialects(context); backend.load_dialects(context)
     path = directory / 'kernel.ttir'
+    from .compiler import check_search_scope
+    check_search_scope(kernel.asm['ttir'])
+    check_search_scope(kernel.asm['ttgir'])
     path.write_text(kernel.asm['ttir'])
     module = ir.parse_mlir_module(str(path), context); module.context = context
     if not module.verify(): raise ContractError('Official JIT TTIR failed verification')

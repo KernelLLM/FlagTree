@@ -36,6 +36,17 @@ def _file_identity(path):
     return _content_identity(str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def check_search_scope(text):
+    # Check both the original TLE op and TTGIR attributes. A later pass may
+    # remove the op or even the attribute without preserving its boundary.
+    if any(tag in text for tag in ('tle.gpu.set_layout', 'tle.set_layout',
+                                   'tle.explicit_encoding', 'tle.explicit_memory_encoding',
+                                   'tle.dsl_region', 'tle.raw.', 'tle.node_buffer_bindings',
+                                   'tt.distributed.', 'hcu.layout.candidate', 'hcu.layout.frozen')):
+        from .contracts import UnsupportedScope
+        raise UnsupportedScope('Explicit or distributed layout requires the official specialization')
+
+
 def planning_point():
     # With OptimizeEpilogue on, even the pre-MLS graph can have lost the
     # original Blocked store and its joint assignments. Use a single pre-RLC2
@@ -338,11 +349,7 @@ class KernelCompiler:
         self.source_identity = _file_identity(self.source)
         if not original_pipeline:
             self.backend.layout_cut(self.options)
-            text = self.source.read_text()
-            if any(tag in text for tag in ('tle.set_layout', 'tle.explicit_encoding', 'tle.dsl_region',
-                                            'tle.raw.', 'tle.node_buffer_bindings', 'tt.distributed.',
-                                            'hcu.layout.candidate', 'hcu.layout.frozen')):
-                raise ContractError('Explicit or distributed layout requires the official specialization')
+            check_search_scope(self.source.read_text())
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):
             raise ContractError('Unknown private allocation for shared layout')

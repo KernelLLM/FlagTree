@@ -133,3 +133,14 @@ class ContinuationTests(unittest.TestCase):
                         return 'module'
                     engine.cached_codegen_stage(stages, 'toolchain', 'llvm', 'source', meta, compute)
                     self.assertEqual(meta, {'tensordesc_meta': value, 'added': (0.25, [True])})
+
+    def test_unsupported_explicit_boundaries(self):
+        import importlib
+        from _support import PACKAGE_NAME, load_package
+        load_package()
+        engine = importlib.import_module(PACKAGE_NAME + '.compiler')
+        contracts = importlib.import_module(PACKAGE_NAME + '.contracts')
+        for text in ('tle.gpu.set_layout', 'tle.explicit_memory_encoding', 'tle.explicit_encoding.0'):
+            with self.assertRaises(contracts.UnsupportedScope):
+                engine.check_search_scope(text)
+        engine.check_search_scope('tt.load %p : tensor<256x!tt.ptr<f32>>')
