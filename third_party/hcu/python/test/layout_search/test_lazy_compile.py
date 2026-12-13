@@ -32,7 +32,8 @@ class ToyCollection:
                 (c.PortChoice('op0',('#'+str(tag),),('#'+str(tag),)),),('op0',),compilation_identity='strong')
             self.plans.append(plan);self.tags[plan.id]=tag;self.variants[plan.id]=SimpleNamespace(plan=plan,source=source)
         self.originals={source.id:SimpleNamespace(plan=self.plans[0])}
-        self.report={'enumeration_exhausted':True,'discovery_complete':True}
+        self.report = dict(enumeration_exhausted=True, discovery_complete=True, policy_complete=True,
+                           native_verification_complete=True, final_layout_verification_complete=True)
         self.full=[];self.ttgir=[];self.closed=False
 
     def iter_operator_plans(self):

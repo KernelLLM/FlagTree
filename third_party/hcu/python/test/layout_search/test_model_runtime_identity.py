@@ -14,6 +14,7 @@ contracts=importlib.import_module(PACKAGE_NAME+'.contracts')
 
 def fake_modules():
     modules={name:ModuleType(name) for name in ('triton','triton.runtime','triton.runtime.cache','triton.runtime._layout_region','triton._C','triton._C.libtriton')}
+    modules['triton'].knobs = SimpleNamespace(hcu=SimpleNamespace())
     modules['triton.runtime.cache'].triton_key=lambda:'compiler'
     modules['triton._C.libtriton'].get_cache_invalidating_env_vars=lambda:{}
     modules['triton.runtime._layout_region'].active_layout_region=SimpleNamespace(get=lambda:None)

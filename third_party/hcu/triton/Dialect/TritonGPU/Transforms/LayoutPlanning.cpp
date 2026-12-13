@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <mutex>
 #include <optional>
 #include <tuple>
 
@@ -1572,10 +1573,10 @@ public:
 
   LogicalResult matchAndRewrite(Operation *op,
                                 PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") ||
+    if (op->hasAttr("hcu.layout.frozen") ||
         llvm::any_of(op->getOperands(), [](Value v) {
           Operation *producer = v.getDefiningOp();
-          return producer && producer->hasAttr("hcu_layout_frozen");
+          return producer && producer->hasAttr("hcu.layout.frozen");
         }))
       return failure();
     // Cast(convert(x)): put a narrowing cast before the conversion. Require
@@ -1806,7 +1807,84 @@ llvm::Error checkHcuLayoutConfig(Operation *op, ArrayRef<Attribute> operands,
   return llvm::Error::success();
 }
 
+// Keep typed constraints in the private IR so cloning carries them to every
+// unrolled instance. The key is structural, never an operation serial number.
+// In particular this does not pin SSA names or inhibit CSE of identical plans.
+static ArrayAttr frozenSignature(Operation *op) {
+  SmallVector<Attribute> attrs;
+  auto *ctx = op->getContext();
+  attrs.push_back(StringAttr::get(ctx, op->getName().getStringRef()));
+  auto append = [&](TypeRange types) {
+    for (auto [index, type] : llvm::enumerate(types)) {
+      if (!isa<RankedTensorType>(type))
+        continue;
+      attrs.push_back(IntegerAttr::get(IntegerType::get(ctx, 32), index));
+      attrs.push_back(TypeAttr::get(type));
+    }
+    attrs.push_back(UnitAttr::get(ctx));
+  };
+  append(op->getOperandTypes());
+  append(op->getResultTypes());
+  for (Region &region : op->getRegions())
+    for (Block &block : region)
+      append(block.getArgumentTypes());
+  return ArrayAttr::get(ctx, attrs);
+}
+
+void freezeHcuLayoutPorts(Operation *op) {
+  op->setAttr("hcu.layout.frozen", frozenSignature(op));
+}
+
+llvm::Error checkFrozenHcuLayoutPorts(Operation *root) {
+  Operation *mismatch = nullptr;
+  root->walk([&](Operation *op) -> WalkResult {
+    auto signature = op->getAttrOfType<ArrayAttr>("hcu.layout.frozen");
+    // A replacement instruction, e.g. buffer_load, uses different operand
+    // indices. Its logical roles are checked by the origin-based audit.
+    if (signature && !signature.empty() &&
+        signature[0] == op->getName().getIdentifier() &&
+        signature != frozenSignature(op)) {
+      mismatch = op;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (mismatch)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+        "Frozen layout changed at %s", mismatch->getName().getStringRef().str().c_str());
+  return llvm::Error::success();
+}
+
+namespace {
+class LayoutTrace final : public PassInstrumentation {
+public:
+  explicit LayoutTrace(std::shared_ptr<std::string> first) : first(std::move(first)) {}
+  void runAfterPass(Pass *pass, Operation *op) override {
+    // Nested passes may run in parallel, on a function rather than a module.
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!first->empty()) return;
+    std::string name = pass->getArgument().str();
+    unsigned occurrence = ++counts[name];
+    if (auto error = checkFrozenHcuLayoutPorts(op))
+      *first = name + "#" + std::to_string(occurrence) + ": " +
+               llvm::toString(std::move(error));
+  }
+private:
+  std::mutex mutex;
+  llvm::StringMap<unsigned> counts;
+  std::shared_ptr<std::string> first;
+};
+} // namespace
+
+std::shared_ptr<std::string> traceFrozenHcuLayouts(PassManager &pm) {
+  auto first = std::make_shared<std::string>();
+  pm.addInstrumentation(std::make_unique<LayoutTrace>(first));
+  return first;
+}
+
 llvm::Error checkHcuLayoutCapabilities(ModuleOp module) {
+  if (module->hasAttr("hcu.layout.candidate"))
+    if (auto error = checkFrozenHcuLayoutPorts(module)) return error;
   llvm::Error result = llvm::Error::success();
   module.walk([&](Operation *op) -> WalkResult {
     SmallVector<Attribute> inputs, outputs;
@@ -1880,7 +1958,7 @@ llvm::Expected<HcuStaticPackingResult> canonicalizeHcuPhysicalEncodings(ModuleOp
   auto retain = [&]() {
     return finish(cast<ModuleOp>(module->clone()), sourceFingerprint);
   };
-  if (module->hasAttr("hcu_layout_candidate")) {
+  if (module->hasAttr("hcu.layout.candidate")) {
     proof["reason"] = "retain frozen nominal interfaces";
     return retain();
   }
@@ -2138,8 +2216,8 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
     Value replacement;
     auto inner = op.getSrc().getDefiningOp<ConvertLayoutOp>();
     if (op.getSrc().getType() == op.getType()) replacement = op.getSrc();
-    else if (op->hasAttr("hcu_layout_frozen") ||
-             (inner && inner->hasAttr("hcu_layout_frozen"))) continue;
+    else if (op->hasAttr("hcu.layout.frozen") ||
+             (inner && inner->hasAttr("hcu.layout.frozen"))) continue;
     else if (inner && inner.getSrc().getType() == op.getType()) replacement = inner.getSrc();
     else if (inner && cvtReordersRegisters(inner.getSrc().getType(), inner.getType()) &&
              cvtReordersRegisters(op.getSrc().getType(), op.getType())) {
@@ -2164,7 +2242,7 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
   }
   if (!passSucceeded || failed(verify(clone)))
     return llvm::createStringError(llvm::inconvertibleErrorCode(), "Provenance CSE failed verification");
-  return llvm::Error::success();
+  return checkFrozenHcuLayoutPorts(clone);
 }
 
 llvm::Expected<std::string> exportHcuKernelArguments(ModuleOp module) {

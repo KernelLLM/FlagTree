@@ -51,7 +51,7 @@ def test_codegen_probes_once_across_hash_asm_and_link_and_removes_temporary_file
     assert backend.hash() == f'clang version 18.1.0\n-{target}'
     metadata = {}
     asm = backend.make_amdgcn(LLIR, metadata, OPTIONS)
-    assert backend.make_hsaco(asm, metadata, OPTIONS, _layout_candidate=True) == b'HSACO'
+    assert backend.make_hsaco(asm, metadata, OPTIONS) == b'HSACO'
     assert BACKEND(target).hash() == backend.hash()
     version.assert_called_once_with([clang, '--version'], encoding='utf-8')
     assert metadata['name'] == 'entry'

@@ -97,7 +97,7 @@ class BackendCapabilityTests(unittest.TestCase):
         clone = self.hcu.layout.clone(module)
         clone.context = self.context
         llir = self.backend.make_llir(clone, metadata, self.options, _layout_candidate=True)
-        assembly = self.backend.make_amdgcn(llir, metadata, self.options, _layout_candidate=True)
+        assembly = self.backend.make_amdgcn(llir, metadata, self.options)
         self.assertIn('.amdgpu', assembly)
         return assembly
 

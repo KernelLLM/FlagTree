@@ -61,8 +61,8 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
       builder, loc, loadOp.getPtr(), viewLoad, loadOp.getMask(),
       loadOp.getOther(), loadOp.getCache(), loadOp.getEvict(),
       loadOp.getIsVolatile(), contiguity);
-  if (loadOp->hasAttr("hcu_layout_frozen"))
-    copyOp->setAttr("hcu_layout_frozen", builder.getUnitAttr());
+  if (loadOp->hasAttr("hcu.layout.frozen"))
+    copyOp->setAttr("hcu.layout.frozen", builder.getUnitAttr());
   auto commitOp =
       ttg::AsyncCommitGroupOp::create(builder, loc, copyOp->getResult(0));
   ttg::AsyncWaitOp waitOp =
@@ -299,7 +299,7 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
     if (paddedEnc)
       vecSize = std::min(vecSize, paddedEnc.getMinInterval());
 
-    if (loadOp->hasAttr("hcu_layout_frozen")) {
+    if (loadOp->hasAttr("hcu.layout.frozen")) {
       // The generic path may subsequently redistribute a load. A frozen
       // load must already have a legal gfx936 direct-to-LDS transaction.
       unsigned width = axisInfoAnalysis.getContiguity(loadOp.getPtr());

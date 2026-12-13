@@ -462,7 +462,7 @@ void init_triton_hcu(py::module &&m) {
   layout.def("finish_candidate", [](mlir::ModuleOp module) {
     using namespace mlir;
     using namespace mlir::triton::gpu;
-    if (!module->hasAttr("hcu_layout_candidate"))
+    if (!module->hasAttr("hcu.layout.candidate"))
       throw std::invalid_argument("Missing materialized layout contract");
     if (auto error = checkHcuLayoutCapabilities(module))
       throw std::invalid_argument(llvm::toString(std::move(error)));
@@ -471,7 +471,7 @@ void init_triton_hcu(py::module &&m) {
     bool waits = false;
     module.walk([&](Operation *op) {
       waits |= op->getName().getStringRef().contains("async_wait");
-      if (op->hasAttr("hcu_layout_invalid_copy"))
+      if (op->hasAttr("hcu.layout.invalid_copy"))
         throw std::invalid_argument("Frozen async copy cannot write coalesced LDS");
     });
     if (waits) {
@@ -483,8 +483,8 @@ void init_triton_hcu(py::module &&m) {
         throw std::invalid_argument("Late layout changed the async wait contract");
     }
     module.walk([](Operation *op) {
-      op->removeAttr("hcu_layout_frozen");
-      op->removeAttr("hcu_layout_candidate");
+      op->removeAttr("hcu.layout.frozen");
+      op->removeAttr("hcu.layout.candidate");
     });
   });
   layout.def("prepare_in_place", [](mlir::ModuleOp module) {
@@ -509,6 +509,10 @@ void init_triton_hcu(py::module &&m) {
     if (auto error = mlir::triton::gpu::cseHcuLayoutModuleInPlace(module))
       throw std::invalid_argument(llvm::toString(std::move(error)));
   }, py::arg("module"));
+  layout.def("trace_frozen", [](mlir::PassManager &pm) {
+    auto first = mlir::triton::gpu::traceFrozenHcuLayouts(pm);
+    return py::cpp_function([first]() { return *first; });
+  });
   layout.def("observe_lds", [](mlir::PassManager &pm, std::vector<std::string> origins) {
     auto facts = mlir::triton::gpu::observeHcuSharedLayouts(pm, std::move(origins));
     return py::cpp_function([facts]() { return *facts; });

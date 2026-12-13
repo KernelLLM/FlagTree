@@ -106,10 +106,10 @@ struct CanonicalizeConvertFromReshape
   mlir::LogicalResult
   matchAndRewrite(triton::ReshapeOp op,
                   PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (!convert || convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert))
+    if (!convert || convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert))
       return failure();
     // If the layouts are structurally the same, the convert is trivial
     if (isConvertTrivial(convert)) {
@@ -143,7 +143,7 @@ struct CanonicalizeConvertFromTranspose
   mlir::LogicalResult
   matchAndRewrite(triton::TransOp op,
                   PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     // transpose(x, order=[0, 1, ...]) -> x
     // We turn it into a (trivial) convert_layout that may be folded away
@@ -155,7 +155,7 @@ struct CanonicalizeConvertFromTranspose
 
     // If the layouts are structurally the same, the convert is trivial
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (!convert || convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert) ||
+    if (!convert || convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert) ||
         !isConvertTrivial(convert))
       return failure();
 
@@ -173,11 +173,11 @@ struct CanonicalizeConvertFromHistogram
   mlir::LogicalResult
   matchAndRewrite(triton::HistogramOp op,
                   PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     auto src = op.getSrc();
     auto convert = src.getDefiningOp<ConvertLayoutOp>();
-    if (!convert || convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert)) {
+    if (!convert || convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert)) {
       return failure();
     }
     src = convert.getSrc();
@@ -207,14 +207,14 @@ struct CanonicalizeConvertFromGatherSource : public OpRewritePattern<GatherOp> {
 
   mlir::LogicalResult
   matchAndRewrite(GatherOp op, PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     // Don't do this if the compiler picked an optimized layout.
     if (op.getEfficientLayout())
       return failure();
 
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (!convert || convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert))
+    if (!convert || convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert))
       return failure();
 
     rewriter.replaceOpWithNewOp<GatherOp>(op, convert.getSrc(), op.getIndices(),
@@ -231,12 +231,12 @@ struct CanonicalizeConvertFromAlloc
   mlir::LogicalResult
   matchAndRewrite(triton::gpu::LocalAllocOp op,
                   PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     if (!op.getSrc())
       return failure();
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (!convert || convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert))
+    if (!convert || convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert))
       return failure();
     rewriter.replaceOpWithNewOp<triton::gpu::LocalAllocOp>(
         op, op->getResult(0).getType(), convert.getSrc());
@@ -253,8 +253,8 @@ struct CanonicalizeConvertFromLocalStore
   matchAndRewrite(triton::gpu::LocalStoreOp op,
                   PatternRewriter &rewriter) const override {
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op) || !convert ||
-        convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op) || !convert ||
+        convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert))
       return failure();
     rewriter.replaceOpWithNewOp<triton::gpu::LocalStoreOp>(op, convert.getSrc(),
                                                            op.getDst());
@@ -269,10 +269,10 @@ struct CanonicalizeConvertFromSplit
   mlir::LogicalResult
   matchAndRewrite(triton::SplitOp op,
                   PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (!convert || convert->hasAttr("hcu_layout_frozen") || isTleExplicitConvertLayoutOp(convert))
+    if (!convert || convert->hasAttr("hcu.layout.frozen") || isTleExplicitConvertLayoutOp(convert))
       return failure();
     auto srcEncoding = convert.getSrc().getType().getEncoding();
     // Multiple source layout can give the same output layout, if the source
@@ -293,7 +293,7 @@ struct CanonicalizeConvertFromConvert
   mlir::LogicalResult
   matchAndRewrite(ConvertLayoutOp op,
                   PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(op))
+    if (op->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(op))
       return failure();
     // Convert to the same layout is redundant.
     if (op->getResultTypes() == op->getOperandTypes()) {
@@ -312,7 +312,7 @@ struct CanonicalizeConvertFromConvert
     Operation *arg = op.getSrc().getDefiningOp();
     if (!arg)
       return failure();
-    if (arg->hasAttr("hcu_layout_frozen") || hasTleExplicitEncoding(arg))
+    if (arg->hasAttr("hcu.layout.frozen") || hasTleExplicitEncoding(arg))
       return failure();
 
     // cvt(reshape) -> reshape
@@ -352,7 +352,7 @@ struct CanonicalizeConvertFromConvert
       // MLS local reads have a dedicated dot operand interface. An
       // external adaptation cannot change the instruction's result type.
       if (isa<HCUMlsSharedEncodingAttr>(sharedLoad.getSrc().getType().getEncoding()) &&
-          op->getParentOfType<ModuleOp>()->hasAttr("hcu_layout_candidate"))
+          op->getParentOfType<ModuleOp>()->hasAttr("hcu.layout.candidate"))
         return failure();
       // We insert at the point of the original op as there could be ops with
       // memory side-effects between the LocalLoad op and the ConvertLayout op
@@ -696,13 +696,13 @@ void LocalAllocOp::getEffects(
 }
 
 OpFoldResult LocalAllocOp::fold(FoldAdaptor adaptor) {
-  if ((*this)->hasAttr("hcu_layout_frozen") || getType().getMutableMemory())
+  if ((*this)->hasAttr("hcu.layout.frozen") || getType().getMutableMemory())
     return {};
   auto src = getSrc();
   if (!src)
     return {};
   auto localLoadOp = src.getDefiningOp<LocalLoadOp>();
-  if (!localLoadOp || localLoadOp->hasAttr("hcu_layout_frozen"))
+  if (!localLoadOp || localLoadOp->hasAttr("hcu.layout.frozen"))
     return {};
   auto loadSrc = localLoadOp.getSrc();
   if (loadSrc.getType() != getType())

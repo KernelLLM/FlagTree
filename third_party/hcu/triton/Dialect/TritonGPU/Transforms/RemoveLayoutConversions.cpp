@@ -205,7 +205,7 @@ private:
     // SCF argument types are tied to init/yield and condition/result by
     // complete-plan validation and the verifier. Record the actual boundary
     // without distinct IDs, so CSE can still merge equal commitments.
-    actual->setAttr("hcu_layout_frozen", UnitAttr::get(actual->getContext()));
+    freezeHcuLayoutPorts(actual);
   }
   bool plannedMode = false;
   unsigned indexRematDepth = 0;
@@ -698,7 +698,7 @@ Value LayoutPropagation::getValueAs(Value value, Attribute encoding) {
     Value converted = ConvertLayoutOp::create(rewriter, value.getLoc(), tmpType,
                                               rewrittenValue);
     if (plannedMode) {
-      converted.getDefiningOp()->setAttr("hcu_layout_frozen", UnitAttr::get(value.getContext()));
+      freezeHcuLayoutPorts(converted.getDefiningOp());
       indexMaterializations[key] = converted;
     }
     // Legacy propagation remains unchanged.
@@ -2183,7 +2183,7 @@ llvm::Expected<ModuleOp> materializeHcuLayoutIndexed(HcuPlanningSnapshot &snapsh
     }
   }
   bool matched = true;
-  (*clone)->setAttr("hcu_layout_candidate", UnitAttr::get(module.getContext()));
+  (*clone)->setAttr("hcu.layout.candidate", UnitAttr::get(module.getContext()));
   clone->walk([&](FuncOp function) {
     LayoutPropagation rewrite(function);
     rewrite.useCompletePlan(values, inputs);

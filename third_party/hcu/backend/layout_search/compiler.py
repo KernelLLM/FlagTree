@@ -127,14 +127,18 @@ def cached_codegen_stage(cache, codegen_identity, name, source, metadata, comput
         text = compute()
         if not isinstance(text, str) or not text.strip(): raise CandidateLoweringError('Empty ' + name + ' compiler output')
         clean = {key: value for key, value in metadata.items() if key not in trace}
-        return {'output': text.encode(), 'metadata.json': json.dumps(clean, sort_keys=True).encode()}
+        return {'output': text.encode(), 'metadata.json': json.dumps(canonical_value(clean), sort_keys=True).encode()}
     # LLVM/ISA code generation consumes the final IR, options, metadata and
     # toolchain, not the earlier planning recipe. Variant ownership still
     # binds the full compilation_identity in every artifact manifest.
     files, hit = cache.resolve(name, {'codegen_identity': codegen_identity,
-        'input_sha256': hashlib.sha256(source.encode()).hexdigest(), 'metadata': semantic}, build)
+        'input_sha256': hashlib.sha256(source.encode()).hexdigest(), 'typed_metadata': canonical_value(semantic)}, build)
     if hit:
-        metadata.clear(); metadata.update(json.loads(files['metadata.json'])); metadata.update(trace)
+        from .serde import restore_canonical
+        restored = restore_canonical(json.loads(files['metadata.json']))
+        metadata.clear()
+        metadata.update(restored)
+        metadata.update(trace)
     return files['output'].decode()
 
 
@@ -154,14 +158,15 @@ def publish_verified_variant(compiler, specification, prepared, receipt):
         else:
             os.link(receipt[file_key], destination)
         digests[name] = receipt[digest_key]
+    metadata = dict(prepared['metadata'], hash=variant, layout_plan_id=variant,
+                    layout_search_source_sha256=compiler.source_identity)
+    metadata['name'] = prepared['entry_symbol']
     context = {'options': dict(compiler.options.__dict__), 'codegen_inputs': compiler.codegen_inputs,
+               'typed_metadata': metadata,
                'codegen_identity': compiler.codegen_identity}
     for name, record in (('plan.json', specification), ('kernel-abi.json', prepared['arguments']),
                          ('continuation.json', canonical_value(context))):
         digests[name] = write_hashed_file(directory / name, json.dumps(record))
-    metadata = dict(prepared['metadata'], hash=variant, layout_plan_id=variant,
-                    layout_search_source_sha256=compiler.source_identity)
-    metadata['name'] = prepared['entry_symbol']
     return seal_variant_artifact(directory, variant, metadata, prepared['certificate'], prepared['times'],
         'ttgir', compilation_identity=compiler.compilation_identity, source_identity=compiler.source_identity,
         structural_mode=compiler.structural_mode, source_stage=compiler.source_stage, written_digests=digests)
@@ -246,7 +251,10 @@ def _lower_verified_isa(original, directory, progress, context, codegen):
     for name in ('final.ttgir', 'kernel-abi.json', 'continuation.json'):
         os.link(original.directory/name, directory/name)
     manifest = json.loads((original.directory/'manifest.json').read_text())
-    metadata = deepcopy(original.metadata); times = {'continuation_prepare':time.monotonic()-started}
+    metadata = deepcopy(context['typed_metadata'])
+    if json.loads(json.dumps(metadata)) != original.metadata:
+        raise ContractError('TTGIR continuation metadata differs from its sealed context')
+    times = {'continuation_prepare':time.monotonic()-started}
     cache_start = len(cache.events)
     def stage(name, text, compute):
         begin = time.monotonic()
@@ -323,7 +331,7 @@ class KernelCompiler:
             text = self.source.read_text()
             if any(tag in text for tag in ('tle.set_layout', 'tle.explicit_encoding', 'tle.dsl_region',
                                             'tle.raw.', 'tle.node_buffer_bindings', 'tt.distributed.',
-                                            'hcu_layout_candidate', 'hcu_layout_frozen')):
+                                            'hcu.layout.candidate', 'hcu.layout.frozen')):
                 raise ContractError('Explicit or distributed layout requires the official specialization')
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):

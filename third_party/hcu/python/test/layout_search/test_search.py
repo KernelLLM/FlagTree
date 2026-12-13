@@ -52,7 +52,8 @@ class Collection:
         self.directory=Path(directory);self.graph=graph;self.provider=provider
         source=next(iter(sources.values()));space=provider.discover(source,limits,directory)
         self.variants=space.variants;self.originals={source.id:SimpleNamespace(plan=space.variants[space.baseline_id].plan)}
-        self.report={'enumeration_exhausted':True,'discovery_complete':True}
+        self.report = dict(enumeration_exhausted=True, discovery_complete=True, policy_complete=True,
+                           native_verification_complete=True, final_layout_verification_complete=True)
         self.choices=space.choices
     def iter_operator_plans(self):
         for values in itertools.product(self.choices,repeat=len(self.graph.calls)):

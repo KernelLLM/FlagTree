@@ -613,7 +613,10 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         HIPBackend._ttgir_remaining(pm, options, cut=cut)
+        trace = hcu.layout.trace_frozen(pm) if os.getenv("HCU_LAYOUT_TRACE_PASSES") == "1" else None
         pm.run(mod, "hcu_layout_selected_suffix")
+        if trace is not None and trace():
+            raise ValueError(trace())
         hcu.layout.cse_in_place(mod)
         return HIPBackend._ttgir_metadata(mod, metadata)
 

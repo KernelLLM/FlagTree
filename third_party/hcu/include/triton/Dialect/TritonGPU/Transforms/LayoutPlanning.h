@@ -85,6 +85,11 @@ bool supportsHcuAtomicLayout(Operation *op);
 llvm::Error checkHcuLayoutConfig(Operation *op, ArrayRef<Attribute> operands,
                                ArrayRef<Attribute> results);
 llvm::Error checkHcuLayoutCapabilities(ModuleOp module);
+// These checks apply only to private clones. Discard all temporary contracts
+// before publishing the verified TTGIR.
+void freezeHcuLayoutPorts(Operation *op);
+llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
+std::shared_ptr<std::string> traceFrozenHcuLayouts(PassManager &pm);
 // After LLVM dialect conversion, remove only ABI round trips whose intervening
 // tensor layout cast preserves every ordered physical resource slot.
 unsigned reconcileHcuLayoutCasts(ModuleOp module);
