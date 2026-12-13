@@ -1978,7 +1978,9 @@ llvm::Expected<ModuleOp> materializeHcuLayoutIndexed(HcuPlanningSnapshot &snapsh
     // Preserve the real source location inside a compiler-owned origin wrapper.
     if (isa<LoadOp, StoreOp, LocalLoadOp, LocalStoreOp, LocalAllocOp, AtomicRMWOp,
             triton::hcugpu::BufferLoadOp, triton::hcugpu::BufferStoreOp,
-            ReduceOp, DotOp>(op) ||
+            ReduceOp, DotOp, GatherOp, ScanOp, AsyncCopyGlobalToLocalOp,
+            triton::hcugpu::BufferLoadToLocalOp>(op) ||
+        op->getName().getStringRef() == "tle.exclusive_cumsum" ||
         isa<triton::DescriptorOpInterface>(op))
       op->setLoc(NameLoc::get(StringAttr::get(module.getContext(),
                                             "hcu.layout.origin." + id), op->getLoc()));

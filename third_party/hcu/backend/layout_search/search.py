@@ -21,6 +21,33 @@ from .recording import write_record as _write_json, ProgressWriter
 SearchLimits=CandidateLimits
 COMPILE_MODES=('cost-model','all-candidates')
 
+def verify_scored_files(request, selected, graph, mapping):
+    """Bind each scheduled occurrence to the precise TTGIR read by the model."""
+    entries = [entry for entry in request['candidates'] if entry['id'] == selected]
+    if len(entries) != 1:
+        raise ContractError('Selected plan is absent or duplicated in the scoring request')
+    ttgir = entries[0]['ttgir']
+    contract = request['read_contract']
+    upper = Path(ttgir['upper_ir'])
+    if contract.get(str(upper)) != file_sha256(upper):
+        raise ContractError('Scored caller bindings changed')
+    calls = json.loads(upper.read_text())['operations']
+    kernels = ttgir['kernels']
+    if len(calls) != len(kernels) or len(calls) != len(graph.calls):
+        raise ContractError('Scored kernel count differs from the complete operator')
+    checked = {}
+    for call, kernel in zip(calls, kernels):
+        name = call['callsite']
+        artifact = mapping.get(name)
+        if artifact is None or name in checked:
+            raise ContractError('Missing or duplicated scored callsite')
+        path = artifact.directory / 'final.ttgir'
+        if path != Path(kernel['ttgir']) or contract.get(str(path)) != file_sha256(path):
+            raise ContractError('Scored final.ttgir differs from continuation input')
+        checked[name] = contract[str(path)]
+    return checked
+
+
 @contextmanager
 def stage_timing(timings, stage):
     start = time.monotonic()
@@ -352,6 +379,7 @@ class OperatorSearch:
             if captured_model and any(row.get('status') == 'unfinished' for row in failures.values()):
                 complete = False
                 report['candidate_pool'].update(complete=False, truncated=True)
+            request=None
             prediction=None;t=time.monotonic()
             if self.compile_mode == 'cost-model' and complete and (distinct if captured_model else len(candidates) > 1) and not baseline_ineligible:
                 try:
@@ -457,7 +485,16 @@ class OperatorSearch:
                 begin_finalization(deadline)
             if snapshot is not None:
                 snapshot.deadline = deadline
-            try:report['isa_materialization']['materialized_for_selection']=ensure_isa(tuple(dict.fromkeys(v for _,v in selected_plan.assignments)))
+            try:
+                if choice.status == 'selected' and isinstance(request, dict) and request.get('schema') == 'ttgir-request.v1':
+                    report['scored_ttgir_sha256'] = verify_scored_files(
+                        request, choice.plan_id, graph, candidates[choice.plan_id])
+                report['isa_materialization']['materialized_for_selection'] = ensure_isa(
+                    tuple(dict.fromkeys(v for _, v in selected_plan.assignments)))
+                for call, key in selected_plan.assignments:
+                    digest = report.get('scored_ttgir_sha256', {}).get(call)
+                    if digest and file_sha256(artifact_at(call, key).directory / 'final.ttgir') != digest:
+                        raise ContractError('Winning ISA continuation used different TTGIR bytes')
             except Exception as error:
                 check_deadline(deadline)
                 diagnostics.append({'stage':'selected-isa','error_type':type(error).__name__,'reason':str(error)})

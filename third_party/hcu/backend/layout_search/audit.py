@@ -10,7 +10,8 @@ from .contracts import ContractError, UnsupportedScope
 
 PRIMARY_ROLES = ('load-value', 'store-value', 'reduce-input', 'reduce-result',
                  'mma-lhs', 'mma-rhs', 'mma-accumulator', 'mma-result',
-                 'atomic-value', 'atomic-result')
+                 'atomic-value', 'atomic-result', 'gather-source', 'gather-index',
+                 'gather-result', 'scan-input', 'scan-result')
 
 
 def role_signatures(op, role):

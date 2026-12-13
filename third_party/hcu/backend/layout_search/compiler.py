@@ -754,7 +754,7 @@ class KernelCompiler:
             # before CSE. Include even unchanged execution anchors here.
             for op in self.catalog['operations']:
                 roles = set(op.get('semantic_roles', ())).intersection(PRIMARY_ROLES)
-                if roles and op['name'] not in ('ttg.async_copy_global_to_local', 'amdg.buffer_load_to_local'):
+                if roles and any(port.get('tensor') for side in ('operands', 'results') for port in op[side]):
                     edited[op['id']] = roles
         materialized = facts(module, edited)
         expected = capture_expectations(self.catalog, specification, materialized, edited=edited)
