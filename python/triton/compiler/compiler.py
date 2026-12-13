@@ -577,7 +577,7 @@ class CompiledKernel:
                     logging.getLogger(__name__).warning('Could not unload rejected GPU module: %s', cleanup_error)
 
         warp_size = self.metadata.target.warp_size
-        if self.metadata.num_warps * warp_size > n_max_threads and self.metadata.target.backend != "maca":
+        if self.metadata.num_warps * warp_size > n_max_threads and getattr(self.metadata.target, "backend", None) != "maca":
             error = OutOfResources(self.metadata.num_warps * warp_size, n_max_threads, "threads")
             discard()
             raise_(error)

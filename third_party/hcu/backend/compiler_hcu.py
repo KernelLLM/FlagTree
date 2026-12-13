@@ -19,6 +19,19 @@ from pathlib import Path
 from .distributed import Distributed, extern_libs_hash, link_flagcx
 
 
+@functools.lru_cache(maxsize=8)
+def _clang_version(path, device, inode, size, mtime_ns, ctime_ns):
+    # Full compiler identity is checked by the stage engine. This cache only
+    # avoids a repeated --version subprocess; replacement invalidates the key.
+    return subprocess.check_output([path, "--version"], encoding='utf-8')
+
+
+def _rocm_clang_version(path):
+    stat = os.stat(path)
+    return _clang_version(Path(path).absolute(), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+                          stat.st_ctime_ns)
+
+
 def get_min_dot_size(target: GPUTarget):
     # We fallback to use FMA and cast arguments if certain configurations is
     # not supported natively by matrix core units.
@@ -372,8 +385,8 @@ class HIPBackend(BaseBackend):
                 "-mllvm=-hcu-update-wait-by-reverse-search=true",
             ],
         }
-        clang_out = subprocess.check_output([HIPBackend.path_to_rocm_clang(), "--version"])
-        match = re.search(r"version\s*(?P<major>\d+)\.(?P<minor>\d+)([\d.]+)?", clang_out.decode())
+        clang_out = _rocm_clang_version(HIPBackend.path_to_rocm_clang())
+        match = re.search(r"version\s*(?P<major>\d+)\.(?P<minor>\d+)([\d.]+)?", clang_out)
         clang_major = match.group("major")
         clang_minor = match.group("minor")
         if clang_major in version_args:
@@ -893,48 +906,47 @@ class HIPBackend(BaseBackend):
                    and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir)
         metadata["hcu_raw_dcc"] = use_dcc
         try:
-            with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
-                llir_file = f.name
-                f.write(kernel_ir)
+            with tempfile.TemporaryDirectory() as work:
+                llir_file = os.path.join(work, "kernel.ll")
+                Path(llir_file).write_text(kernel_ir)
+                asm_file = os.path.join(work, "kernel.amdgcn")
+                # dcc or aillvm clang: both drive llir -> .s
+                asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
+                asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
+                            if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
 
-            asm_file = tempfile.mktemp(suffix=".amdgcn")
-            # dcc or aillvm clang: both drive llir -> .s
-            asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
-            asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
-                        if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
+                # Fixme: link it before run llvm.optimize_module()
+                if metadata.get('use_dushmem'):
+                    from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
+                    linked_file = os.path.join(work, "linked.bc")
+                    bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
+                    llvm_link = str(HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link")
+                    link_command = [
+                        llvm_link,
+                        llir_file,
+                        bitcode,
+                        "-o",
+                        linked_file,
+                    ]
+                    subprocess.run(link_command, check=True, capture_output=True, text=True)
+                    llir_file = linked_file
 
-            # Fixme: link it before run llvm.optimize_module()
-            if metadata['use_dushmem']:
-                from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
-                linked_file = tempfile.mktemp(suffix="_linked.bc")
-                bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
-                llvm_link = str(HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link")
-                link_command = [
-                    llvm_link,
-                    llir_file,
-                    bitcode,
-                    "-o",
-                    linked_file,
-                ]
-                subprocess.run(link_command, check=True, capture_output=True, text=True)
-                llir_file = linked_file
+                # Compile to ASM; if dcc fails, retry with aillvm.
+                asm_command = [asm_compiler] + asm_args + [llir_file, "-S", "-o", asm_file]
+                result = subprocess.run(asm_command, capture_output=True, text=True)
+                if result.returncode != 0 and use_dcc:
+                    print(f"[hcu_raw_dcc] dcc failed; falling back to aillvm\n{result.stderr}", flush=True)
+                    metadata["hcu_raw_dcc"] = False
+                    asm_command = ([HIPBackend.path_to_rocm_clang()] + HIPBackend._get_clang_args(metadata, options) +
+                                   flags + [llir_file, "-S", "-o", asm_file])
+                    result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
+                elif result.returncode != 0:
+                    raise subprocess.CalledProcessError(result.returncode, asm_command, result.stdout, result.stderr)
+                if options.wdra_enabled:
+                    print(result.stdout + result.stderr, flush=True)
 
-            # Compile to ASM; if dcc fails, retry with aillvm.
-            asm_command = [asm_compiler] + asm_args + [llir_file, "-S", "-o", asm_file]
-            result = subprocess.run(asm_command, capture_output=True, text=True)
-            if result.returncode != 0 and use_dcc:
-                print(f"[hcu_raw_dcc] dcc failed; falling back to aillvm\n{result.stderr}", flush=True)
-                metadata["hcu_raw_dcc"] = False
-                asm_command = ([HIPBackend.path_to_rocm_clang()] + HIPBackend._get_clang_args(metadata, options) +
-                               flags + [llir_file, "-S", "-o", asm_file])
-                result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
-            elif result.returncode != 0:
-                raise subprocess.CalledProcessError(result.returncode, asm_command, result.stdout, result.stderr)
-            if options.wdra_enabled:
-                print(result.stdout + result.stderr, flush=True)
-
-            with open(asm_file, "r") as fd_out:
-                amdgcn = fd_out.read()
+                with open(asm_file, "r") as fd_out:
+                    amdgcn = fd_out.read()
 
         except subprocess.CalledProcessError as e:
             print(f"Compilation failed: {e.stderr}")
@@ -942,11 +954,6 @@ class HIPBackend(BaseBackend):
         except IOError as e:
             print(f"File operation failed: {str(e)}")
             raise HSACOError(f"File operation failed: {str(e)}") from e
-        finally:
-            # Clean up temporary files
-            for file in [llir_file, asm_file]:
-                if os.path.exists(file):
-                    os.remove(file)
         if knobs.hcu.dump_amdgcn:
             print("// -----// HCUGCN Dump //----- //")
             print(amdgcn)
@@ -959,36 +966,35 @@ class HIPBackend(BaseBackend):
         #     target_features = '+xnack'
         # hsaco = hcu.assemble_amdgcn(src, options.arch, target_features)
         try:
-            with tempfile.NamedTemporaryFile(mode='w', suffix=".s", delete=False) as f:
-                asm_file = f.name
-                f.write(str(src))
+            with tempfile.TemporaryDirectory() as work:
+                asm_file = os.path.join(work, "kernel.s")
+                Path(asm_file).write_text(str(src))
+                hsaco_file = os.path.join(work, "kernel.hsaco")
 
-            hsaco_file = tempfile.mktemp(suffix=".hsaco")
+                clang_path = HIPBackend.path_to_rocm_clang()
+                clang_args = HIPBackend._get_clang_args(metadata, options)
+                clang_args = _retarget_clang_args(clang_args, str(src))
 
-            clang_path = HIPBackend.path_to_rocm_clang()
-            clang_args = HIPBackend._get_clang_args(metadata, options)
-            clang_args = _retarget_clang_args(clang_args, str(src))
+                # Linked device libraries can make the emitted assembly require
+                # explicit target-ID features (for example sramecc+). Assemble with
+                # that exact ID, rather than dropping features from the directive.
+                target = re.search(r'^\s*\.amdgcn_target\s+"([^"]+)"', src, re.MULTILINE)
+                if target is not None:
+                    prefix = hcu.TARGET_TRIPLE + "--"
+                    target_id = target.group(1)
+                    if not target_id.startswith(prefix):
+                        raise HSACOError(f"Unexpected assembly target: {target_id}")
+                    target_id = target_id[len(prefix):]
+                    if target_id.split(":", 1)[0] != options.arch.split(":", 1)[0]:
+                        raise HSACOError(f"Assembly targets {target_id}, but the kernel targets {options.arch}")
+                    clang_args = [f"-mcpu={target_id}" if arg.startswith("-mcpu=") else arg for arg in clang_args]
 
-            # Linked device libraries can make the emitted assembly require
-            # explicit target-ID features (for example sramecc+). Assemble with
-            # that exact ID, rather than dropping features from the directive.
-            target = re.search(r'^\s*\.amdgcn_target\s+"([^"]+)"', src, re.MULTILINE)
-            if target is not None:
-                prefix = hcu.TARGET_TRIPLE + "--"
-                target_id = target.group(1)
-                if not target_id.startswith(prefix):
-                    raise HSACOError(f"Unexpected assembly target: {target_id}")
-                target_id = target_id[len(prefix):]
-                if target_id.split(":", 1)[0] != options.arch.split(":", 1)[0]:
-                    raise HSACOError(f"Assembly targets {target_id}, but the kernel targets {options.arch}")
-                clang_args = [f"-mcpu={target_id}" if arg.startswith("-mcpu=") else arg for arg in clang_args]
+                # Compile to HSACO
+                hsaco_command = [clang_path] + clang_args + ["-x", "assembler", asm_file, "-o", hsaco_file]
+                subprocess.run(hsaco_command, check=True, capture_output=True, text=True)
 
-            # Compile to HSACO
-            hsaco_command = [clang_path] + clang_args + ["-x", "assembler", asm_file, "-o", hsaco_file]
-            subprocess.run(hsaco_command, check=True, capture_output=True, text=True)
-
-            with open(hsaco_file, "rb") as fd_out:
-                ret = fd_out.read()
+                with open(hsaco_file, "rb") as fd_out:
+                    ret = fd_out.read()
 
         except subprocess.CalledProcessError as e:
             print(f"Compilation failed: {e.stderr}")
@@ -1011,7 +1017,6 @@ class HIPBackend(BaseBackend):
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
     def hash(self):
-        version = subprocess.check_output([HIPBackend.path_to_rocm_clang(), "--version"], encoding='utf-8')
+        version = _rocm_clang_version(HIPBackend.path_to_rocm_clang())
         return f'{version}-{self.target}'

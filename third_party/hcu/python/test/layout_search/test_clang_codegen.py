@@ -36,12 +36,13 @@ def test_codegen_probes_once_across_hash_asm_and_link_and_removes_temporary_file
         commands.append(argv)
         output = Path(argv[-1])
         assert output.parent.parent == temp
-        assert kwargs == {'check': True, 'capture_output': True, 'text': True}
+        assert kwargs == ({'capture_output': True, 'text': True} if output.suffix == '.amdgcn'
+                          else {'check': True, 'capture_output': True, 'text': True})
         if output.suffix == '.amdgcn':
             assert Path(argv[-4]).read_text() == LLIR
             output.write_text('ISA')
         else:
-            assert Path(argv[-5]).read_text() == 'ISA'
+            assert Path(argv[-3]).read_text() == 'ISA'
             output.write_bytes(b'HSACO')
         return subprocess.CompletedProcess(argv, 0, '', '')
 
