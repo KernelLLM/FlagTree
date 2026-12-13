@@ -73,3 +73,52 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(selected.count('add_schedule_loops'), 1)
                 self.assertEqual(selected.count('add_canonicalizer'), names.count('add_canonicalizer') + 2)
                 self.assertEqual(selected.count('add_accelerate_matmul_candidates'), 1)
+
+
+class ContinuationTests(unittest.TestCase):
+    def test_must_compile_the_scored_bytes(self):
+        import importlib
+        import json
+        import tempfile
+        from _support import PACKAGE_NAME, load_package
+        load_package()
+        search = importlib.import_module(PACKAGE_NAME + '.search')
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            final = directory / 'final.ttgir'
+            final.write_text('verified')
+            upper = directory / 'upper.json'
+            upper.write_text(json.dumps({'operations': [{'callsite': 'k0'}]}))
+            contract = {str(path): search.file_sha256(path) for path in [final, upper]}
+            request = {'read_contract': contract, 'candidates': [
+                {'id': 'selected', 'ttgir': {'upper_ir': str(upper), 'kernels': [{'ttgir': str(final)}]}}]}
+            graph = SimpleNamespace(calls=('k0',))
+            mapping = {'k0': SimpleNamespace(directory=directory)}
+            self.assertEqual(search.verify_scored_files(request, 'selected', graph, mapping),
+                             {'k0': contract[str(final)]})
+            final.write_text('different')
+            with self.assertRaisesRegex(search.ContractError, 'final.ttgir'):
+                search.verify_scored_files(request, 'selected', graph, mapping)
+            final.write_text('verified')
+            upper.write_text('{}')
+            with self.assertRaisesRegex(search.ContractError, 'caller'):
+                search.verify_scored_files(request, 'selected', graph, mapping)
+
+    def test_codegen_cache_preserves_descriptor_types(self):
+        import importlib
+        import tempfile
+        from _support import PACKAGE_NAME, load_package
+        load_package()
+        engine = importlib.import_module(PACKAGE_NAME + '.compiler')
+        cache = importlib.import_module(PACKAGE_NAME + '.stage_cache')
+        with tempfile.TemporaryDirectory() as work:
+            stages = cache.StageCache(work)
+            for value in ((1, 2), [1, 2]):
+                for first in (True, False):
+                    meta = {'tensordesc_meta': value}
+                    def compute():
+                        self.assertTrue(first)
+                        meta['added'] = (0.25, [True])
+                        return 'module'
+                    engine.cached_codegen_stage(stages, 'toolchain', 'llvm', 'source', meta, compute)
+                    self.assertEqual(meta, {'tensordesc_meta': value, 'added': (0.25, [True])})

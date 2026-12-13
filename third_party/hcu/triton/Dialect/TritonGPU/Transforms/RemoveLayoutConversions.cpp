@@ -643,8 +643,11 @@ Value LayoutPropagation::rematerializeIndexAs(Value value, Attribute encoding) {
   Operation *op = value.getDefiningOp();
   if (!op || op->getNumResults() != 1 || op->getNumRegions() ||
       !isMemoryEffectFree(op) || isa<ElementwiseInlineAsmOp>(op)) return Value();
-  if (auto convert = dyn_cast<ConvertLayoutOp>(op))
+  if (auto convert = dyn_cast<ConvertLayoutOp>(op)) {
+    if (op->hasAttr("hcu.layout.frozen"))
+      return Value();
     return getValueAs(convert.getSrc(), encoding);
+  }
   bool supported = isa<MakeRangeOp, SplatOp, arith::ConstantOp, ExpandDimsOp,
                        BroadcastOp, TransOp, ReshapeOp, AddPtrOp>(op) ||
       (op->getName().getDialectNamespace() == "arith" &&
@@ -664,6 +667,10 @@ Value LayoutPropagation::rematerializeIndexAs(Value value, Attribute encoding) {
   OpBuilder rewriter(value.getContext());
   rewriter.setInsertionPointAfterValue(value);
   Operation *copy = rewriter.clone(*op);
+  // This is a new pure address calculation for a different use. Only the
+  // original range is bound by its producer's assignment. The consumer checks
+  // the new expression against its own requested input encoding.
+  copy->removeAttr("hcu.layout.frozen");
   copy->setOperands(operands);
   copy->getResult(0).setType(type.cloneWithEncoding(encoding));
   if (auto constant = dyn_cast<arith::ConstantOp>(copy))
