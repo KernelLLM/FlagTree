@@ -1,3 +1,15 @@
+#include "LayoutPlanningSnapshot.h"
+#include "triton/Dialect/TritonGPU/Transforms/LayoutPlanning.h"
+#include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "mlir/AsmParser/AsmParser.h"
+#include "mlir/IR/Verifier.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "llvm/Support/Error.h"
+#include <functional>
+#include <memory>
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -147,12 +159,58 @@ public:
   // Return the mapped value in the given encoding. This will insert a convert
   // if the encoding is different than the encoding decided at resolve time.
   Value getValueAs(Value value, Attribute encoding);
+  Value rematerializeIndexAs(Value value, Attribute encoding);
   // Return the original value mapped to the new desired encoding.
   Value getRewrittenValue(Value value);
   // Dump the current stage of layout information.
   void dump();
+  // A complete externally selected plan bypasses all legacy performance
+  // heuristics. The caller validates types/topology and owns the private clone.
+  void useCompletePlan(
+      const DenseMap<Value, Attribute> &values,
+      const DenseMap<Operation *, SmallVector<Attribute>> &operands) {
+    plannedMode = true;
+    plannedOperands = operands;
+    for (const auto &entry : values)
+      layouts[entry.first] = LayoutInfo(entry.second);
+  }
+
+  // Check the original port assignment on the actual replacement, before
+  // erasing the old operation. Rewriter pointers never escape this clone.
+  bool planMatched() const { return matched; }
 
 private:
+  bool matched = true;
+  void checkReplacement(Operation *old, Operation *actual) {
+    auto it = plannedOperands.find(old);
+    if (it == plannedOperands.end())
+      return;
+    if (it->second.size() != actual->getNumOperands() ||
+        old->getNumResults() != actual->getNumResults()) {
+      matched = false;
+      return;
+    }
+    auto check = [&](Type type, Attribute expected) {
+      auto tensor = dyn_cast<RankedTensorType>(type);
+      if (expected && (!tensor || tensor.getEncoding() != expected))
+        matched = false;
+    };
+    for (auto [type, requested] : llvm::zip(actual->getOperandTypes(), it->second))
+      check(type, requested);
+    for (auto [value, type] : llvm::zip(old->getResults(), actual->getResultTypes())) {
+      auto layout = layouts.find(value);
+      if (layout != layouts.end())
+        check(type, layout->second.encodings.front());
+    }
+    // SCF argument types are tied to init/yield and condition/result by
+    // complete-plan validation and the verifier. Record the actual boundary
+    // without distinct IDs, so CSE can still merge equal commitments.
+    actual->setAttr("hcu_layout_frozen", UnitAttr::get(actual->getContext()));
+  }
+  bool plannedMode = false;
+  unsigned indexRematDepth = 0;
+  DenseMap<std::pair<Value, Attribute>, Value> indexMaterializations;
+  DenseMap<Operation *, SmallVector<Attribute>> plannedOperands;
   // map from value to layout information.
   llvm::MapVector<Value, LayoutInfo> layouts;
   // map of the values rewrite based on their encoding.
@@ -473,7 +531,30 @@ void LayoutPropagation::rewriteRegion(Region &region) {
     Region *currentRegion = queue.front();
     queue.pop_front();
     for (Operation &op : currentRegion->getOps()) {
+      auto plannedInput = plannedOperands.find(&op);
+      // Store has no result, so a result-only rewrite trigger misses it.
+      if (plannedMode && plannedInput != plannedOperands.end() &&
+          (isa<StoreOp, LocalStoreOp, triton::hcugpu::BufferStoreOp>(&op) ||
+           isa<triton::DescriptorStoreLikeOpInterface>(&op))) {
+        for (OpOperand &operand : op.getOpOperands()) {
+          Attribute desired = plannedInput->second[operand.getOperandNumber()];
+          if (desired)
+            operand.set(getValueAs(operand.get(), desired));
+        }
+        checkReplacement(&op, &op);
+        continue;
+      }
+      Operation *actual = &op;
       bool needRewrite = false;
+      if (plannedMode && plannedInput != plannedOperands.end() &&
+          !reduceToScalar(&op) &&
+          !isa<AssertOp, scf::YieldOp, scf::ConditionOp>(&op)) {
+        for (OpOperand &operand : op.getOpOperands()) {
+          auto type = dyn_cast<RankedTensorType>(operand.get().getType());
+          Attribute desired = plannedInput->second[operand.getOperandNumber()];
+          needRewrite |= type && desired && type.getEncoding() != desired;
+        }
+      }
       SmallVector<Value> results = op.getResults();
       for (Value result : results) {
         auto it = layouts.find(result);
@@ -491,6 +572,7 @@ void LayoutPropagation::rewriteRegion(Region &region) {
       }
       if (needRewrite) {
         Operation *newOp = rewriteOp(&op);
+        actual = newOp;
         for (Region &R : newOp->getRegions())
           queue.push_back(&R);
       } else if (auto yieldOp = dyn_cast<scf::YieldOp>(&op)) {
@@ -516,6 +598,8 @@ void LayoutPropagation::rewriteRegion(Region &region) {
         for (Region &R : op.getRegions())
           queue.push_back(&R);
       }
+      if (plannedMode)
+        checkReplacement(&op, actual);
     }
   }
   for (Operation *op : llvm::reverse(opToDelete))
@@ -543,18 +627,81 @@ Value LayoutPropagation::getRewrittenValue(Value value) {
   return rewriteMapping.at({value, encodingPicked});
 }
 
+// Preserve the original compiler's cheap address reconstruction ability without
+// invoking its rematerialization/conflict cost scorer. Tensor data loads, float
+// arithmetic, inline asm, regions and effects are never duplicated. Opaque
+// integer data leaves are converted once; address/range/mask expressions are
+// then reconstructed in the consumer ownership instead of moving 64-bit pointers
+// or constant aranges through extra LDS allocations.
+Value LayoutPropagation::rematerializeIndexAs(Value value, Attribute encoding) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type) return Value();
+  auto indexLike = [](Type element) {
+    return element.isIntOrIndex() || isa<triton::PointerType>(element);
+  };
+  if (!indexLike(type.getElementType())) return Value();
+  Operation *op = value.getDefiningOp();
+  if (!op || op->getNumResults() != 1 || op->getNumRegions() ||
+      !isMemoryEffectFree(op) || isa<ElementwiseInlineAsmOp>(op)) return Value();
+  if (auto convert = dyn_cast<ConvertLayoutOp>(op))
+    return getValueAs(convert.getSrc(), encoding);
+  bool supported = isa<MakeRangeOp, SplatOp, arith::ConstantOp, ExpandDimsOp,
+                       BroadcastOp, TransOp, ReshapeOp, AddPtrOp>(op) ||
+      (op->getName().getDialectNamespace() == "arith" &&
+       op->hasTrait<OpTrait::Elementwise>());
+  if (!supported) return Value();
+  for (Value input : op->getOperands())
+    if (auto tensor = dyn_cast<RankedTensorType>(input.getType());
+        tensor && !indexLike(tensor.getElementType())) return Value();
+  Attribute source;
+  if (llvm::any_of(op->getOperandTypes(), [](Type type) { return isa<RankedTensorType>(type); })) {
+    source = inferSrcEncoding(op, encoding);
+    if (!source) return Value();
+  }
+  SmallVector<Value> operands;
+  for (Value input : op->getOperands())
+    operands.push_back(isa<RankedTensorType>(input.getType()) ? getValueAs(input, source) : input);
+  OpBuilder rewriter(value.getContext());
+  rewriter.setInsertionPointAfterValue(value);
+  Operation *copy = rewriter.clone(*op);
+  copy->setOperands(operands);
+  copy->getResult(0).setType(type.cloneWithEncoding(encoding));
+  if (auto constant = dyn_cast<arith::ConstantOp>(copy))
+    if (auto dense = dyn_cast<DenseElementsAttr>(constant.getValue()))
+      constant.setValueAttr(dense.reshape(cast<RankedTensorType>(copy->getResult(0).getType())));
+  return copy->getResult(0);
+}
+
 Value LayoutPropagation::getValueAs(Value value, Attribute encoding) {
   if (auto tensorType = dyn_cast<RankedTensorType>(value.getType())) {
     Value rewrittenValue = getRewrittenValue(value);
     if (cast<RankedTensorType>(rewrittenValue.getType()).getEncoding() ==
         encoding)
       return rewrittenValue;
+    auto key = std::make_pair(rewrittenValue, encoding);
+    if (plannedMode) {
+      auto found = indexMaterializations.find(key);
+      if (found != indexMaterializations.end()) return found->second;
+      if (indexRematDepth < 64) {
+        ++indexRematDepth;
+        Value remat = rematerializeIndexAs(rewrittenValue, encoding);
+        --indexRematDepth;
+        if (remat) {
+          indexMaterializations[key] = remat;
+          return remat;
+        }
+      }
+    }
     OpBuilder rewriter(value.getContext());
     rewriter.setInsertionPointAfterValue(rewrittenValue);
     auto tmpType = tensorType.cloneWithEncoding(encoding);
     Value converted = ConvertLayoutOp::create(rewriter, value.getLoc(), tmpType,
                                               rewrittenValue);
-    // TODO: we could cache the conversion.
+    if (plannedMode) {
+      converted.getDefiningOp()->setAttr("hcu_layout_frozen", UnitAttr::get(value.getContext()));
+      indexMaterializations[key] = converted;
+    }
+    // Legacy propagation remains unchanged.
     return converted;
   }
   return value;
@@ -755,6 +902,17 @@ void LayoutPropagation::rewriteConditionOp(scf::ConditionOp conditionOp) {
 void LayoutPropagation::rewriteReduceToScalar(Operation *reduceOp) {
   OpBuilder rewriter(reduceOp);
   Attribute srcEncoding;
+  if (plannedMode) {
+    auto planned = plannedOperands.find(reduceOp);
+    if (planned != plannedOperands.end()) {
+      for (OpOperand &operand : reduceOp->getOpOperands()) {
+        Attribute encoding = planned->second[operand.getOperandNumber()];
+        if (encoding)
+          operand.set(getValueAs(operand.get(), encoding));
+      }
+      return;
+    }
+  }
   // Since all the operands need to have the same encoding pick the first one
   // and use it for all the operands.
   for (Value operand : reduceOp->getOperands()) {
@@ -776,6 +934,13 @@ void LayoutPropagation::rewriteAssertOp(AssertOp assertOp) {
   Attribute srcEncoding;
   // Only need to deal with the first operand which is the condition tensor.
   Value operand = assertOp->getOperand(0);
+  if (plannedMode) {
+    auto planned = plannedOperands.find(assertOp);
+    if (planned != plannedOperands.end() && !planned->second.empty() && planned->second[0]) {
+      assertOp->setOperand(0, getValueAs(operand, planned->second[0]));
+      return;
+    }
+  }
   auto it = layouts.find(operand);
   if (it == layouts.end())
     return;
@@ -793,6 +958,44 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
   if (auto ifOp = dyn_cast<scf::IfOp>(op))
     return rewriteIfOp(ifOp);
   OpBuilder rewriter(op);
+  if (plannedMode &&
+      (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+       op->hasTrait<OpTrait::Elementwise>() ||
+       isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+           GatherOp, ScanOp, ConvertLayoutOp, LoadOp, LocalLoadOp, LocalAllocOp, AtomicRMWOp, triton::hcugpu::BufferLoadOp, DotOp,
+           MakeRangeOp, SplatOp, arith::ConstantOp>(op))) {
+    Operation *replacement = rewriter.clone(*op);
+    auto desiredOperands = plannedOperands.find(op);
+    for (OpOperand &operand : op->getOpOperands()) {
+      Value value = operand.get();
+      Attribute encoding;
+      if (desiredOperands != plannedOperands.end())
+        encoding = desiredOperands->second[operand.getOperandNumber()];
+      replacement->setOperand(operand.getOperandNumber(),
+                             encoding ? getValueAs(value, encoding)
+                                      : getRewrittenValue(value));
+    }
+    for (auto pair : llvm::zip(op->getResults(), replacement->getResults())) {
+      Value old = std::get<0>(pair), value = std::get<1>(pair);
+      if (auto type = dyn_cast<RankedTensorType>(old.getType())) {
+        auto picked = layouts.find(old);
+        if (picked != layouts.end())
+          value.setType(type.cloneWithEncoding(*picked->second.encodings.begin()));
+      }
+      if (old.getType() == value.getType())
+        old.replaceAllUsesWith(value);
+      else
+        map(old, value);
+    }
+    if (auto constant = dyn_cast<arith::ConstantOp>(replacement)) {
+      if (auto dense = dyn_cast<DenseElementsAttr>(constant.getValue())) {
+        auto type = dyn_cast<RankedTensorType>(constant.getType());
+        if (type && dense.getType() != type)
+          constant.setValueAttr(dense.reshape(type));
+      }
+    }
+    return replacement;
+  }
   Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
   if (auto convertOp = dyn_cast<ConvertLayoutOp>(op)) {
     Attribute srcEncoding = convertOp.getSrc().getType().getEncoding();
@@ -1717,6 +1920,303 @@ void hoistConvert(ModuleOp module) {
   });
 }
 } // namespace
+
+
+namespace {
+llvm::Expected<ModuleOp> materializeHcuLayoutIndexed(HcuPlanningSnapshot &snapshot,
+                                                   const std::string &planJSON) {
+  ModuleOp module = snapshot.module;
+  auto parsed = llvm::json::parse(planJSON);
+  if (!parsed)
+    return parsed.takeError();
+  auto *root = parsed->getAsObject();
+  bool resident = root && root->getString("schema") == "hcu-kernel-materialization.resident.v1";
+  if (resident && (snapshot.token.empty() || root->getString("session") != snapshot.token))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Foreign resident encoding table");
+  bool delta = resident || (root && root->getString("schema") == "hcu-kernel-materialization.delta.v1");
+  bool indexed = delta || (root && root->getString("schema") == "hcu-kernel-materialization.indexed.v1");
+  if (!root || (!indexed && root->getString("schema") != "hcu-kernel-materialization.v1"))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Unsupported HCU kernel materialization schema");
+  const llvm::json::Array *dictionary = nullptr;
+  if (indexed && !resident) {
+    dictionary = root->getArray("encodings");
+    if (!dictionary)
+      return llvm::createStringError(llvm::inconvertibleErrorCode(), "Missing materialization encoding dictionary");
+    llvm::StringSet<> unique;
+    for (const auto &entry : *dictionary) {
+      auto spelling = entry.getAsString();
+      if (!spelling || spelling->empty() || !unique.insert(*spelling).second)
+        return llvm::createStringError(llvm::inconvertibleErrorCode(), "Invalid materialization encoding dictionary");
+    }
+  }
+  auto target = module->getAttrOfType<StringAttr>("ttg.target");
+  auto waves = module->getAttrOfType<IntegerAttr>("ttg.num-warps");
+  auto lanes = module->getAttrOfType<IntegerAttr>("ttg.threads-per-warp");
+  if (!target || target.getValue() != "hip:gfx936" || !waves || !lanes ||
+      lanes.getInt() != 64 || root->getInteger("num_warps") != waves.getInt())
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Materialize only the corresponding gfx936 topology");
+  auto fingerprint = root->getString("module_fingerprint");
+  if (snapshot.fingerprint.empty())
+    snapshot.fingerprint = hcuLayoutModuleFingerprint(module);
+  if (!fingerprint || *fingerprint != snapshot.fingerprint)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Plan belongs to another planning snapshot");
+  auto *assignments = root->getArray("operations");
+  if (!assignments)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "A complete operation assignment is required");
+  IRMapping cloneMap;
+  OwningOpRef<ModuleOp> clone(cast<ModuleOp>(module->clone(cloneMap)));
+  llvm::StringMap<Operation *> byId;
+  llvm::StringMap<Value> arguments;
+  DenseMap<Value, Attribute> values;
+  DenseMap<Operation *, SmallVector<Attribute>> inputs;
+  DenseSet<Operation *> needed;
+  for (Operation *original : snapshot.operations) {
+    Operation *op = original == module.getOperation() ? clone.get().getOperation() : cloneMap.lookup(original);
+    const std::string &id = snapshot.ids.find(original)->second;
+    byId[id] = op;
+    // Locations, unlike semantic attributes, do not inhibit ordinary CSE.
+    // Preserve the real source location inside a compiler-owned origin wrapper.
+    if (isa<LoadOp, StoreOp, LocalLoadOp, LocalStoreOp, LocalAllocOp, AtomicRMWOp,
+            triton::hcugpu::BufferLoadOp, triton::hcugpu::BufferStoreOp,
+            ReduceOp, DotOp>(op) ||
+        isa<triton::DescriptorOpInterface>(op))
+      op->setLoc(NameLoc::get(StringAttr::get(module.getContext(),
+                                            "hcu.layout.origin." + id), op->getLoc()));
+    for (Value result : op->getResults())
+      if (auto type = dyn_cast<RankedTensorType>(result.getType())) {
+        values[result] = type.getEncoding();
+        needed.insert(op);
+      }
+    for (Value operand : op->getOperands())
+      if (isa<RankedTensorType>(operand.getType()))
+        needed.insert(op);
+    for (auto region : llvm::enumerate(op->getRegions()))
+      for (auto block : llvm::enumerate(region.value()))
+        for (auto argument : llvm::enumerate(block.value().getArguments())) {
+          if (auto type = dyn_cast<RankedTensorType>(argument.value().getType())) {
+            std::string key = id + ".region" + std::to_string(region.index()) +
+                ".block" + std::to_string(block.index()) + ".arg" + std::to_string(argument.index());
+            arguments[key] = argument.value();
+            values[argument.value()] = type.getEncoding();
+          }
+        }
+  }
+  auto checkEncoding = [&](Attribute encoding, RankedTensorType tensor) -> llvm::Expected<Attribute> {
+    auto layout = dyn_cast_or_null<LayoutEncodingTrait>(encoding);
+    if (!layout || !isa<DistributedEncodingTrait>(encoding) ||
+        layout.getRank() != static_cast<unsigned>(tensor.getRank()))
+      return llvm::createStringError(llvm::inconvertibleErrorCode(), "Invalid distributed encoding for tensor port");
+    auto typed = RankedTensorType::get(tensor.getShape(), tensor.getElementType(), encoding);
+    if (!snapshot.checkedTopologies.contains(typed)) {
+      auto physical = toLinearLayout(tensor.getShape(), encoding);
+      if (physical.getInDimSize(StringAttr::get(module.getContext(), "lane")) != 64 ||
+          physical.getInDimSize(StringAttr::get(module.getContext(), "warp")) != waves.getInt() ||
+          physical.getInDimSize(StringAttr::get(module.getContext(), "block")) != 1)
+        return llvm::createStringError(llvm::inconvertibleErrorCode(), "Encoding does not match the complete kernel topology");
+      snapshot.checkedTopologies.insert(typed);
+    }
+    return encoding;
+  };
+  auto parseEncoding = [&](const llvm::json::Value &text, Type type) -> llvm::Expected<Attribute> {
+    auto spelling = text.getAsString();
+    bool scalar = bool(text.getAsNull());
+    if (indexed) {
+      auto index = text.getAsInteger();
+      if (!index || *index < 0 || static_cast<uint64_t>(*index) > (resident ? snapshot.spellings.size() : dictionary->size()))
+        return llvm::createStringError(llvm::inconvertibleErrorCode(), "Invalid materialization encoding index");
+      scalar = *index == 0;
+      if (!scalar) {
+        if (resident) spelling = StringRef(snapshot.spellings[*index - 1]);
+        else spelling = (*dictionary)[*index - 1].getAsString();
+      }
+    }
+    auto tensor = dyn_cast<RankedTensorType>(type);
+    if (!tensor) {
+      if (!scalar)
+        return llvm::createStringError(llvm::inconvertibleErrorCode(), "Scalar/memdesc ports must not carry distributed encodings");
+      return Attribute{};
+    }
+    if (scalar || !spelling)
+      return llvm::createStringError(llvm::inconvertibleErrorCode(), "Every tensor port needs an explicit encoding");
+    Attribute encoding = snapshot.encoding(*spelling);
+    return checkEncoding(encoding, tensor);
+  };
+  DenseSet<Operation *> covered;
+  for (auto &entry : *assignments) {
+    auto *object = entry.getAsObject();
+    auto *row = entry.getAsArray();
+    if ((!indexed && !object) || (indexed && (!row || row->size() != 3)))
+      return llvm::createStringError(llvm::inconvertibleErrorCode(), "Invalid operation assignment");
+    auto id = indexed ? (*row)[0].getAsString() : object->getString("id");
+    Operation *op = id ? byId.lookup(*id) : nullptr;
+    auto *operands = indexed ? (*row)[1].getAsArray() : object->getArray("operands");
+    auto *results = indexed ? (*row)[2].getAsArray() : object->getArray("results");
+    if (!op || !needed.contains(op) || !covered.insert(op).second ||
+        !operands || !results || operands->size() != op->getNumOperands() ||
+        results->size() != op->getNumResults())
+      return llvm::createStringError(llvm::inconvertibleErrorCode(), "Foreign, duplicate, or incomplete operation assignment");
+    SmallVector<Attribute> inputEncodings;
+    for (auto indexed : llvm::enumerate(op->getOperandTypes())) {
+      auto encoding = parseEncoding((*operands)[indexed.index()], indexed.value());
+      if (!encoding)
+        return encoding.takeError();
+      inputEncodings.push_back(*encoding);
+    }
+    inputs[op] = std::move(inputEncodings);
+    for (auto indexed : llvm::enumerate(op->getResults())) {
+      auto encoding = parseEncoding((*results)[indexed.index()], indexed.value().getType());
+      if (!encoding)
+        return encoding.takeError();
+      if (*encoding)
+        values[indexed.value()] = *encoding;
+    }
+  }
+  if (delta) {
+    for (Operation *op : needed) {
+      if (!covered.insert(op).second)
+        continue;
+      for (TypeRange types : {TypeRange(op->getOperands()), TypeRange(op->getResults())}) {
+        for (Type type : types) {
+          if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+            auto valid = checkEncoding(tensor.getEncoding(), tensor);
+            if (!valid) return valid.takeError();
+          }
+        }
+      }
+      auto &operands = inputs[op];
+      for (Type type : op->getOperandTypes()) {
+        auto tensor = dyn_cast<RankedTensorType>(type);
+        operands.push_back(tensor ? tensor.getEncoding() : Attribute{});
+      }
+    }
+  }
+  if (covered.size() != needed.size())
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Plan did not cover every tensor operation");
+  if (auto *blockArguments = root->getObject("block_arguments"))
+    for (auto &entry : *blockArguments) {
+      Value value = arguments.lookup(entry.first);
+      if (!value)
+        return llvm::createStringError(llvm::inconvertibleErrorCode(), "Unknown block argument");
+      auto argument = cast<BlockArgument>(value);
+      auto encoding = parseEncoding(entry.second, value.getType());
+      if (!encoding)
+        return encoding.takeError();
+      if (isa<FuncOp>(argument.getOwner()->getParentOp()) &&
+          *encoding != cast<RankedTensorType>(value.getType()).getEncoding())
+        return llvm::createStringError(llvm::inconvertibleErrorCode(), "Cannot change a function's tensor ABI");
+      values[value] = *encoding;
+    }
+  // Unknown/custom/side-effect-sensitive operations remain hard boundaries.
+  // A complete assignment does not authorize rewriting their semantics.
+  for (Operation *op : covered) {
+    SmallVector<Attribute> outputs;
+    for (Value value : op->getResults())
+      outputs.push_back(isa<RankedTensorType>(value.getType()) ? values.lookup(value) : Attribute{});
+    if (auto error = checkHcuLayoutConfig(op, inputs[op], outputs)) return std::move(error);
+    bool changed = false;
+    for (auto indexed : llvm::enumerate(op->getOperands())) {
+      if (auto type = dyn_cast<RankedTensorType>(indexed.value().getType()))
+        changed |= inputs[op][indexed.index()] != type.getEncoding();
+    }
+    for (Value result : op->getResults())
+      if (auto type = dyn_cast<RankedTensorType>(result.getType()))
+        changed |= values.lookup(result) != type.getEncoding();
+    bool supported = op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+        op->hasTrait<OpTrait::Elementwise>() ||
+        isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+            GatherOp, ScanOp, ConvertLayoutOp, LoadOp, StoreOp, LocalLoadOp, LocalAllocOp, AtomicRMWOp,
+            LocalStoreOp, triton::hcugpu::BufferLoadOp, triton::hcugpu::BufferStoreOp,
+            DotOp, MakeRangeOp, SplatOp, arith::ConstantOp,
+            scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp, scf::ConditionOp, AssertOp>(op) ||
+        isa<triton::DescriptorOpInterface>(op);
+    bool structured = isa<scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp, scf::ConditionOp>(op);
+    bool memory = isa<LoadOp, StoreOp, LocalLoadOp, LocalStoreOp, LocalAllocOp,
+                      triton::hcugpu::BufferLoadOp, triton::hcugpu::BufferStoreOp>(op) ||
+                  isa<triton::DescriptorOpInterface>(op);
+    bool atomic = supportsHcuAtomicLayout(op);
+    if (changed && (!supported || (!structured && !memory && !atomic && !isMemoryEffectFree(op)) ||
+                    (isa<AtomicRMWOp>(op) && !atomic) ||
+                    isa<AtomicCASOp, ElementwiseInlineAsmOp>(op)))
+      return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                    "Plan attempts to change a hard layout boundary (%s)",
+                                    op->getName().getStringRef().str().c_str());
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+      for (unsigned i = 0; i < loop.getNumResults(); ++i) {
+        if (!isa<RankedTensorType>(loop.getResult(i).getType()))
+          continue;
+        Attribute result = values.lookup(loop.getResult(i));
+        unsigned initIndex = loop.getTiedLoopInit(loop.getRegionIterArg(i))->getOperandNumber();
+        if (inputs[op][initIndex] != result ||
+            values.lookup(loop.getRegionIterArg(i)) != result ||
+            inputs[yield][i] != result)
+          return llvm::createStringError(llvm::inconvertibleErrorCode(), "Inconsistent for init/iterarg/yield/result layout");
+      }
+    }
+    if (auto loop = dyn_cast<scf::WhileOp>(op)) {
+      Operation *yield = loop.getAfter().front().getTerminator();
+      Operation *condition = loop.getBefore().front().getTerminator();
+      for (unsigned i = 0; i < loop.getNumOperands(); ++i) {
+        if (!isa<RankedTensorType>(loop.getOperand(i).getType())) continue;
+        Attribute desired = values.lookup(loop.getBeforeArguments()[i]);
+        if (inputs[op][i] != desired || inputs[yield][i] != desired)
+          return llvm::createStringError(llvm::inconvertibleErrorCode(), "Inconsistent while init/before/yield layout");
+      }
+      for (unsigned i = 0; i < loop.getNumResults(); ++i) {
+        if (!isa<RankedTensorType>(loop.getResult(i).getType())) continue;
+        Attribute desired = values.lookup(loop.getResult(i));
+        if (values.lookup(loop.getAfterArguments()[i]) != desired || inputs[condition][i + 1] != desired)
+          return llvm::createStringError(llvm::inconvertibleErrorCode(), "Inconsistent while condition/after/result layout");
+      }
+    }
+    if (auto conditional = dyn_cast<scf::IfOp>(op)) {
+      for (unsigned i = 0; i < conditional.getNumResults(); ++i) {
+        if (!isa<RankedTensorType>(conditional.getResult(i).getType()))
+          continue;
+        Attribute result = values.lookup(conditional.getResult(i));
+        if (inputs[conditional.thenYield()][i] != result ||
+            inputs[conditional.elseYield()][i] != result)
+          return llvm::createStringError(llvm::inconvertibleErrorCode(), "Inconsistent if/yield result layout");
+      }
+    }
+  }
+  bool matched = true;
+  (*clone)->setAttr("hcu_layout_candidate", UnitAttr::get(module.getContext()));
+  clone->walk([&](FuncOp function) {
+    LayoutPropagation rewrite(function);
+    rewrite.useCompletePlan(values, inputs);
+    rewrite.rewrite();
+    matched &= rewrite.planMatched();
+  });
+  if (!matched)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "materialization_mismatch: frozen tensor port");
+  if (failed(verify(clone.get())))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Materialized HCU layout plan failed MLIR verification");
+  if (auto error = checkHcuLayoutCapabilities(*clone)) return std::move(error);
+  return clone.release();
+}
+} // namespace
+
+llvm::Expected<ModuleOp> materializeHcuLayoutModule(ModuleOp module, const std::string &planJSON) {
+  HcuPlanningSnapshot snapshot(module, false);
+  return materializeHcuLayoutIndexed(snapshot, planJSON);
+}
+
+HcuLayoutMaterialization createHcuLayoutMaterialization(ModuleOp module) {
+  return createHcuLayoutMaterialization(std::make_shared<HcuPlanningSnapshot>(module, true));
+}
+
+HcuLayoutMaterialization createHcuLayoutMaterialization(std::shared_ptr<HcuPlanningSnapshot> snapshot) {
+  return [snapshot](const std::string &plan) {
+    auto result = materializeHcuLayoutIndexed(*snapshot, plan);
+    if (!result) return result;
+    OwningOpRef<ModuleOp> storage(*result);
+    if (auto error = cseHcuLayoutModuleInPlace(*storage))
+      return llvm::Expected<ModuleOp>(std::move(error));
+    return llvm::Expected<ModuleOp>(storage.release());
+  };
+}
 
 class TritonGPURemoveLayoutConversionsPass
     : public impl::TritonGPURemoveLayoutConversionsBase<

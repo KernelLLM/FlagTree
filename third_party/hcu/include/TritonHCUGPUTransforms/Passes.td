@@ -60,7 +60,10 @@ def TritonHCUGPUAccelerateMatmul : Pass<"tritonhcugpu-accelerate-matmul", "mlir:
            "KWidth / kBase">,
     Option<"mmacLayoutForce", "mmac-layout-force",
            "int32_t", /*default*/"-1",
-           "enforce mmac layout">
+           "enforce mmac layout">,
+    Option<"balanceWarpsPerCTA", "balance-warps-per-cta",
+           "bool", /*default*/"false",
+           "Use useful-coverage/shape-balanced gfx936 warp geometry (candidate entry only)">
   ];
 }
 

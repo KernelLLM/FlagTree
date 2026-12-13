@@ -120,7 +120,7 @@ std::optional<MatrixLoadInfo> getDotOperandMatrixLoadInfo(DotOp dotOp,
 }
 
 /* HCU support: mmac v1 dont have chaindot or has special accel mode */
-bool hasReduceInChainDots(Operation *dotOp) {
+bool hasReduceInChainDots(Operation *dotOp, bool requireChain = false) {
   if (!isa<mlir::triton::DotOpInterface>(dotOp))
     return false;
 
@@ -141,6 +141,12 @@ bool hasReduceInChainDots(Operation *dotOp) {
     if (isa<mlir::triton::DotOpInterface>(op) && (op != dotOp))
       chainDots.push_back(op);
   }
+
+  // A standalone dot followed by a reduction has no inter-dot coupling.
+  // The explicit candidate heuristic can balance it; legacy callers retain
+  // their original behavior.
+  if (requireChain && chainDots.size() == 1)
+    return false;
 
   // step 2. check reduce exist in chain dots.
   for (auto dot : chainDots) {
@@ -209,7 +215,7 @@ FailureOr<ScaleDotElemType> mlirTypeToScaledElemType(Type type) {
 
 SmallVector<unsigned, 3>
 warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
-             std::pair<int64_t, int64_t> shapePerWarp) {
+             std::pair<int64_t, int64_t> shapePerWarp, bool balance = false) {
   auto rank = shape.size();
   // Case 1: Early exit for batched matmul
   if (rank == 3)
@@ -221,7 +227,7 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
   // mmac
   //        layouts are supported on new-generation HCUs, here we need to return
   //        the appropriate warps based on different layouts currently in use.
-  if (hasReduceInChainDots(dotOp))
+  if (hasReduceInChainDots(dotOp, /*requireChain=*/balance))
     return {static_cast<unsigned>(numWarps), 1};
 
   // Case 2: For FA-like pattern, i.e. result of 1st tl.dot is used as the opA
@@ -254,6 +260,31 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
     return ret;
   }
 
+  // The instruction (including MLS tilesPerWarp) is the indivisible unit.
+  // Balance *per-warp work*, not the already fixed CTA tile. Minimize redundant
+  // warp coverage first; never split a fully covered dimension unnecessarily.
+  if (balance) {
+    int64_t rows = llvm::divideCeil(shape[0], shapePerWarp.first);
+    int64_t cols = llvm::divideCeil(shape[1], shapePerWarp.second);
+    SmallVector<unsigned, 3> best;
+    int64_t bestUseful = -1, bestLong = 1, bestShort = 1;
+    for (unsigned wm = 1; wm <= static_cast<unsigned>(numWarps); wm *= 2) {
+      unsigned wn = numWarps / wm;
+      int64_t useful = std::min<int64_t>(rows, wm) * std::min<int64_t>(cols, wn);
+      int64_t m = llvm::divideCeil(rows, int64_t(wm)) * shapePerWarp.first;
+      int64_t n = llvm::divideCeil(cols, int64_t(wn)) * shapePerWarp.second;
+      int64_t longSide = std::max(m, n), shortSide = std::min(m, n);
+      if (useful > bestUseful ||
+          (useful == bestUseful && longSide * bestShort < bestLong * shortSide) ||
+          (useful == bestUseful && longSide * bestShort == bestLong * shortSide &&
+           (best.empty() || wm > best[0]))) {
+        best = {wm, wn};
+        bestUseful = useful; bestLong = longSide; bestShort = shortSide;
+      }
+    }
+    return best;
+  }
+
   // Case 3: Regular cases
   SmallVector<int64_t, 2> tensorShape = {shape[0], shape[1]};
   SmallVector<unsigned, 3> ret = {1, 1};
@@ -281,8 +312,8 @@ warpsPerTile(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
 
 SmallVector<unsigned, 3>
 warpsPerTileMFMA(Operation *dotOp, ArrayRef<int64_t> shape, int numWarps,
-                 std::pair<int64_t, int64_t> shapePerWarp) {
-  return warpsPerTile(dotOp, shape, numWarps, shapePerWarp);
+                 std::pair<int64_t, int64_t> shapePerWarp, bool balance = false) {
+  return warpsPerTile(dotOp, shape, numWarps, shapePerWarp, balance);
 }
 
 SmallVector<unsigned, 3>
@@ -833,14 +864,15 @@ class BlockedToMFMA : public OpRewritePattern<tt::DotOp> {
 
   HCUISAFeature features;
   MmacLayout mmacLayout; // Added for HCUs
+  bool balanceWarps;
 
 public:
   BlockedToMFMA(MLIRContext *context, int mfmaVersion, int nonKDim, int kPack,
                 HCUISAFeature features, MmacLayout mmacLayout,
-                PatternBenefit benefit = 1)
+                PatternBenefit benefit = 1, bool balanceWarps = false)
       : OpRewritePattern(context, benefit), mfmaVersion(mfmaVersion),
         nonKDim(nonKDim), kPack(kPack), features(features),
-        mmacLayout(mmacLayout) {}
+        mmacLayout(mmacLayout), balanceWarps(balanceWarps) {}
 
   LogicalResult matchAndRewrite(tt::DotOp dotOp,
                                 PatternRewriter &rewriter) const override {
@@ -913,7 +945,9 @@ public:
     auto kBase = mfmaInstr->kBase;
 
     auto warpsPerTile =
-        warpsPerTileMFMA(dotOp, retShape, numWarps, {mDim, nDim});
+        warpsPerTileMFMA(dotOp, retShape, numWarps, {mDim, nDim}, balanceWarps);
+    auto originalWarps = balanceWarps
+        ? warpsPerTileMFMA(dotOp, retShape, numWarps, {mDim, nDim}) : warpsPerTile;
 
     SmallVector<unsigned> tilesPerWarp = {1, 1};
     unsigned rank = oldRetType.getRank();
@@ -938,7 +972,9 @@ public:
       tilesPerWarp[nIndex] = tileN / instN;
 
       warpsPerTile =
-          warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
+          warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN}, balanceWarps);
+      if (balanceWarps)
+        originalWarps = warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
     }
 
     Type mfmaAccType;
@@ -1074,6 +1110,15 @@ public:
                                           b, newAcc, dotOp.getInputPrecision(),
                                           dotOp.getMaxNumImpreciseAcc());
     }
+
+    // Record ONE original heuristic, not a sweep of MMA factorizations. The
+    // planner only admits it when useful coverage and work aspect tie with the
+    // balanced choice. Ordinary compilation creates no planning annotation.
+    if (balanceWarps && originalWarps != warpsPerTile)
+      newDot.getDefiningOp()->setAttr("hcu.layout.original_mma",
+          ttg::AMDMfmaEncodingAttr::get(oldRetType.getContext(), mfmaVersion,
+              originalWarps, {mDim, nDim, kDim}, isTransposed, CTALayout,
+              tilesPerWarp, mfmaAccType.getIntOrFloatBitWidth(), mmacLayout));
 
     Value dotOutput =
         convertAndCastTensor(rewriter, newDot, oldRetType.getEncoding(),
@@ -1959,10 +2004,13 @@ struct TritonHCUGPUAccelerateMatmulPass
     case ISAFamily::CDNA1:
     case ISAFamily::CDNA2:
     case ISAFamily::CDNA3:
-      mfmaPatterns.add<::BlockedToMFMA, ::ScaledBlockedToMFMA>(
+      mfmaPatterns.add<::BlockedToMFMA>(
           context, getMfmaVersion(isaFamily), matrixInstructionSize, kPack,
-          features, mmacLayout,
-          /*benefit=*/2);
+          features, mmacLayout, /*benefit=*/2,
+          balanceWarpsPerCTA && archGenerationName == "gfx936");
+      mfmaPatterns.add<::ScaledBlockedToMFMA>(
+          context, getMfmaVersion(isaFamily), matrixInstructionSize, kPack,
+          features, mmacLayout, /*benefit=*/2);
       break;
     case ISAFamily::RDNA3:
       ttg::populateDecomposeScaledBlockedPatterns(mfmaPatterns,
