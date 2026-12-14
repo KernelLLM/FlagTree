@@ -48,6 +48,23 @@ class AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'ambiguous'):
             a.capture_expectations(source,spec,{'operations':[actual,duplicate,transfer]})
 
+    def test_new_lds_reader_does_not_replace_the_global_read(self):
+        read = dict(id='op1', name='tt.load', kind='soft-memory', operands=[], results=[tensor()],
+                    origin_ids=['op1'], semantic_roles={'load-value': [{'side': 'result', 'index': 0}]})
+        local = copy.deepcopy(read)
+        local.update(id='op2', name='ttg.local_load', origin_ids=['op1', 'supply0'])
+        local['semantic_roles']['shared-source'] = [{'side': 'operand', 'index': 0}]
+        local['results'][0]['physical']['lane'][0] = [2]
+        source = {'operations': [read]}
+        both = {'operations': [read, local]}
+        expected = a.capture_expectations(source, {}, both,
+                                          edited={'op1': {'load-value'}, 'supply0': {'load-value'}})
+        self.assertTrue(a.audit_lowered_anchors(expected, both).passed)
+        for remaining in (read, local):
+            self.assertFalse(a.audit_lowered_anchors(expected, {'operations': [remaining]}).passed)
+        local['results'][0]['physical'] = tensor()['physical']
+        self.assertFalse(a.audit_lowered_anchors(expected, both).passed)
+
     def test_every_clone_must_match(self):
         signature = {'shape': [64], 'element_type': 'f32', 'physical': tensor()['physical']}
         op = {'id': 'a', 'name': 'tt.load', 'origin_ids': ['op0'], 'operands': [], 'results': [tensor()],

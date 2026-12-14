@@ -48,9 +48,8 @@ def check_search_scope(text):
 
 
 def planning_point():
-    # With OptimizeEpilogue on, even the pre-MLS graph can have lost the
-    # original Blocked store and its joint assignments. Use a single pre-RLC2
-    # planning point. Other cuts exist only for same-build ablation workers.
+    # Keep the conversion edges used by the matrix/SCF and collective
+    # frontiers. Alternate cuts are only for isolated diagnostic runs.
     cut = os.environ.get("HCU_LAYOUT_PLANNING_POINT", "mma")
     if cut not in ("mma", "before-mls", "hoist"):
         raise ValueError("Unknown HCU layout planning point")
@@ -60,7 +59,7 @@ def planning_point():
 def pipeline_identity():
     """Bind process-local sessions and persistent artifacts to one cut."""
     from triton import knobs
-    return {'policy': 'hcu-frozen-ports.v1',
+    return {'policy': 'hcu-single-region.v2',
             'cut': planning_point(),
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
@@ -656,6 +655,10 @@ class KernelCompiler:
             self.structural_ir_stage = 'ttgir'
             verified = False
         module.context = self.context
+        if 'dot_supply' in specification:
+            from .dot_supply import apply_supply
+            module = apply_supply(self, module, specification['dot_supply'])
+            verified = False
         if not verified and not module.verify():
             raise CandidateLoweringError('Materialized candidate failed native verification')
         return module
@@ -781,6 +784,11 @@ class KernelCompiler:
                 roles = set(op.get('semantic_roles', ())).intersection(PRIMARY_ROLES)
                 if roles and any(port.get('tensor') for side in ('operands', 'results') for port in op[side]):
                     edited[op['id']] = roles
+        supply = specification.get('dot_supply')
+        if supply:
+            for origin in supply['descriptors']:
+                if origin.startswith('supply'):
+                    edited[origin] = {'load-value'}
         materialized = facts(module, edited)
         expected = capture_expectations(self.catalog, specification, materialized, edited=edited)
         times['materialized_facts'] = time.monotonic() - begin
@@ -838,9 +846,10 @@ class KernelCompiler:
         begin = time.monotonic()
         lowered = facts(module, expected)
         certificate = asdict(audit_lowered_anchors(expected, lowered))
-        if getattr(self, 'deferred_shared_interfaces', False):
-            expected_shared = {origin: group['new_encoding'] for group in self.structural_proof['groups']
-                               for origin in group.get('origins', ())}
+        if supply or getattr(self, 'deferred_shared_interfaces', False):
+            expected_shared = supply['descriptors'] if supply else {
+                origin: group['new_encoding'] for group in self.structural_proof['groups']
+                for origin in group.get('origins', ())}
             if not expected_shared:
                 raise CandidateLoweringError('Private allocation lacks a verifiable origin')
             shared = json.loads(self.hcu.layout.anchor_facts(module, (), tuple(expected_shared)))

@@ -509,6 +509,7 @@ class HIPBackend(BaseBackend):
             hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
             hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
             passes.common.add_canonicalizer(pm)
+            hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
         elif cut == "before-mls":
             hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
             hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)

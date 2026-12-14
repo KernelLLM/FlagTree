@@ -209,7 +209,9 @@ class ComputeOwnershipTests(unittest.TestCase):
         early.late_matrix_available = True
         plans = list(early.iter_specifications())
         self.assertEqual(plans[0][0], early.baseline)
-        self.assertTrue(all(recipe.startswith('planning-baseline') for _, recipe in plans))
+        # Even a discovered late dot is not proof that it covers the
+        # complete early choices of loads, accumulator and publication.
+        self.assertTrue(any(not recipe.startswith('planning-baseline') for _, recipe in plans))
         self.assertNotIn('index', early.facts.matrix_region)
         claims = early.facts.owners('index', 'source-domain')
         self.assertTrue(claims)

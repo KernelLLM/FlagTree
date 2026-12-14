@@ -1308,8 +1308,10 @@ Attribute AMDMfmaEncodingAttr::parse(AsmParser &parser, Type type) {
   if (!CTALayout.has_value())
     return {};
 
+  // Match the attribute builder. The instruction includes K, while the
+  // accumulator has only M and N (plus the optional batch dimension).
   if (tilesPerWarp.empty())
-    tilesPerWarp = SmallVector<unsigned>(instrShape.size(), 1);
+    tilesPerWarp = SmallVector<unsigned>(warpsPerCTA.size(), 1);
 
   return parser.getChecked<AMDMfmaEncodingAttr>(
       parser.getContext(), version, warpsPerCTA, instrShape, isTransposed,

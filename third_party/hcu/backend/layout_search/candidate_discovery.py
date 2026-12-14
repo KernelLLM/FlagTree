@@ -101,6 +101,15 @@ def discover_closure(catalog, infer, request_cap, *, rules=HEURISTIC_RULES,
                     requested.extend(extra)
                     closure = extend(closure, ((p.roots[0], p.rule) for p in extra))
 
+        if (not closure.truncated and catalog.get('candidate_stage', {}).get('snapshot') == 'early'
+                and catalog.get('source_stage', 'ttir') == 'ttir'):
+            from .matrix_frontiers import discover_matrix_fields
+            with checkpoint('matrix-fields'):
+                extra = list(discover_matrix_fields(catalog, graph, rules, memo))
+                if extra:
+                    requested.extend(extra)
+                    closure = extend(closure, ((p.roots[0], p.rule) for p in extra))
+
     counts = {rule: {'proposed': 0, 'locally_accepted': 0} for rule in rules}
     accepted = {}
     for action in requested:

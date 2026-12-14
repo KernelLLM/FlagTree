@@ -23,11 +23,8 @@ class MaterializationEncoder:
         self.session = session
         self.baseline = baseline
         self.natural = {op['id']: op for op in baseline['operations']} if baseline else {}
-        # The resident parser may rebuild a printed MMA/Slice spelling as a
-        # different MLIR attribute from the implicit snapshot value. Mixing
-        # both representations across a loop can invalidate unchanged siblings
-        # or insert spurious converts on their producers. Replay a linked
-        # snapshot consistently, still using compact resident encoding IDs.
+        # A linked SCF signature is checked as a whole. Send all of its
+        # fields using compact resident encoding IDs.
         self.linked_snapshot = bool(layout_links)
         self.encodings = []
         self.indices = {None: 0}
@@ -107,6 +104,7 @@ def verification_delta(baseline, specification):
                          if before[side][i] != value)
     return {'schema': 'hcu-verification-delta.v1', 'num_warps': baseline['num_warps'],
             'module_fingerprint': baseline['module_fingerprint'], 'ports': edits,
+            **({'dot_supply': specification['dot_supply']} if 'dot_supply' in specification else {}),
             'arguments': {key: value for key, value in specification['block_arguments'].items()
                           if baseline['block_arguments'][key] != value}}
 
@@ -130,7 +128,8 @@ def expand_verification_delta(baseline, assignments, delta):
     arguments = delta['arguments']
     if not arguments.keys() <= baseline['block_arguments'].keys():
         raise ContractError('Unknown verification block argument')
-    return dict(baseline, operations=[changes.get(op['id'], op) for op in baseline['operations']],
+    return dict(baseline, **({'dot_supply': delta['dot_supply']} if 'dot_supply' in delta else {}),
+                operations=[changes.get(op['id'], op) for op in baseline['operations']],
                 block_arguments={**baseline['block_arguments'], **arguments})
 
 

@@ -365,6 +365,19 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
     Value alloc = triton::createAlloc(forOp, ty, loadOp->getLoc(),
                                       info.sharedEncoding, numBuffers);
     assert(alloc && "Failed to create alloc for the async load.");
+    // replaceUsesWithLocalLoad can subsume a planned allocation into this
+    // ring buffer. Preserve its origin on the new allocation, not the global
+    // read (which must continue to be audited as a separate memory access).
+    if (loadOp->hasAttr("hcu.layout.frozen")) {
+      for (Operation *user : loadOp->getUsers()) {
+        auto planned = dyn_cast<ttg::LocalAllocOp>(user);
+        if (!planned || planned.getType().getEncoding() != info.sharedEncoding)
+          continue;
+        auto loc = dyn_cast<NameLoc>(planned.getLoc());
+        if (loc && loc.getName().getValue().starts_with("hcu.layout.origin.supply"))
+          alloc.getDefiningOp()->setLoc(loc);
+      }
+    }
     auto arch = getHCUArch(loadOp->getParentOfType<ModuleOp>());
     triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
 

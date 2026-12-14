@@ -460,6 +460,11 @@ void init_triton_hcu(py::module &&m) {
       throw std::invalid_argument(llvm::toString(result.takeError()));
     return *result;
   }, py::arg("module"), py::return_value_policy::take_ownership);
+  layout.def("project_dot_supplies", [](mlir::ModuleOp module) {
+    if (!module->hasAttr("hcu.layout.candidate"))
+      throw std::invalid_argument("Dot supply planning requires a private candidate");
+    return mlir::triton::gpu::projectHcuDotSupplies(module);
+  });
   layout.def("finish_candidate", [](mlir::ModuleOp module) {
     using namespace mlir;
     using namespace mlir::triton::gpu;
@@ -486,6 +491,7 @@ void init_triton_hcu(py::module &&m) {
     module.walk([](Operation *op) {
       op->removeAttr("hcu.layout.frozen");
       op->removeAttr("hcu.layout.candidate");
+      op->removeAttr("hcu.layout.original_mma");
     });
   });
   layout.def("prepare_in_place", [](mlir::ModuleOp module) {

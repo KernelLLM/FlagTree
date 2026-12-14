@@ -1,6 +1,6 @@
 # HCU layout candidate construction
 
-The static policy is `layout-static.v3`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
+The static policy is `layout-static.v4`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
 Use a fresh directory and consume the iterator to completion.
 
 ```python
@@ -36,16 +36,20 @@ labels. They are always framework operations.
 
 ## Construction and evidence
 
-1. The discovery worker builds a single natural closure, consults arrival guidance once and freezes
-   the incremental native relations for the proposed pins. Catalog seeds and terminal encodings are
-   requested explicitly. A frozen parent cannot invent a missing native relation.
-2. `LocalCandidateSpace` resolves template slots into ordered requests. Reuse is scoped to the snapshot,
-   options, ordered pins, protected operations and ports, and replay base. Explicit frontier replays
-   preserve coupled native relations. Linked SCF snapshots use a complete set of resident encoding IDs.
-3. Each late snapshot has one assignment stream. The allocation index connects actual changes to
-   private readers and writers. On the original topology it also connects the two supply sides and
-   terminal of the same matrix instruction. Indirect packing needs a proved tile mapping. Each recipe
-   keeps its descriptor control, compilation identity and independent native verification.
+1. The candidate path normally plans immediately after the first MMA rewrite and before
+   the second RemoveLayoutConversions. Each topology and structural input has its own
+   immutable graph. The production coordinator never discovers another pool on a lowered graph.
+   Already encoded TTGIR follows its input contract without repeating the pipeline.
+2. The worker builds the natural closure, proposes heuristic requests and performs bounded
+   incremental expansion. A reachable MFMA parent can supply a loop field, reduction or
+   store through a proved data path. The target reduction's native Slice mapping also feeds
+   survivor projection. Replay keeps the base and tries linked choices on the same graph.
+3. For eligible single-use reads feeding dot operands, the shared rule can materialize a
+   private allocation before scheduling. The ordinary route remains a separate choice.
+   `sealed-plans.json` records the kernel plan IDs for every input before candidate suffixes.
+   The plan and worker delta bind each supply mode and its expected descriptors. The suffix
+   may reuse a planned allocation in a ring buffer. Verification checks allocation origins,
+   execution roles and the original typed loop fields, allowing appended pipeline state.
 4. `operator_dependencies.assignments_stream` emits sparse substitutions in schedule order. It retains
    call positions, streams, bindings, rejected template slots and the exact storage view of each
    producer and consumer. Canonical substitutions are deduplicated before full mappings are built.
@@ -67,4 +71,4 @@ the full static policy to finish. `enumeration_exhausted` records that the polic
 without truncation. This scope excludes arbitrary Cartesian products. Also check
 `native_verification_complete` and `final_layout_verification_complete` when consuming evidence.
 The `construction` and `structure_admission` records separate inference, propagation, assignment
-counts, verification dispatch time, shared controls, related pairs and avoided combinations.
+counts, verification dispatch time, supply inputs and generated supply variants.

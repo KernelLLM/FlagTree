@@ -150,6 +150,28 @@ def run(request, *, compiler_factory=None, continuation_session=None):
                 if certificate['status'] != 'accepted':
                     raise ContractError('The mandatory original pipeline failed native verification: ' + certificate['reason'])
                 result['original']['native_verification'] = certificate
+    elif phase == 'plan-supplies':
+        from .candidate_records import expand_verification_delta
+        from .dot_supply import plan_supplies
+        from .compiler import CandidateLoweringError
+        baseline = baseline_materialization(compiler.catalog)
+        assignments = {op['id']: op for op in baseline['operations']}
+        result['supplies'] = {}
+        with checkpoint('plan-supplies'):
+            for item in request['candidates']:
+                if deadline is not None:
+                    check_deadline(deadline)
+                spec = expand_verification_delta(baseline, assignments, item['delta'])
+                if _typed_plan(compiler, spec).id != item['plan_id']:
+                    raise ContractError('Supply projection belongs to another plan')
+                try:
+                    routes = plan_supplies(compiler, spec, deadline=deadline)
+                except (ValueError, CandidateLoweringError) as error:
+                    # Unsupported materializations still go through independent
+                    # ordinary verification with the original full plan.
+                    result.setdefault('supply_rejections', {})[item['plan_id']] = str(error)
+                    routes = []
+                result['supplies'][item['plan_id']] = routes
     elif phase == 'verify-materializations':
         from .verified_candidates import verify_materializations
         with checkpoint('native-materialization'):

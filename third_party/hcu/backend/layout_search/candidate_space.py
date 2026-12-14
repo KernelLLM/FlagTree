@@ -1596,9 +1596,6 @@ class LocalCandidateSpace(CandidateSpace):
         protocol = any(op.get('layout_mutable') for op in self.catalog['operations'])
         instruction_owned = bool(self.ownership['matrix_roots'])
         typed_view = self.catalog.get('structural_mode') in ('use-ownership', 'scalar-views')
-        if instruction_owned and not self.late_pipeline and self.late_matrix_available:
-            self.statistics['ownership_source_omissions']['late-instruction-interface-owner'] = len(self.roots)
-            return
         typed_stage_proposals = tuple(self._typed_stage_roots()) if not protocol else ()
         collective_proposals = tuple(self._collective_transport_roots())
         self._owned_scalar_requests = {
@@ -1617,12 +1614,6 @@ class LocalCandidateSpace(CandidateSpace):
                 # factory owns the new interface; replaying every unrelated
                 # memory/reduction experiment duplicates the identity graph.
                 omitted('typed-stage-view-owner')
-                continue
-            if not self.late_pipeline and self.late_matrix_available and root[0] in self.ownership['matrix_roots']:
-                # Use the actual lowered instruction corridor when discovery
-                # supplies it. Encoded/standalone snapshots without a later
-                # planning stage must retain their matrix sources.
-                omitted('late-instruction-owner')
                 continue
             if self.graph.operations[root[0]].get('layout_mutable'):
                 continue  # Atomic protocols below coordinate the real update/scatter domains.
@@ -2503,7 +2494,22 @@ class LocalCandidateSpace(CandidateSpace):
                     if projected is not None:
                         rule = Rule.RECORD if projected != specification else None
                         yield candidate.frontier(projected, 'address-projection-frontier', rule=rule)
-        for candidate in construct():
+        def with_matrix_fields():
+            if not self.catalog.get('matrix_fields'):
+                yield from construct()
+                return
+            from .matrix_frontiers import replay_matrix_fields
+            expanded = set()
+            for base in construct():
+                yield base
+                if not complete(base, self):
+                    continue
+                key = self.physical.local_specification_key(base.specification)
+                if key not in expanded:
+                    expanded.add(key)
+                    yield from replay_matrix_fields(self, base)
+
+        for candidate in with_matrix_fields():
             if self.deadline is not None:
                 check_deadline(self.deadline)
             spec, families = candidate

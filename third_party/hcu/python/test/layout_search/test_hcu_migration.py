@@ -63,6 +63,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(names.count('add_remove_layout_conversions'), 1)
         self.assertEqual(names.count('add_accelerate_matmul_candidates'), 1)
         self.assertEqual(names.count('add_mls_encoding_insertion'), 1)
+        self.assertEqual(names.count('add_hoist_layout_conversions'), 1)
+        self.assertEqual(names[names.index('add_hoist_layout_conversions') + 1], 'add_fuse_nested_loops')
         self.assertEqual(names.count('add_schedule_loops'), 1)
         self.assertEqual(names.count('add_mls_lowering_pass'), 1)
 

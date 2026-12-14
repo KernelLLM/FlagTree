@@ -20,7 +20,11 @@ def _typed_plan(compiler, spec):
             cache[key] = choice = PortChoice(*key)
         choices.append(choice)
     choices = tuple(choices)
+    views = ()
+    if 'dot_supply' in spec:
+        route = spec['dot_supply']
+        views = (('dot-supply', route['mode']), *sorted(route['descriptors'].items()))
     return KernelPlan(compiler.source_identity, compiler.catalog['module_fingerprint'],
                       Topology(compiler.options.num_warps), choices, tuple(x.op_id for x in choices),
                       tuple(sorted(spec['block_arguments'].items())),
-                      compilation_identity=compiler.compilation_identity)
+                      view_choices=views, compilation_identity=compiler.compilation_identity)

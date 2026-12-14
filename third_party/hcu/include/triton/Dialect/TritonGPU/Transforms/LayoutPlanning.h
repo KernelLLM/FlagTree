@@ -88,6 +88,9 @@ llvm::Error checkHcuLayoutCapabilities(ModuleOp module);
 // These checks apply only to private clones. Discard all temporary contracts
 // before publishing the verified TTGIR.
 void freezeHcuLayoutPorts(Operation *op);
+// On an already materialized private graph, expose direct, single-use dot
+// supplies. The ordinary RDD pass remains responsible for all other edges.
+unsigned projectHcuDotSupplies(ModuleOp module);
 llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
 std::shared_ptr<std::string> traceFrozenHcuLayouts(PassManager &pm);
 // After LLVM dialect conversion, remove only ABI round trips whose intervening

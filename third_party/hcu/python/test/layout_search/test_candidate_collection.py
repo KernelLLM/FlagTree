@@ -365,6 +365,33 @@ class CandidateCollectionTests(unittest.TestCase):
             self.assertEqual(len(collection.spaces[source.id]),1)
             self.assertTrue(any(row.get('status')=='unsupported_topology' for row in collection.report['diagnostics']))
 
+    def test_entire_source_is_sealed_before_first_suffix(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.make(root) as collection:
+                source, = collection.sources.values()
+                space, context, options = collection.spaces[source.id][0]
+                second = copy.copy(context)
+                second.compilation_identity = 'other-structure'
+                collection.spaces[source.id].append((space, second, options))
+                events = []
+                construct = collection._build_variants
+                verify = collection._verify_pending
+
+                def build(*args, **kwargs):
+                    events.append('build')
+                    return construct(*args, **kwargs)
+
+                def check(*args):
+                    events.append('verify')
+                    self.assertTrue((collection.directory / 'sealed-plans.json').is_file())
+                    yield from verify(*args)
+
+                with patch.object(collection, '_build_variants', side_effect=build), \
+                     patch.object(collection, '_verify_pending', side_effect=check):
+                    list(collection.iter_kernel_plans())
+                self.assertEqual(events, ['build', 'build', 'verify', 'verify'])
+                self.assertEqual(collection.report['sealed_candidates'], 10)
+
     def test_pages_are_not_total_budget(self):
         with tempfile.TemporaryDirectory() as root:
             collection = self.make(root)

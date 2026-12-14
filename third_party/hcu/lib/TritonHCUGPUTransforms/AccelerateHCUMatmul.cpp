@@ -1111,9 +1111,8 @@ public:
                                           dotOp.getMaxNumImpreciseAcc());
     }
 
-    // Record ONE original heuristic, not a sweep of MMA factorizations. The
-    // planner only admits it when useful coverage and work aspect tie with the
-    // balanced choice. Ordinary compilation creates no planning annotation.
+    // Keep the official partition available as an independent parent on
+    // the same graph. Ordinary compilation creates no planning annotation.
     if (balanceWarps && originalWarps != warpsPerTile)
       newDot.getDefiningOp()->setAttr("hcu.layout.original_mma",
           ttg::AMDMfmaEncodingAttr::get(oldRetType.getContext(), mfmaVersion,

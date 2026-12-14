@@ -1483,9 +1483,8 @@ bool isAddressExtremaReduction(triton::ReduceOp reduce) {
   return isIntegerExtremaReduction(reduce) && isTensorIndexProducer(reduce->getResult(0));
 }
 
-// Retain the original matrix heuristic only on a genuine quality tie. This
-// supplies the alternate orientation for rectangular work (e.g. 32x64), not
-// every possible factorization or an idle-warp alternative.
+// Distinguish a tied alternate orientation from the official partition
+// retained for coordination with non-default supply/consumer layouts.
 bool tiedMmaHeuristics(RankedTensorType type, AMDMfmaEncodingAttr current,
                        AMDMfmaEncodingAttr original) {
   if (type.getRank() != 2 || current.getWarpsPerCTA().size() != 2 ||
@@ -1810,12 +1809,43 @@ llvm::Error checkHcuLayoutConfig(Operation *op, ArrayRef<Attribute> operands,
 // Keep typed constraints in the private IR so cloning carries them to every
 // unrolled instance. The key is structural, never an operation serial number.
 // In particular this does not pin SSA names or inhibit CSE of identical plans.
-static ArrayAttr frozenSignature(Operation *op) {
+static ArrayAttr frozenSignature(Operation *op, ArrayAttr expected = {}) {
   SmallVector<Attribute> attrs;
   auto *ctx = op->getContext();
   attrs.push_back(StringAttr::get(ctx, op->getName().getStringRef()));
-  auto append = [&](TypeRange types) {
+  // Software pipelining can append new state. Freeze the original field
+  // count as well as its indexed types. Never match a moved or lost field by
+  // searching for the same type elsewhere in the expanded signature.
+  bool loop = isa<scf::ForOp>(op);
+  bool yield = isa<scf::YieldOp>(op) && isa<scf::ForOp>(op->getParentOp());
+  bool load = isa<LoadOp>(op);
+  unsigned fields = loop ? op->getNumResults() : op->getNumOperands();
+  if (loop || yield || load) {
+    if (expected) {
+      if (expected.size() < 2)
+        return {};
+      auto arity = dyn_cast<IntegerAttr>(expected[1]);
+      if (!arity || arity.getInt() < 0 || arity.getInt() > fields)
+        return {};
+      if (load && fields != arity.getInt()) {
+        // Predicate insertion may add an i1 mask to an unmasked load.
+        auto read = cast<LoadOp>(op);
+        auto result = dyn_cast<RankedTensorType>(read.getType());
+        auto mask = read.getMask() ? dyn_cast<RankedTensorType>(read.getMask().getType())
+                                   : RankedTensorType{};
+        if (arity.getInt() != 1 || fields != 2 || !result || !mask ||
+            !mask.getElementType().isInteger(1) || mask.getShape() != result.getShape() ||
+            mask.getEncoding() != result.getEncoding())
+          return {};
+      }
+      fields = arity.getInt();
+    }
+    attrs.push_back(IntegerAttr::get(IntegerType::get(ctx, 32), fields));
+  }
+  auto append = [&](TypeRange types, unsigned limit) {
     for (auto [index, type] : llvm::enumerate(types)) {
+      if (index >= limit)
+        break;
       if (!isa<RankedTensorType>(type))
         continue;
       attrs.push_back(IntegerAttr::get(IntegerType::get(ctx, 32), index));
@@ -1823,11 +1853,11 @@ static ArrayAttr frozenSignature(Operation *op) {
     }
     attrs.push_back(UnitAttr::get(ctx));
   };
-  append(op->getOperandTypes());
-  append(op->getResultTypes());
+  append(op->getOperandTypes(), loop ? 3 + fields : fields);
+  append(op->getResultTypes(), loop ? fields : op->getNumResults());
   for (Region &region : op->getRegions())
     for (Block &block : region)
-      append(block.getArgumentTypes());
+      append(block.getArgumentTypes(), loop ? 1 + fields : block.getNumArguments());
   return ArrayAttr::get(ctx, attrs);
 }
 
@@ -1843,7 +1873,7 @@ llvm::Error checkFrozenHcuLayoutPorts(Operation *root) {
     // indices. Its logical roles are checked by the origin-based audit.
     if (signature && !signature.empty() &&
         signature[0] == op->getName().getIdentifier() &&
-        signature != frozenSignature(op)) {
+        signature != frozenSignature(op, signature)) {
       mismatch = op;
       return WalkResult::interrupt();
     }
@@ -2378,8 +2408,11 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
   };
   auto encodingText = [&](Attribute encoding) -> const std::string & {
     auto found = encodingSpellings.find(encoding);
-    if (found == encodingSpellings.end())
+    if (found == encodingSpellings.end()) {
       found = encodingSpellings.insert({encoding, printAttribute(encoding)}).first;
+      if (snapshot)
+        snapshot->encodings.try_emplace(found->second, encoding);
+    }
     return found->second;
   };
   auto geometryJSON = [&](Attribute encoding) -> Object {
@@ -2595,8 +2628,9 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
               if (auto reduce = pointwiseReductionUser(value))
                 addReductionAlternatives(set, type, reduce, numWarps);
               if (auto original = op->getAttrOfType<AMDMfmaEncodingAttr>("hcu.layout.original_mma"))
-                if (tiedMmaHeuristics(type, current, original))
-                  set.add(original, "mma-original-heuristic-tie", type.getRank());
+                set.add(original, tiedMmaHeuristics(type, current, original)
+                                      ? "mma-original-heuristic-tie"
+                                      : "mma-original-partition", type.getRank());
             } else if (indexSource && type.getRank() == 1) {
               // A tensor index can inherit a data consumer's warp split.
               // Keep ONE native contiguous index-load heuristic as a common
@@ -3096,6 +3130,14 @@ static llvm::Expected<std::string> inferHcuLayoutConfigIndexed(
                 {"configurations", std::move(configurations)},
                 {"block_arguments", std::move(blockArguments)},
                 {"equivalent_requests", std::move(equivalentRequests)}};
+  // A new reduction parent changes the survivor's physical projection.
+  // Export it with the certified relation, without a second planning module.
+  if (isa<ReduceOp>(op) && !inputs.empty() &&
+      isa_and_nonnull<AMDMfmaEncodingAttr>(inputs.front()) && !outputs.empty() &&
+      outputs.front()) {
+    auto type = cast<RankedTensorType>(op->getResult(0).getType());
+    result["survivor_physical"] = physicalJSON(type, outputs.front());
+  }
   return llvm::formatv("{0}", llvm::json::Value(std::move(result))).str();
 }
 llvm::Expected<std::string> inferHcuLayoutConfig(
