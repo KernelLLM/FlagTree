@@ -180,3 +180,22 @@ python/tsingmicro_launch.log
 # control.in / lintian-overrides.in for one backend.
 packaging/debian/control
 packaging/debian/python3-flagtree-*.lintian-overrides
+
+# Local HCU layout notes and research documents
+/HANDOFF/
+/documents/hcu-layout-*.md
+
+# Local validation and benchmark output directories
+/.layout-experiments/
+/candidate-validation/
+/suite[0-9]*/
+/suite_*/
+/test-results/
+*.log
+
+# HCU layout search artifacts, including runs outside the output directories above
+sealed-plans.json
+recipe-aliases.json
+typed-occurrences.json
+operator-aliases.json
+equivalent-plans/
