@@ -36,6 +36,23 @@ def role_signatures(op, role):
                        **({'shared_access': True} if _shared_access(op, role) else {}),
                        **({'instruction_operand': port['instruction_operand']} if port.get('instruction_operand') else {}),
                        **({'matrix_encoding': port['encoding']} if port.get('matrix_geometry') else {})})
+        if role in ('atomic-value', 'atomic-result'):
+            # A buffer atomic has a scalar base instead of a tensor of
+            # pointers. Compare the address space and memory contract, not
+            # the two different operand indices. MLIR verifies offset/mask
+            # shapes and their encoding against the value.
+            attrs = op.get('attributes', {})
+            fields = ('atomic_rmw_op', 'sem', 'scope')
+            addresses = op['semantic_roles'].get('address', ())
+            if len(addresses) != 1 or any(k not in attrs for k in fields):
+                raise ContractError('Missing atomic address or memory semantics')
+            address, = addresses
+            pointer = op['operands'][address['index']]
+            if 'pointer_address_space' not in pointer:
+                raise ContractError('Missing atomic pointer address space')
+            output[-1]['atomic'] = dict(
+                address_space=pointer['pointer_address_space'],
+                **{key: attrs[key] for key in fields})
     return output
 
 

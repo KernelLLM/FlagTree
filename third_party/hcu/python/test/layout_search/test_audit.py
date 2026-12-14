@@ -12,6 +12,31 @@ def tensor(dtype='f32', basis=None):
 
 
 class AuditTests(unittest.TestCase):
+    def test_buffer_atomic_keeps_memory_contract_and_both_value_roles(self):
+        op = dict(id='o', name='tt.atomic_rmw', origin_ids=['op8'],
+                  attributes={'scope': 'gpu', 'sem': 'relaxed', 'atomic_rmw_op': 'add'},
+                  operands=[dict(tensor('!tt.ptr<i32>'), pointer_address_space=1), tensor('i32')],
+                  results=[tensor('i32')], semantic_roles={
+                      'atomic-value': [dict(side='operand', index=1)],
+                      'atomic-result': [dict(side='result', index=0)],
+                      'address': [dict(side='operand', index=0)]})
+        expected = {'op8': {k: a.role_signatures(op, k) for k in ('atomic-value', 'atomic-result')}}
+        op['name'] = 'hcug.buffer_atomic_rmw'
+        op['operands'][0] = dict(tensor=False, pointer_address_space=1)
+        op['operands'].insert(1, tensor('i32'))
+        op['semantic_roles']['atomic-value'][0]['index'] = 2
+        self.assertTrue(a.audit_lowered_anchors(expected, {'operations': [op]}).passed)
+        for mutator in [lambda x: x['attributes'].update(sem='acquire'),
+                        lambda x: x['operands'][0].update(pointer_address_space=3),
+                        lambda x: x['results'][0].update(physical={'lane': []}),
+                        lambda x: x['operands'][2].update(element_type='f32')]:
+            changed = copy.deepcopy(op)
+            mutator(changed)
+            self.assertFalse(a.audit_lowered_anchors(expected, {'operations': [changed]}).passed)
+        del op['attributes']['scope']
+        with self.assertRaisesRegex(ValueError, 'memory semantics'):
+            a.audit_lowered_anchors(expected, {'operations': [op]})
+
     def test_buffer_store_data_role_not_assumed_pointer_position(self):
         signature = {'shape': [64], 'element_type': 'f32', 'physical': tensor()['physical']}
         expected = {'op7': {'store-value': [signature]}}

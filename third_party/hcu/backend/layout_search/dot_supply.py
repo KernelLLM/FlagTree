@@ -4,6 +4,8 @@ The preview operates on a private materialization before any suffix runs.
 Replay checks the exact sealed descriptors and never requests a new layout.
 """
 import json
+import re
+from collections import defaultdict
 
 from .audit import check_shared_allocations
 from .budget import check_deadline
@@ -43,6 +45,28 @@ def _modes(groups, staged):
                 yield 'shared-' + name + '@' + origin
 
 
+def _supply_sets(groups, count):
+    """Independent edges, both operands of one dot and the proved joint set.
+
+    The ordinary (empty) plan already exists. No power set across a chain of
+    unrelated dots. A missing or ambiguous proof only excludes that edge.
+    """
+    edges = tuple(f'supply{i}' for i in range(count) if f'supply{i}' in groups)
+    sets = {edges: None}
+    by_dot = defaultdict(list)
+    for edge in edges:
+        sets[(edge,)] = None
+        owners = groups[edge].get('dot_origins', ())
+        if len(owners) == 1:
+            by_dot[owners[0]].append(edge)
+    for pair in by_dot.values():
+        if len(pair) == 2:
+            sets[tuple(pair)] = None
+    if any(origin.startswith('op') for origin in groups):
+        sets[()] = None  # Also allow an existing allocation alone.
+    return tuple(sets)
+
+
 def plan_supplies(compiler, spec, *, deadline=None):
     if 'dot_supply' in spec:
         raise ContractError('A sealed supply cannot be expanded again')
@@ -52,35 +76,46 @@ def plan_supplies(compiler, spec, *, deadline=None):
         return []
     _, rows = _refine(compiler, module, 'shared-interface-potential')
     groups = {}
+    ambiguous = set()
     for row in rows:
         origin = _identity(row)
         if not origin:
             continue
         if origin in groups:
-            raise ValueError('Ambiguous shared allocation origin')
+            ambiguous.add(origin)
         groups[origin] = row
-    predicted = {'supply' + str(i) for i in range(count)}
-    if not predicted.issubset(groups):
-        # The ordinary, unprojected plan remains independently available.
-        return []
-    factory = {key: groups[key]['old_encoding'] for key in sorted(predicted)}
+    for origin in ambiguous:
+        del groups[origin]
+    # Each native group proves a private, non-aliasing descriptor. Preview
+    # each recipe once, then restrict its effect to the chosen allocations.
+    # Replay materializes exactly those edges and rechecks all descriptors.
+    subsets = _supply_sets(groups, count)
     result = []
-    if factory:
-        result.append(dict(mode='factory', descriptors=factory))
+    seen = set()
+
+    def emit(mode, selected, changes):
+        expected = {key: groups[key]['old_encoding'] for key in selected}
+        expected.update(changes)
+        key = tuple(sorted(expected.items()))
+        if key and key not in seen:
+            result.append(dict(mode=mode, descriptors=expected))
+            seen.add(key)
+
+    for selected in subsets:
+        emit('factory', selected, {})
     staged = any(op['name'] in ('scf.for', 'scf.while') for op in compiler.catalog['operations'])
-    seen = {tuple(sorted(factory.items()))}
     for mode in _modes(groups, staged):
         if deadline is not None:
             check_deadline(deadline)
         _, changed = _refine(compiler, module, mode)
-        if not changed or any(_identity(row) not in groups for row in changed):
+        updates = {_identity(row): row['new_encoding'] for row in changed}
+        if not updates or not updates.keys() <= groups.keys():
             continue
-        expected = dict(factory)
-        expected.update((_identity(row), row['new_encoding']) for row in changed)
-        key = tuple(sorted(expected.items()))
-        if key not in seen:
-            result.append(dict(mode=mode, descriptors=expected))
-            seen.add(key)
+        for selected in subsets:
+            changes = {key: value for key, value in updates.items()
+                       if key in selected or key.startswith('op')}
+            if changes:
+                emit(mode, selected, changes)
     return result
 
 
@@ -88,10 +123,15 @@ def apply_supply(compiler, module, route):
     if compiler.source_stage != 'ttir' or compiler.original_pipeline or compiler.late_pipeline:
         raise ValueError('Cannot project a supply on an already lowered module')
     mode, expected = route['mode'], route['descriptors']
-    count = compiler.hcu.layout.project_dot_supplies(module)
-    actual = {'supply' + str(i) for i in range(count)}
-    if not expected or actual != {s for s in expected if s.startswith('supply')}:
+    if (not isinstance(expected, dict) or not expected or
+            any(not re.fullmatch(r'(supply|op)(0|[1-9][0-9]*)', s) for s in expected)):
         raise ValueError('Sealed dot supply no longer matches the graph')
+    # The descriptor keys form the sealed projection mask and are already
+    # part of KernelPlan.view_choices, verification deltas and replay IDs.
+    selected = sorted(int(s[6:]) for s in expected if s.startswith('supply'))
+    if mode == 'factory' and len(selected) != len(expected):
+        raise ValueError('Factory mode requires projected dot supplies')
+    compiler.hcu.layout.project_dot_supplies(module, selected)
     if mode != 'factory':
         from .compiler import SHARED_RECIPES
         if mode.partition('@')[0] not in SHARED_RECIPES:

@@ -1,6 +1,7 @@
 # HCU layout candidate construction
 
-The static policy is `layout-static.v4`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
+The static policy is `layout-static.v5`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
+See [HCU pass coverage and limits](layout-pass-coverage-cn.md) for the candidate suffix contracts.
 Use a fresh directory and consume the iterator to completion.
 
 ```python
@@ -46,9 +47,14 @@ labels. They are always framework operations.
    survivor projection. Replay keeps the base and tries linked choices on the same graph.
 3. For eligible single-use reads feeding dot operands, the shared rule can materialize a
    private allocation before scheduling. The ordinary route remains a separate choice.
+   Each eligible edge, the two edges of one dot and the full proved set are independent
+   choices. The `supplyN` keys in the descriptor map select the projected edges. Their
+   ordinals remain stable when other edges are skipped. A recipe name alone does not
+   identify a route.
    `sealed-plans.json` records the kernel plan IDs for every input before candidate suffixes.
    The plan and worker delta bind each supply mode and its expected descriptors. The suffix
-   may reuse a planned allocation in a ring buffer. Verification checks allocation origins,
+   may reuse a planned allocation in a ring buffer or read a fragment directly from a
+   transient pipeline tile. Verification checks allocation origins,
    execution roles and the original typed loop fields, allowing appended pipeline state.
 4. `operator_dependencies.assignments_stream` emits sparse substitutions in schedule order. It retains
    call positions, streams, bindings, rejected template slots and the exact storage view of each

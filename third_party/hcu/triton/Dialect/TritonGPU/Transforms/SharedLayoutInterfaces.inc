@@ -142,6 +142,7 @@ llvm::Expected<HcuStaticPackingResult> refineHcuSharedInterfaces(ModuleOp module
     SmallVector<Value> pending{allocation.getResult()};
     SmallVector<RankedTensorType> producers;
     SmallVector<DotOperandEncodingAttr> consumers;
+    Array dotOrigins;
     bool supported = true;
     if (allocation.getSrc()) {
       auto source = dyn_cast<RankedTensorType>(allocation.getSrc().getType());
@@ -167,6 +168,11 @@ llvm::Expected<HcuStaticPackingResult> refineHcuSharedInterfaces(ModuleOp module
           auto operand = dyn_cast<DotOperandEncodingAttr>(result.getEncoding());
           if (load.getSrc() != value || result.getShape() != shape || !operand) { supported = false; break; }
           consumers.push_back(operand);
+          if (preview && load->hasOneUse()) {
+            Operation *dot = *load->getUsers().begin();
+            if (isa<DotOp>(dot))
+              dotOrigins = originJSON(dot->getLoc());
+          }
         } else if (auto store = dyn_cast<LocalStoreOp>(user)) {
           auto source = cast<RankedTensorType>(store.getSrc().getType());
           if (store.getDst() != value || source.getShape() != shape) { supported = false; break; }
@@ -312,7 +318,8 @@ llvm::Expected<HcuStaticPackingResult> refineHcuSharedInterfaces(ModuleOp module
     groups.push_back(Object{{"tag", "hcu.layout.shared.group" + std::to_string(groups.size())},
         {"kind", preview ? "typed-shared-interface-potential" : "typed-shared-interface"},
         {"old_encoding", printAttribute(shared)}, {"new_encoding", printAttribute(desired)},
-        {"origins", std::move(origins)}, {"allocation_root", root}, {"rotating_supported", rotate},
+        {"origins", std::move(origins)}, {"dot_origins", std::move(dotOrigins)},
+        {"allocation_root", root}, {"rotating_supported", rotate},
         {"padding_supported", canPad}, {"linear_supported", canShear}, {"old_bytes", beforeElements * bits / 8},
         {"new_bytes", afterElements * bits / 8}, {"bank_width_bytes", 4}, {"bank_count", 32},
         {"bank_phase_supported", static_cast<bool>(bankPhase)},

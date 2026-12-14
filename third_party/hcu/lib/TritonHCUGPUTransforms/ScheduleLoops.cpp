@@ -222,7 +222,7 @@ static bool isCoalesced(RankedTensorType loadType,
 /// ops) until we reach the load. We then inspect the resulting layout
 /// to decide if it is coalesced enough to load directly, without needing
 /// any further rearrangement.
-static Operation *bypassLDS(Operation *load, Operation *use) {
+static Attribute inferBypassEncoding(Operation *load, Operation *use) {
   if (!load || !use)
     return nullptr;
 
@@ -262,6 +262,9 @@ static Operation *bypassLDS(Operation *load, Operation *use) {
   Operation *cur = def;
 
   while (cur && cur != load) {
+    // Do not bypass the supply of another consumer or a planned allocation.
+    if (load->hasAttr("hcu.layout.frozen") && !cur->hasOneUse())
+      return nullptr;
     if (!isa<triton::ReshapeOp, triton::TransposeOpInterface,
              ttg::ConvertLayoutOp>(cur)) {
       return nullptr;
@@ -288,8 +291,32 @@ static Operation *bypassLDS(Operation *load, Operation *use) {
   if (cur != load || !srcEnc)
     return nullptr;
 
-  // Check coalescing under the inferred linear encoding.
+  return srcEnc;
+}
+
+static Operation *bypassLDS(Operation *load, Operation *use) {
+  if (!load || !use)
+    return nullptr;
+  bool frozen = load->hasAttr("hcu.layout.frozen");
+  if (frozen && (!isa<tt::LoadOp>(load) || !load->hasOneUse()))
+    return nullptr;
+  Attribute srcEnc = inferBypassEncoding(load, use);
+  if (!srcEnc)
+    return nullptr;
+
+  // For a selected plan reuse only the scheduling decision. The original
+  // profitability test compares a proposed *new* load with a Blocked one.
+  // Here no load, pointer, mask or consumer may be re-encoded.
   auto loadType = cast<RankedTensorType>(load->getResult(0).getType());
+  if (frozen) {
+    if (srcEnc != loadType.getEncoding() ||
+        !isa<ttg::DistributedEncodingTrait>(srcEnc))
+      return nullptr;
+    load->setAttr(AttrBypassLDS, BoolAttr::get(load->getContext(), true));
+    return load;
+  }
+
+  // Check coalescing under the inferred linear encoding.
   auto distTrait = dyn_cast<ttg::DistributedEncodingTrait>(srcEnc);
   if (!distTrait)
     return nullptr;
@@ -542,7 +569,7 @@ void pipelineLoop(scf::ForOp forOp, int numStages) {
   LoadToInfoMap loadToInfo;
   for (const auto &[load, info] : loadOpToIndLevel) {
     auto [distance, use] = info;
-    auto newLoad = load->hasAttr("hcu.layout.frozen") ? nullptr : bypassLDS(load, use);
+    auto newLoad = bypassLDS(load, use);
     if (newLoad) {
       loadToInfo[newLoad] = {nullptr, distance, use};
     } else {

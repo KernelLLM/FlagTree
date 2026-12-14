@@ -9,6 +9,9 @@ namespace mlir {
 
 namespace triton::HCU {
 constexpr char AttrBypassLDS[] = "hcug.bypass_lds_load";
+// Only an intermediate read newly introduced by lowerLoops may be folded
+// into a planned dot interface. Never retarget a pre-existing local_load.
+constexpr char AttrPipelineRead[] = "hcu.layout.pipeline_read";
 }
 
 // This function will

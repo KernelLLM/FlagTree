@@ -1984,6 +1984,7 @@ llvm::Expected<ModuleOp> materializeHcuLayoutIndexed(HcuPlanningSnapshot &snapsh
     // Locations, unlike semantic attributes, do not inhibit ordinary CSE.
     // Preserve the real source location inside a compiler-owned origin wrapper.
     if (isa<LoadOp, StoreOp, LocalLoadOp, LocalStoreOp, LocalAllocOp, AtomicRMWOp,
+            triton::hcugpu::BufferAtomicRMWOp,
             triton::hcugpu::BufferLoadOp, triton::hcugpu::BufferStoreOp,
             ReduceOp, DotOp, GatherOp, ScanOp, AsyncCopyGlobalToLocalOp,
             triton::hcugpu::BufferLoadToLocalOp>(op) ||

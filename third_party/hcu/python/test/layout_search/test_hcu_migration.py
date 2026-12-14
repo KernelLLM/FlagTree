@@ -67,6 +67,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(names[names.index('add_hoist_layout_conversions') + 1], 'add_fuse_nested_loops')
         self.assertEqual(names.count('add_schedule_loops'), 1)
         self.assertEqual(names.count('add_mls_lowering_pass'), 1)
+        self.assertEqual(names.count('add_cse_with_origins'), 1)
+        self.assertLess(names.index('add_cse_with_origins'), names.index('add_update_async_wait_count'))
 
     def test_registration_matrix(self):
         for flags in product((False, True), repeat=6):
@@ -74,6 +76,8 @@ class PipelineTests(unittest.TestCase):
                 trace = registrations(BACKEND, flags)
                 names = [entry[0].split('.')[-1] for entry in trace]
                 self.assertEqual(names.count('manager'), 2)
+                self.assertEqual(names.count('add_cse'), 1)
+                self.assertNotIn('add_cse_with_origins', names)
                 self.assertEqual(names.count('add_remove_layout_conversions'), 4 + int(flags[4]))
                 self.assertEqual(names[names.index('add_hoist_layout_conversions') + 1], 'add_fuse_nested_loops')
                 self.assertEqual(names[names.index('add_mls_lowering_pass') - 1], 'add_remove_layout_conversions')

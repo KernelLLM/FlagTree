@@ -6,6 +6,7 @@
 #include <string>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace mlir { class PassManager; }
 
@@ -46,6 +47,8 @@ llvm::Expected<ModuleOp> cseHcuLayoutModule(ModuleOp module);
 // Internal fused materialization continuation. Its private input has already
 // passed complete-plan verification; the cleaned result is verified again.
 llvm::Error cseHcuLayoutModuleInPlace(ModuleOp module);
+// Run the official CSE with live SSA probes around its actual replacements.
+void addHcuLayoutCSE(PassManager &pm);
 // Infer a complete local configuration (and linked SCF constraints) from one
 // concrete port. This is type/layout inference, never a performance decision.
 llvm::Expected<std::string> inferHcuLayoutConfig(
@@ -90,7 +93,8 @@ llvm::Error checkHcuLayoutCapabilities(ModuleOp module);
 void freezeHcuLayoutPorts(Operation *op);
 // On an already materialized private graph, expose direct, single-use dot
 // supplies. The ordinary RDD pass remains responsible for all other edges.
-unsigned projectHcuDotSupplies(ModuleOp module);
+unsigned projectHcuDotSupplies(ModuleOp module,
+                              std::optional<ArrayRef<unsigned>> selected = std::nullopt);
 llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
 std::shared_ptr<std::string> traceFrozenHcuLayouts(PassManager &pm);
 // After LLVM dialect conversion, remove only ABI round trips whose intervening

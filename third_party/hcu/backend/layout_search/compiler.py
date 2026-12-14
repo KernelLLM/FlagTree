@@ -59,7 +59,7 @@ def planning_point():
 def pipeline_identity():
     """Bind process-local sessions and persistent artifacts to one cut."""
     from triton import knobs
-    return {'policy': 'hcu-single-region.v2',
+    return {'policy': 'hcu-single-region.v3',
             'cut': planning_point(),
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',

@@ -144,6 +144,90 @@ class MaterializationSessionTests(unittest.TestCase):
         self.assertEqual(module.str(), before)
         return result, json.loads(raw)
 
+    def test_suffix_cse_fuses_actual_read_origins_only(self):
+        for write in (False, True):
+            with self.subTest(intervening_write=write):
+                barrier = 'tt.store %p, %a : tensor<256x!tt.ptr<f32>, #b>' if write else ''
+                m = self.parse('''
+                #b = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+                module attributes {"ttg.target" = "hip:gfx936", "ttg.num-warps" = 4 : i32,
+                       "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+                  tt.func public @read(%x: !tt.ptr<f32>) {
+                    %i = tt.make_range {start = 0 : i32, end = 256 : i32} : tensor<256xi32, #b>
+                    %base = tt.splat %x : !tt.ptr<f32> -> tensor<256x!tt.ptr<f32>, #b>
+                    %p = tt.addptr %base, %i : tensor<256x!tt.ptr<f32>, #b>, tensor<256xi32, #b>
+                    %a = tt.load %p : tensor<256x!tt.ptr<f32>, #b> loc("hcu.layout.origin.op1")
+                    WRITE
+                    %b = tt.load %p : tensor<256x!tt.ptr<f32>, #b> loc("hcu.layout.origin.op2")
+                    %sum = arith.addf %a, %b : tensor<256xf32, #b>
+                    tt.store %p, %sum : tensor<256x!tt.ptr<f32>, #b>
+                    tt.return
+                  }
+                }'''.replace("WRITE", barrier))
+                pm = self.ir.pass_manager(self.context)
+                self.hcu.layout.add_cse_with_origins(pm)
+                pm.run(m, 'candidate-cse')
+                facts = json.loads(self.hcu.layout.facts(m))
+                reads = [set(op['origin_ids']) for op in facts['operations'] if op['name'] == 'tt.load']
+                self.assertEqual(reads, [{'op1'}, {'op2'}] if write else [{'op1', 'op2'}])
+                self.assertNotIn('__hcu_layout_provenance_probe', m.str())
+
+    def test_scheduling_keeps_frozen_load_and_loop_invariant_dot_conversion(self):
+        # Apply just the scheduling passes. The left read is either
+        # fragment-ready or needs a real adaptation. The right fragment
+        # is loop-invariant and should only be hoisted once.
+        src = '''
+        #b = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 8], warpsPerCTA = [2, 2], order = [1, 0]}>
+        #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 2], instrShape = [16, 16, 4], isTransposed = true}>
+        #a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>
+        #rhs = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>
+        module attributes {"ttg.target" = "hip:gfx936", "ttg.num-warps" = 4 : i32,
+                       "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+          tt.func public @schedule(%x: !tt.ptr<f32>) {
+            %ptr = tt.splat %x : !tt.ptr<f32> -> tensor<32x32x!tt.ptr<f32>, SOURCE>
+            %zero = arith.constant 0 : i32
+            %one = arith.constant 1 : i32
+            %end = arith.constant 8 : i32
+            %init = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+            %r = arith.constant dense<1.0> : tensor<32x32xf32, #b>
+            %out = scf.for %iv = %zero to %end step %one iter_args(%acc = %init) -> (tensor<32x32xf32, #mma>) : i32 {
+              %v = tt.load %ptr {hcu.layout.frozen} : tensor<32x32x!tt.ptr<f32>, SOURCE>
+              %t = tt.trans %v {order = array<i32: 0, 1>} : tensor<32x32xf32, SOURCE> -> tensor<32x32xf32, SOURCE>
+              %l = ttg.convert_layout %t : tensor<32x32xf32, SOURCE> -> tensor<32x32xf32, #a>
+              %right = ttg.convert_layout %r HOIST : tensor<32x32xf32, #b> -> tensor<32x32xf32, #rhs>
+              %d = tt.dot %l, %right, %acc : tensor<32x32xf32, #a> * tensor<32x32xf32, #rhs> -> tensor<32x32xf32, #mma>
+              scf.yield %d : tensor<32x32xf32, #mma>
+            }
+            tt.return
+          }
+        }'''
+        passes = self.hcu.passes.ttgpuir
+        for encoding in ('#a', '#b'):
+            with self.subTest(encoding=encoding):
+                m = self.parse(src.replace('SOURCE', encoding).replace('HOIST', '{hcu.layout.frozen}'))
+                before = json.loads(self.hcu.layout.facts(m))
+                pm = self.ir.pass_manager(self.context)
+                passes.add_hoist_layout_conversions(pm)
+                passes.add_schedule_loops(pm, 3)
+                passes.add_reorder_instructions(pm)
+                pm.run(m, 'layout-scheduling')
+                after = json.loads(self.hcu.layout.facts(m))
+                def load_layout(facts):
+                    read, = [op for op in facts['operations'] if op['name'] == 'tt.load']
+                    return read['results'][0]['encoding']
+                self.assertEqual(load_layout(before), load_layout(after))
+                text = m.str()
+                self.assertEqual('hcug.bypass_lds_load' in text, encoding == '#a')
+                self.assertEqual(text.split('scf.for')[0].count('ttg.convert_layout'), 1)
+                self.assertNotIn('hcu.layout.hoisted', text)
+
+        plain = self.parse(src.replace('SOURCE', '#b').replace('HOIST', '').replace('{hcu.layout.frozen}', ''))
+        pm = self.ir.pass_manager(self.context)
+        passes.add_hoist_layout_conversions(pm)
+        passes.add_reorder_instructions(pm)
+        pm.run(plain, 'ordinary-reorder')
+        self.assertNotIn('ttg.convert_layout', plain.str().split('scf.for')[0])
+
     def test_blocked_and_linear_representations_share_exact_full_physical_ir(self):
         module, catalog, _ = self.fixture()
         encoding = next(p['encoding'] for op in catalog['operations']

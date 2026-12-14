@@ -321,6 +321,14 @@ Object semanticRoles(Operation *op) {
   } else if (auto atomic = dyn_cast<triton::AtomicRMWOp>(op)) {
     append("atomic-value", atomic.getVal()); append("address", atomic.getPtr());
     append("mask", atomic.getMask()); append("atomic-result", atomic.getResult());
+  } else if (auto atomic = dyn_cast<triton::hcugpu::BufferAtomicRMWOp>(op)) {
+    // Buffer lowering splits the old tensor of pointers into a uniform
+    // base and distributed offsets. Value/return remain the logical anchors.
+    append("atomic-value", atomic.getValue());
+    append("atomic-result", atomic.getResult());
+    append("address", atomic.getPtr());
+    append("offsets", atomic.getOffsets());
+    append("mask", atomic.getMask());
   } else if (auto allocation = dyn_cast<LocalAllocOp>(op)) {
     if (allocation.getSrc()) {
       append("store-value", allocation.getSrc());
@@ -370,7 +378,8 @@ Object semanticRoles(Operation *op) {
 }
 
 std::string anchorKind(Operation *op) {
-  if (isa<triton::AtomicRMWOp, triton::AtomicCASOp>(op))
+  if (isa<triton::AtomicRMWOp, triton::AtomicCASOp,
+          triton::hcugpu::BufferAtomicRMWOp>(op))
     return "hard-atomic";
   if (isa<triton::ReduceOp>(op))
     return "reduction-input";
@@ -2192,13 +2201,14 @@ llvm::Expected<ModuleOp> cseHcuLayoutModule(ModuleOp module) {
   return storage.release();
 }
 
-llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
-  ModuleOp module = clone;
+namespace {
+LogicalResult runCSEWithOrigins(ModuleOp module) {
   SmallVector<std::pair<Operation *, Location>> probes;
   SmallVector<Operation *> anchors;
-  clone->walk([&](Operation *op) {
+  module->walk([&](Operation *op) {
     auto kind = anchorKind(op);
-    if (kind == "soft-memory" || kind == "reduction-input" || kind == "coupled-compute")
+    if (kind == "soft-memory" || kind == "reduction-input" ||
+        kind == "coupled-compute" || kind == "constrained-collective")
       anchors.push_back(op);
   });
   for (Operation *anchor : anchors) {
@@ -2216,7 +2226,7 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
   // they exist. The input and the cleaned result are independently verified.
   manager.enableVerifier(false);
   manager.addPass(createCSEPass());
-  bool passSucceeded = succeeded(manager.run(clone));
+  LogicalResult result = manager.run(module);
   llvm::DenseMap<Operation *, SmallVector<Location>> origins;
   for (auto [probe, origin] : probes)
     if (Operation *definition = probe->getOperand(0).getDefiningOp()) {
@@ -2227,6 +2237,28 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
   for (auto &entry : origins)
     entry.first->setLoc(FusedLoc::get(module.getContext(), entry.second));
   for (auto [probe, origin] : probes) probe->erase();
+  return result;
+}
+
+// A second walk after CSE erased a definition cannot recover its origin.
+// The surrounding pass manager verifies the probe-free IR.
+struct HcuLayoutCSE final : PassWrapper<HcuLayoutCSE, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HcuLayoutCSE)
+  StringRef getArgument() const final { return "hcu-layout-cse"; }
+  void runOnOperation() override {
+    if (failed(runCSEWithOrigins(getOperation())))
+      signalPassFailure();
+  }
+};
+} // namespace
+
+void addHcuLayoutCSE(PassManager &pm) {
+  pm.addPass(std::make_unique<HcuLayoutCSE>());
+}
+
+llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
+  if (failed(runCSEWithOrigins(clone)))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Provenance CSE failed");
   // Identity and exact A->B->A round trips cannot change a logical tensor.
   // Keep general A->B->C routes: their intermediate ownership can affect real
   // communication. A pair of strictly register-local conversions is different:
@@ -2270,7 +2302,7 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
       inner->erase();
     }
   }
-  if (!passSucceeded || failed(verify(clone)))
+  if (failed(verify(clone)))
     return llvm::createStringError(llvm::inconvertibleErrorCode(), "Provenance CSE failed verification");
   return checkFrozenHcuLayoutPorts(clone);
 }

@@ -94,7 +94,9 @@ static bool comesFromRemoteLoad(Value value, DenseSet<Value> &visited) {
 #define GEN_PASS_DEF_TRITONGPUREDUCEDATADUPLICATION
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
-static unsigned lowerDotConversions(ModuleOp mod, bool planning) {
+static unsigned lowerDotConversions(
+    ModuleOp mod, bool planning,
+    std::optional<ArrayRef<unsigned>> selected = std::nullopt) {
   unsigned count = 0;
   mod.walk([&](triton::gpu::ConvertLayoutOp cvtOp) -> void {
     OpBuilder builder(cvtOp);
@@ -124,6 +126,11 @@ static unsigned lowerDotConversions(ModuleOp mod, bool planning) {
     }
     if (!cvtNeedsSharedMemory(srcType, dstType))
       return;
+    // The ordinal counts all eligible edges, even those left to RDD.
+    // Selecting only B must still name it supply1 on every replay.
+    unsigned ordinal = count++;
+    if (selected && !llvm::is_contained(*selected, ordinal))
+      return;
     auto order = getOrderForMemory(srcType);
     auto sharedMemorySpace =
         triton::gpu::SharedMemorySpaceAttr::get(srcType.getContext());
@@ -135,7 +142,7 @@ static unsigned lowerDotConversions(ModuleOp mod, bool planning) {
         sharedMemorySpace);
     Location loc = cvtOp.getLoc();
     if (planning) {
-      auto id = "hcu.layout.origin.supply" + std::to_string(count++);
+      auto id = "hcu.layout.origin.supply" + std::to_string(ordinal);
       loc = NameLoc::get(StringAttr::get(mod.getContext(), id), loc);
     }
     auto tmp = triton::gpu::LocalAllocOp::create(builder, loc,
@@ -150,8 +157,9 @@ static unsigned lowerDotConversions(ModuleOp mod, bool planning) {
   return count;
 }
 
-unsigned projectHcuDotSupplies(ModuleOp module) {
-  return lowerDotConversions(module, /*planning=*/true);
+unsigned projectHcuDotSupplies(ModuleOp module,
+                              std::optional<ArrayRef<unsigned>> selected) {
+  return lowerDotConversions(module, /*planning=*/true, selected);
 }
 
 class TritonGPUReduceDataDuplicationPass

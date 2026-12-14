@@ -490,6 +490,9 @@ class HIPBackend(BaseBackend):
             if cut == "mma":
                 return pm
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        # The production "mma" cut has returned. BypassEpilogueSMEM's only
+        # rewrite selects a new store layout, so keep it on the official and
+        # post-epilogue diagnostic paths, outside the sealed plan suffix.
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
@@ -581,7 +584,10 @@ class HIPBackend(BaseBackend):
 
         hcu.passes.ttgpuir.add_fold_true_cmpi(pm)
         passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
+        if cut is None:
+            passes.common.add_cse(pm)
+        else:
+            hcu.layout.add_cse_with_origins(pm)
         passes.common.add_symbol_dce(pm)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)

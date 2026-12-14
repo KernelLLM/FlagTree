@@ -460,11 +460,19 @@ void init_triton_hcu(py::module &&m) {
       throw std::invalid_argument(llvm::toString(result.takeError()));
     return *result;
   }, py::arg("module"), py::return_value_policy::take_ownership);
-  layout.def("project_dot_supplies", [](mlir::ModuleOp module) {
+  layout.def("add_cse_with_origins", &mlir::triton::gpu::addHcuLayoutCSE);
+  layout.def("project_dot_supplies", [](mlir::ModuleOp module,
+                                        std::optional<std::vector<unsigned>> selected) {
     if (!module->hasAttr("hcu.layout.candidate"))
       throw std::invalid_argument("Dot supply planning requires a private candidate");
-    return mlir::triton::gpu::projectHcuDotSupplies(module);
-  });
+    if (!selected)
+      return mlir::triton::gpu::projectHcuDotSupplies(module);
+    unsigned count = mlir::triton::gpu::projectHcuDotSupplies(
+        module, llvm::ArrayRef<unsigned>(*selected));
+    if (llvm::any_of(*selected, [count](unsigned i) { return i >= count; }))
+      throw std::invalid_argument("Selected dot supply is absent");
+    return count;
+  }, py::arg("module"), py::arg("selected") = py::none());
   layout.def("finish_candidate", [](mlir::ModuleOp module) {
     using namespace mlir;
     using namespace mlir::triton::gpu;
@@ -492,6 +500,7 @@ void init_triton_hcu(py::module &&m) {
       op->removeAttr("hcu.layout.frozen");
       op->removeAttr("hcu.layout.candidate");
       op->removeAttr("hcu.layout.original_mma");
+      op->removeAttr("hcu.layout.hoisted");
     });
   });
   layout.def("prepare_in_place", [](mlir::ModuleOp module) {

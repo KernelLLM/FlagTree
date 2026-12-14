@@ -33,6 +33,8 @@ static void hoistCvtDotOpOutOfLoop(ttg::ConvertLayoutOp cvtOp) {
     scf::ForOp parentForOp = cvtOp->getParentOfType<scf::ForOp>();
     if (parentForOp && !parentForOp->isAncestor(srcDefOp)) {
       cvtOp->moveAfter(srcDefOp);
+      if (cvtOp->hasAttr("hcu.layout.frozen"))
+        cvtOp->setAttr("hcu.layout.hoisted", UnitAttr::get(cvtOp.getContext()));
     }
   }
 }

@@ -70,6 +70,8 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
 
   auto maybeSharedLoad = tt::replaceUsesWithLocalLoad(
       builder, loadOp->getResult(0), viewLoad, waitOp);
+  if (maybeSharedLoad && loadOp->hasAttr("hcu.layout.frozen"))
+    maybeSharedLoad->setAttr(tt::HCU::AttrPipelineRead, builder.getUnitAttr());
 
   return {copyOp, commitOp, waitOp, maybeSharedLoad};
 }
@@ -101,6 +103,8 @@ StreamCopyChainOps createStreamCopy(tt::LoadOp loadOp, Value alloc,
   auto storeOp = ttg::LocalStoreOp::create(builder, loc, newLoadOp, viewLoad);
   auto maybeLocalLoad =
       tt::replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad);
+  if (maybeLocalLoad && loadOp->hasAttr("hcu.layout.frozen"))
+    maybeLocalLoad->setAttr(tt::HCU::AttrPipelineRead, builder.getUnitAttr());
 
   return {newLoadOp, viewLoad, storeOp, maybeLocalLoad};
 }
