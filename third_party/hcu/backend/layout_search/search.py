@@ -237,7 +237,8 @@ class OperatorSearch:
             report['candidate_pool']={'plans':[asdict(p)|{'id':p.id} for p in plans],
                 'enumeration_exhausted':collection.report.get('enumeration_exhausted',False),'discovery_complete':collection.report.get('discovery_complete',False),
                 'complete':complete,'truncated':not complete,'policy_complete':complete,
-                'structure_admission':collection.report.get('structure_admission',{}),'candidate_collection':str(collection.directory)}
+                'structure_admission':collection.report.get('structure_admission',{}),
+                'operator_admission':collection.report.get('operator_admission',{}),'candidate_collection':str(collection.directory)}
             attribution = getattr(collection, 'operator_rule_attribution', None)
             if attribution is not None:
                 for row in report['candidate_pool']['plans']:

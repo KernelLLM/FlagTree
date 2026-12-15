@@ -1,4 +1,5 @@
 import copy
+from dataclasses import replace
 import importlib
 import itertools
 import json
@@ -449,6 +450,26 @@ class CandidateCollectionTests(unittest.TestCase):
             for plan in plans:
                 self.assertEqual(len(plan.assignments), 2)
             self.assertTrue(any(len({variant for _, variant in plan.assignments}) == 2 for plan in plans))
+
+    def test_singleton_admission_preserves_joint_edits_and_precedes_explicit_limit(self):
+        with tempfile.TemporaryDirectory() as root, self.make(root, calls=2, operator_plan_limit=11) as collection:
+            kernels = list(collection.iter_kernel_plans())
+            sealed = (collection.directory / 'sealed-plans.json').read_bytes()
+            key = kernels[-1].id
+            family = 'propagated:coherent:input:structured:compute-io-direction'
+            collection.variants[key] = replace(collection.variants[key], family=family)
+            collection.recipe_aliases[key] = {family}
+            plans = list(collection.iter_operator_plans())
+            self.assertEqual(len(plans), 11)
+            self.assertEqual([p.assignments for p in plans if key in dict(p.assignments).values()],
+                             [(('call0', key), ('call1', key))])
+            self.assertEqual(collection.report['operator_admission'], dict(
+                before=13, deferred=2, eligible=11, by_reason={'compute-io-direction': 2}))
+            self.assertTrue(collection.report['policy_complete'])
+            self.assertEqual(set(collection.operator_aliases), {p.id for p in plans})
+            self.assertEqual(list(collection.iter_operator_plans()), plans)
+            self.assertEqual(len(collection.report['operator_source_policy_omissions']), 2)
+            self.assertEqual((collection.directory / 'sealed-plans.json').read_bytes(), sealed)
 
     def test_operator_limit_cannot_publish_a_partial_pool(self):
         with tempfile.TemporaryDirectory() as root:

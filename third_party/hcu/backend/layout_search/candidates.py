@@ -28,11 +28,12 @@ from .candidate_intents import (PlanOccurrence, Outcome, VariantKey,
 from .budget import check_deadline, remaining
 from .recording import write_record
 from .heuristics import HEURISTIC_RULES, repeated_atomic_loops, single_matrix_wave_tiles
+from .operator_admission import deferred_singletons
 from .operator_dependencies import assignments_stream, changed_interfaces
 from .structural_search import ActionScope
 from .wave_layout import propose_wave_layouts
 
-CANDIDATE_POLICY = 'layout-static.v6'
+CANDIDATE_POLICY = 'layout-static.v7'
 
 
 def _snapshot_rules(active, late_pipeline, structural_mode):
@@ -64,6 +65,7 @@ class CandidateLimits:
     native_task_seconds: int = 120
     finalization_seconds: int = 30
     operator_plan_limit: int | None = None
+    reduce_dense_handoffs: bool = True
 
     def __post_init__(self):
         if not isinstance(self.topologies, tuple) or len(set(self.topologies)) != len(self.topologies):
@@ -74,6 +76,8 @@ class CandidateLimits:
                 raise ContractError(name + ' must be a positive integer')
         if self.operator_plan_limit is not None and (type(self.operator_plan_limit) is not int or self.operator_plan_limit < 1):
             raise ContractError('operator_plan_limit must be a positive integer')
+        if type(self.reduce_dense_handoffs) is not bool:
+            raise ContractError('reduce_dense_handoffs must be a boolean')
         if (not isinstance(self.heuristic_rules, tuple)
                 or any(rule not in HEURISTIC_RULES for rule in self.heuristic_rules)
                 or len(set(self.heuristic_rules)) != len(self.heuristic_rules)):
@@ -913,11 +917,19 @@ class CandidateCollection:
         if first_write:
             self.report['generated_operator_plans'] += 1
 
+    def _deferred_singletons(self, source, domain, baseline_id):
+        representatives = dict.fromkeys(self.canonical_plan_ids[p.id] for p in domain)
+        variants = (self.variants[key] for key in representatives if key is not None and key != baseline_id)
+        return deferred_singletons(variants, source.options.get('num_warps', 4),
+                                   self.recipe_aliases, self.typed_intents, self._budget,
+                                   reduce_dense_handoffs=self.limits.reduce_dense_handoffs)
+
     def iter_operator_plans(self):
         self.discover()
         self._seal_candidates()
         self.report.update(policy_complete=False, enumeration_exhausted=False,
-                           raw_operator_proposals=0, equivalent_operator_proposals=0)
+                           raw_operator_proposals=0, equivalent_operator_proposals=0,
+                           operator_source_policy_omissions=[])
         self.operator_aliases = {}
         calls = tuple(self.graph.calls)
         composed = {}
@@ -944,6 +956,8 @@ class CandidateCollection:
             kernel_plans = {key: value.plan for key, value in self.variants.items()}
             baseline_by_call = dict(zip((call.id for call in calls), baseline_ids))
             order = {call.id: i for i, call in enumerate(calls)}
+            deferred = {}
+            omitted = {}
             for pins in assignments_stream(self.graph, domains, catalogs, source_ids, self.interface_changes,
                                            self.typed_intents, self.canonical_plan_ids, self._budget):
                 self._budget()
@@ -952,6 +966,23 @@ class CandidateCollection:
                 raw = {name: plan.id for name, plan in pins}
                 sparse = tuple((name, self.canonical_plan_ids[raw[name]]) for name in sorted(raw, key=order.get)
                                if self.canonical_plan_ids[raw[name]] != baseline_by_call[name])
+                # Decide after canonicalization: a raw pair may be a single
+                # edit, and an omitted single can still serve a joint plan.
+                if len(sparse) == 1:
+                    (name, key), = sparse
+                    source_id = source_ids[name]
+                    if source_id not in deferred:
+                        deferred[source_id] = self._deferred_singletons(
+                            self.sources[name], domains[name], baseline_by_call[name])
+                    reason = deferred[source_id].get(key)
+                    if reason:
+                        if sparse in omitted:
+                            self.report['equivalent_operator_proposals'] += 1
+                        else:
+                            omitted[sparse] = reason
+                            self.report['operator_source_policy_omissions'].append(
+                                dict(call=name, kernel_plan_id=key, reason=reason))
+                        continue
                 changed_calls = tuple((raw[name], rep) for name, rep in sparse)
                 rule = Rule.COMPOSITION
                 # A proposed pair that canonicalizes to a single substitution
@@ -981,10 +1012,12 @@ class CandidateCollection:
 
             limit = self.limits.operator_plan_limit
             total = len(composed)
+            self.report['operator_admission'] = dict(before=total + len(omitted), eligible=total,
+                deferred=len(omitted), by_reason=dict(Counter(omitted.values())))
             limited = limit is not None and total > limit
             self.report['operator_candidate_budget'] = dict(limit=limit, eligible=total,
                 selected=1 if limited else total, omitted=total - 1 if limited else 0,
-                all_verified_plans_included=not limited)
+                all_verified_plans_included=not limited and not omitted)
             if total > 800:
                 causes = Counter()
                 for sparse in composed:

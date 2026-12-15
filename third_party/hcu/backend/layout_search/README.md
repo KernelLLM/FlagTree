@@ -1,6 +1,6 @@
 # HCU layout candidate construction
 
-The static policy is `layout-static.v6`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
+The static policy is `layout-static.v7`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
 See [HCU pass coverage and limits](layout-pass-coverage-cn.md) for the candidate suffix contracts.
 Use a fresh directory and consume the iterator to completion.
 
@@ -68,6 +68,28 @@ labels. They are always framework operations.
 5. Inspect `recipe-aliases.json`, `typed-occurrences.json`, `equivalent-plans/` and
    `operator-aliases.json` for provenance. Operator aliases contain sparse call and raw plan ID pairs.
    Unlisted calls use the original mapping. Final artifact equivalence remains a separate check.
+
+## Admission of single-call edits
+
+After sealing, native verification and equivalence merging, the operator iterator applies
+static admission to canonical single-call edits. The original mapping and actual multi-call
+edits remain eligible. The kernel iterator still exposes the verified domain.
+
+* For a single recipe family, defer `compute-io-direction`, retargeted `shared-atomic-interface`,
+  `split-m` at 16 waves or with LDS, `split-n` at 8 or more waves, and `balanced-mn` with LDS.
+  A projected dot supply inherits its input recipes, including independent aliases.
+* A wave-count ratio of at least eight in either direction can defer a combined LDS route only
+  when a unique verified, retained unprojected assignment exists in the same snapshot.
+  Preserve descriptor-only controls. Explicit projections include factory routes.
+* Group producer-consumer pairs by source, topology, snapshot, structural mode, complete
+  supply selection and encoding. When distinct edges exceed four times the total number of
+  producer and consumer ports, retain a deterministic minimum edge cover and independently
+  supported recipes. Set `CandidateLimits(reduce_dense_handoffs=False)` to disable this step.
+
+`operator_admission` counts distinct mappings before admission, deferred edits by reason,
+and eligible mappings. `operator_source_policy_omissions` identifies each deferred call
+and canonical kernel ID. The explicit budget applies to eligible mappings. Its
+`all_verified_plans_included` flag also reflects policy omissions.
 
 ## Completion and limits
 
