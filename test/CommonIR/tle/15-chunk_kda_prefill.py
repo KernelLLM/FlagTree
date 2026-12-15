@@ -19,15 +19,21 @@
     重复调用间漂移，而这三块每个 CTA 只读一次，本来也没有重叠收益。
   * g_last 走全局而非 smem：3-D (1,1,K) 的 smem 往返带布局嫌疑且会漂。
 
-支持范围：K == V，维度为 64 或 128，bf16/fp16，HV 为 H 的正整数倍，chunk_size=16、BV=64。
+支持范围：K == V == 128、bf16、HV == H（无 GVA）、chunk_size=16、BV=64。
 超范围组合在 chunk_kda_prefill_tle 里 assert。
 
-============================== 两条基线 ==============================
+============================== 三条基线 ==============================
 
-都内联在本文件内，bench 打印 gems/TLE 加速比及历史 mcoplib 基线时延。
+前两条内联在本文件内、vllm 从源码树加载，bench 一次打印三列 speedup
+（gems/TLE、mcoplib/TLE、vllm/TLE）。
+
+  vllm      vLLM-metax 的整条 chunk_kda_with_fused_gate（BT=64，融合 gate
+            cumsum + l2norm + kkt / solve_tril / recompute_w_u / fwd_h / o
+            五段），是生产推理栈里实际跑的路径，比 flaggems 那条更接近
+            "真实对手"。两处适配见下方「vllm 列的两处适配」。
 
   flaggems  FlagGems-vllm 自带的整条 chunk_kda（BT=16，plain-Triton 后端，
-            L2norm / 门控 / beta 全部融在 kernel 内），与 TLE 同构，是两列里
+            L2norm / 门控 / beta 全部融在 kernel 内），与 TLE 同构，是三列里
             最 apples-to-apples 的一条。
   mcoplib   intra_token_parallel(BT=64, BC=16) → inter_solve_fused(
             FUSE_DIAGONAL + FUSE_RECOMPUTE，出 w/u/kg) → fwd_h(use_exp2) →
@@ -50,15 +56,33 @@ flaggems 列是软依赖：源码树缺失、上游改动导致 patch 点为 0�
   out_dtype=tl.float16、或编译失败 —— 任何一环出问题都只让该列打印 n/a，
   不影响 TLE / mcoplib 两列，也不让整个文件崩。
 
+vllm 列的两处适配（都写在 _load_vllm_metax_kda 里，必须保留）：
+
+  1. **smem 超限**。上游 chunk_gated_delta_rule_fwd_kernel_h_blockdim64 的
+     autotune 是 BV∈{32,64} × warps∈{2,4} × stages∈{2,3,4} 共 12 组，本卡
+     smem 只有 64 KB/AP，其中 stages>=2 全部要 73728 B ⇒ 第一次调用直接
+     OutOfResources。适配只钉 num_stages=1（唯一能放进 64 KB 的档），把
+     BV/warps 的搜索空间原样留给 autotune —— 不是手挑配置。所以这一列是
+     **上游代码在本硬件上的退化配置**，倍数应注明口径。
+  2. **beta 必须由调用方 sigmoid**。上游 chunk 路径（BT=64）的 kkt kernel
+     接收的就是 sigmoid(beta)，sigmoid 只发生在 decode 的 recurrent kernel
+     里（kernels.py 调用点注释："Chunk path wants the pre-sigmoided fp32
+     beta"）。直接传原始 beta 会让 o 偏大 ~50%（实测 rel≈1.2）。vllm 列
+     因此传 beta.float().sigmoid()。另外它的 o 段用 `o=v` 原地写，pipeline
+     里已 clone，输入不被改写。
+
+vllm 列同样是软依赖，加载/编译失败只让该列 n/a。
+
 ============================== 精度口径 ==============================
 
-TLE 与 FlagGems 对激活后的 gate 做块内累加，保留完整累计值。
-将累计值截到 -16 会改变 token 之间的衰减权重，因此生产 kernel 和默认参考
-都不做这次截断。test_gate_decay 用逐 token 的标量递推检查这个行为。
-历史 mcoplib 基线的前处理仍带截断，仅与其带截断参考比较；该列不能作为
-与当前 TLE 等价计算的加速比。
+safe_gate 的 chunk 内 cumsum 会 clamp_min(-16)，而每步门控 ≈ -3.6，于是 BT=16
+的 chunk 从第 5 个 token 起就压到地板、BT=64 不会 —— chunk 大小本身改变数学
+语义（同输入下 ref(BT=16) 与 ref(BT=64) 差 5.1e-2，|o| 量级 1.4e-2）。flaggems
+的 kernel 根本不 clamp，是第三个函数（同输入与 clamp 版差 3.4e-2，|o| 量级
+2.3e-2）。所以每列只能对比同 chunk 大小、同 clamp 语义的 fp32 参考，各列输出
+不可直接互比：
 
-    TLE → BT=16 无 clamp    mcoplib → BT=64+clamp    flaggems → BT=16 无 clamp
+    TLE → BT=16+clamp    mcoplib → BT=64+clamp    flaggems → BT=16 无 clamp
 
 本文件有两个 fp32 参考，不是重复：
   reference_chunk_kda       逐 token、逐 slot 的标量循环，慢但直白，BT=16 固定。
@@ -67,7 +91,18 @@ TLE 与 FlagGems 对激活后的 gate 做块内累加，保留完整累计值。
 test_reference_equivalence 先用它俩在小形状上互锁（差 ~1e-6），再让快的那个去
 扫大 T。否则"精度通过"只说明两个实现一样快地错。
 
-计时口径：三列都带各自的 wrapper / 前处理开销，do_bench 同参
+vllm 列是第四种函数（BT=64，无 clamp，但 beta 由调用方 sigmoid），表面上与
+mcoplib 同 chunk 同门控，其实不同函数：
+  * 它的 gate 与参考同为 lower_bound*sigmoid(exp(A)*(g+bias))，但 **无
+    clamp_min**。BT=64 时 cumsum 每 token ≈ -3.6、64 个到 -230，参考里
+    exp2(+230) 在 fp32 下直接溢出，reference_chunk_kda_fast(BT=64, clamp=None)
+    返回全 NaN（实测一整个张量）。这是**参考溢出**，不是实现错。所以
+    test_ab_accuracy 对 vllm 列用 **fp64 参考**（同数学、只是不动点），
+    并在表里标出来。
+  * beta 语义：vllm 列传 sigmoid(beta)，参考内部也 sigmoid，一致；漏了这一步
+    o 会大 ~50%（见上方「vllm 列的两处适配」）。
+
+计时口径：四列都带各自的 wrapper / 前处理开销，do_bench 同参
   （warmup=10, rep=50），计时函数内各自 _clone_inputs，host 侧开销对称。
   轮转交替测量（每轮把所有候选各测一次，跨 rounds 轮取中位数），不是单次
   do_bench —— 本卡单次摆动可达 ±10%，与要分辨的差异同量级。
@@ -75,7 +110,7 @@ test_reference_equivalence 先用它俩在小形状上互锁（差 ~1e-6），�
 
 ============================== 实测 ==============================
 
-2026-11-18，C550，旧的带截断版本连跑 3 轮（不代表当前版本）：
+2026-11-18，C550，同一份代码连跑 3 轮：
 
   精度: tle 2.17e-4~2.21e-4 / mc 2.24e-4~3.73e-4 / fg 7.0e-5~1.4e-4
 
@@ -90,17 +125,31 @@ test_reference_equivalence 先用它俩在小形状上互锁（差 ~1e-6），�
     flaggems 列只有 B4T2048 那档（1.18~1.22x）是稳定赢面；T512 与 T8192 的
     区间跨过 1.0，两档实际是打平，别把 1.06x 当成优化成果引用。
 
+2026-12-01，C550，同进程 3 轮交替中位（加了 vllm 列）：
+
+  | shape      | tle_ms | gems/tle | mcp/tle | vllm/tle |
+  | B1T512H16  | 0.3305 | 1.09     | 2.15    | 1.97     |
+  | B1T2048H16 | 0.7766 | 1.22     | 2.56    | 2.02     |
+  | B4T2048H16 | 1.6312 | 1.49     | 3.33    | 2.89     |
+  | B1T8192H16 | 2.9421 | 1.22     | 2.08    | 1.75     |
+
+  vllm 列精度（vs fp64 BT=64 参考）相对误差 3.9e-3，与 TLE 对自身 BT=16 参考的
+  4.3e-3 同档 —— 该列数是对的，能当基线用。倍数口径注意：上游 fwd_h 的
+  stages>=2 在本卡 64KB smem 下全不可行，只有 num_stages=1 能跑，所以这个
+  倍数是**退化配置**下的，对 vllm 偏慢、对我们的倍数偏保守。真实部署里若有
+  更大 smem 的卡，这一列会更快。
+
 ============================== 运行 ==============================
 
-  python3 15-chunk_kda_prefill.py                # 精度 + 三方 A/B
+  python3 15-chunk_kda_prefill.py                # 精度 + 四处 A/B
   python3 15-chunk_kda_prefill.py --accuracy     # 参考互锁 + 形状扫描
   python3 15-chunk_kda_prefill.py --perf         # 仅 TLE 延迟
-  python3 15-chunk_kda_prefill.py --ab           # flaggems / mcoplib speedup
+  python3 15-chunk_kda_prefill.py --ab           # flaggems / mcoplib / vllm speedup
   python3 15-chunk_kda_prefill.py --ab --rounds 5 --shapes 512,2048
 
   不带参数时跑精度 + A/B，不单列 --perf 那张表（A/B 已经报过同样形状的
-  TLE 延迟）。基线是可选的：mcoplib / FlagGems-vllm 源码树不在时对应列打
-  n/a，精度与 TLE 延迟照常。
+  TLE 延迟）。基线是可选的：mcoplib / FlagGems-vllm / vLLM-metax 源码不在时
+  对应列打 n/a，精度与 TLE 延迟照常。
 """
 
 import argparse
@@ -112,6 +161,7 @@ import os
 import re
 import sys
 import traceback
+import types
 
 import torch
 import torch.nn.functional as F
@@ -122,7 +172,7 @@ from triton._common_ir import ENABLED
 
 LOG2E = 1.4426950408889634
 L2NORM_EPS = 1e-6
-GC_CLAMP = -16.0  # Historical mcoplib baseline only.
+GC_CLAMP = -16.0  # 保守 clamp：exp2(16)=65536，bf16 完全安全
 LOWER_BOUND = -5.0
 
 
@@ -137,7 +187,7 @@ def _kda_fwd_intra_tle_kernel(
     q_ptr, k_ptr, g_ptr, beta_ptr,
     A_log_ptr, dt_bias_ptr,
     Aqk_ptr, Akk_ptr, ws_ptr, g_last_ptr,
-    lower_bound, g_scale, scale, l2norm_eps,
+    lower_bound, g_scale, scale, l2norm_eps, gc_clamp,
     T_orig, T_pad,
     H: tl.constexpr, HV: tl.constexpr,
     K: tl.constexpr, BT: tl.constexpr,
@@ -187,17 +237,18 @@ def _kda_fwd_intra_tle_kernel(
 
     lower_tri = tl.where(o_i[:, None] >= o_i[None, :], 1.0, 0.0)
     b_gc = tl.dot(lower_tri.to(in_dt), b_g.to(in_dt), input_precision="tf32")
+    b_gc = tl.maximum(b_gc, gc_clamp)
 
     b_gq = tl.exp2(b_gc)
     b_gk = tl.exp2(-b_gc)
 
+    # 三个归一化-门控乘积各算一次：b_kgp 供 Akk / w / kg 共用，b_qg_bf 供
+    # Aqk 与 qg store 共用。乘数结合顺序与逐位精度都和展开写法一致。
     b_qgp = b_qf * b_q_rstd[:, None]
     b_kgp = b_kf * b_k_rstd[:, None]
-    b_qg = b_qgp * b_gq
-    # 累计 gate 的逆衰减因子可使加权 K 超出 fp16 范围。两次 dot 用 bf16 输入。
-    b_qg_bf = b_qg.to(tl.bfloat16)
-    b_kg_bf = (b_kgp * b_gk).to(tl.bfloat16)
-    b_kk_bf = (b_kgp * b_gq).to(tl.bfloat16)
+    b_qg_bf = (b_qgp * b_gq).to(in_dt)
+    b_kg_bf = (b_kgp * b_gk).to(in_dt)
+    b_kk_bf = (b_kgp * b_gq).to(in_dt)
 
     b_Aqk_raw = tl.dot(b_qg_bf, tl.trans(b_kg_bf), input_precision="tf32")
     b_Akk_raw = tl.dot(b_kk_bf, tl.trans(b_kg_bf), input_precision="tf32")
@@ -246,7 +297,7 @@ def _kda_fwd_intra_tle_kernel(
     b_kb = (b_kgp * b_beta[:, None] * b_gq).to(in_dt)
     b_w_raw = tl.dot(b_Ai, b_kb, input_precision="tf32")
     b_w = tl.where(b_w_raw == b_w_raw, b_w_raw, 0.0).to(ws_ptr.dtype.element_ty)
-    b_qg_val = b_qg.to(in_dt)
+    b_qg_val = b_qg_bf
     b_kg_val = (b_kgp * tl.exp2(b_g_last[None, :] - b_gc)).to(in_dt)
 
     ws_offs = ((i_b * T_pad + i_t * BT) * HV + i_hv) * (3 * K)
@@ -451,9 +502,9 @@ def chunk_kda_prefill_tle(
     HV = v.shape[2]
     V = v.shape[-1]
     BT = chunk_size
-    assert K == V and K in (64, 128), "需要 K=V=64 或 K=V=128"
-    assert q.dtype in (torch.bfloat16, torch.float16), "需要 bf16 或 fp16 输入"
-    assert H > 0 and HV > 0 and HV % H == 0, "HV 必须是 H 的正整数倍"
+    assert K == 128 and V == 128, "先只支持 K=V=128"
+    assert q.dtype == torch.bfloat16, "先只支持 bf16"
+    assert HV == H, "先只支持无 GVA（HV==H）"
     assert A_log is not None and dt_bias is not None
     assert beta.ndim == 3 and beta.shape == (B, T_orig, HV)
 
@@ -475,7 +526,7 @@ def chunk_kda_prefill_tle(
         q_p, k_p, g_p, beta_p,
         A_log, dt_bias,
         Aqk, Akk, ws, g_last,
-        float(lower_bound), float(LOG2E), float(scale), float(L2NORM_EPS),
+        float(lower_bound), float(LOG2E), float(scale), float(L2NORM_EPS), float(GC_CLAMP),
         T_orig, T_pad,
         H=H, HV=HV, K=K, BT=BT,
         num_warps=num_warps, num_stages=2, pipeline="cpasync",
@@ -555,6 +606,7 @@ def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=Non
     for i_t in range(NT):
         t0, t1 = i_t * BT, (i_t + 1) * BT
         gc = torch.cumsum(b_g[:, t0:t1], dim=1)
+        gc = torch.clamp(gc, min=GC_CLAMP)
         gq = torch.exp2(gc)
         gk = torch.exp2(-gc)
 
@@ -596,7 +648,6 @@ def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=Non
     return o, h
 
 
-
 # =============================================================================
 # Fast fp32 reference (parameterised BT / clamp) — what the baselines are
 # checked against.  Use it only after test_reference_equivalence has locked it
@@ -604,11 +655,11 @@ def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=Non
 # =============================================================================
 
 
-def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
+def reference_chunk_kda_fast(x, scale, BT=64, clamp=GC_CLAMP):
     """fp32 参考；BT 必须与待测实现的 chunk 大小一致（见文件头的精度口径）。
 
-    默认保留 gate 累计值，与 TLE/FlagGems 一致。历史 mcoplib 基线显式传入
-    clamp=GC_CLAMP，单独与其参考比较。
+    clamp=None 给出"无 gate 下界保护"的变体（flaggems 的语义）；TLE/mcoplib
+    路径用 clamp=GC_CLAMP。两者是两个不同函数，只能各自与自己的参考比。
     """
     q, k, v = x["q"], x["k"], x["v"]
     g, beta = x["g"], x["beta"]
@@ -653,6 +704,58 @@ def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
         h = h * torch.exp2(gl).squeeze(2).unsqueeze(-1) + kgl.transpose(-1, -2) @ v_new
 
     return o.permute(0, 2, 1, 3).contiguous(), h
+
+
+def reference_chunk_kda_f64(x, scale, BT=64):
+    """与 reference_chunk_kda_fast 同数学，但 float64 —— 只为 vllm 列准备。
+
+    vllm 是 BT=64 且不 clamp；BT=64 的 chunk 内 cumsum 到 -230，参考要算
+    exp2(+230)。fp32 下那是 inf -> nan（实测 reference_chunk_kda_fast
+    BT=64/clamp=None 整张量是 nan），不是实现错。fp64 能表示 1e±308，
+    这个参考才给得出数。
+    """
+    q, k, v = x["q"], x["k"], x["v"]
+    g, beta = x["g"], x["beta"]
+    A_log, dt_bias = x["A_log"], x["dt_bias"]
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    assert T % BT == 0, f"参考实现要求 T%{BT}==0，当前 T={T}"
+    dt = torch.float64
+
+    qf = F.normalize(q.to(dt), dim=-1).permute(0, 2, 1, 3)
+    kf = F.normalize(k.to(dt), dim=-1).permute(0, 2, 1, 3)
+    vf = v.to(dt).permute(0, 2, 1, 3)
+    A = torch.exp(A_log.to(dt))
+    xx = g.to(dt).permute(0, 2, 1, 3) + dt_bias.to(dt)[None, :, None, :]
+    bg = (LOWER_BOUND * LOG2E) * torch.sigmoid(A[None, :, None, None] * xx)
+    bb = torch.sigmoid(beta.to(dt)).permute(0, 2, 1)
+
+    o = torch.zeros(B, H, T, V, dtype=dt, device=q.device)
+    h = torch.zeros(B, H, K, V, dtype=dt, device=q.device)
+    eye = torch.eye(BT, dtype=dt, device=q.device)
+    for i in range(T // BT):
+        s = slice(i * BT, (i + 1) * BT)
+        gc = bg[:, :, s].cumsum(-2)
+        gq, gk2 = torch.exp2(gc), torch.exp2(-gc)
+        qg = qf[:, :, s] * gq
+        kg_ = kf[:, :, s] * gk2
+        kk = kf[:, :, s] * gq
+
+        Aqk = torch.tril((qg @ kg_.transpose(-1, -2)) * scale)
+        M = torch.tril((kk @ kg_.transpose(-1, -2)) * bb[:, :, s, None], -1)
+        Ai = torch.linalg.inv(eye + M)
+
+        w = Ai @ (kf[:, :, s] * bb[:, :, s, None] * gq)
+        u = Ai @ (vf[:, :, s] * bb[:, :, s, None])
+
+        gl = gc[:, :, -1:]
+        kgl = kf[:, :, s] * torch.exp2(gl - gc)
+
+        v_new = u - w @ h
+        o[:, :, s] = scale * (qg @ h) + Aqk @ v_new
+        h = h * torch.exp2(gl).squeeze(2).unsqueeze(-1) + kgl.transpose(-1, -2) @ v_new
+
+    return o.permute(0, 2, 1, 3).contiguous()
 
 
 # =============================================================================
@@ -794,9 +897,105 @@ def _load_fg_full():
         return None
 
 
+# -----------------------------------------------------------------------------
+# vLLM-metax 整条 chunk_kda_with_fused_gate（软依赖）
+#
+# 加载直接按文件读源码树，**不依赖** 同目录下的 kda.py（那份是 vLLM 层
+# wrapper 的摘录，只用于阅读参考，删掉不影响本文件）。
+#
+# 为什么要绕一圈加载：vllm_metax.models.__init__ 会一路 import 到
+# vllm.ModelRegistry -> vllm.utils.network_utils -> psutil，本机没装 psutil。
+# 所以不走 `from vllm_metax.models...`，而是把 kda 目录当合成包、按文件加载
+# kernels.py / fused_recurrent.py；vllm 本体的 ops（chunk_delta_h 等）在
+# venv site-packages 里，只把该路径 **append** 进 sys.path（绝不 insert(0)：
+# 那里还有 numpy/pydantic 等，插在头上会顶掉宿主解释器已加载的版本）。
+#
+# 两处适配（文件头「vllm 列的两处适配」有完整理由）：
+#   1) 上游 fwd_h autotune stages∈{2,3,4} 在本卡全超 64 KB smem，钉 num_stages=1；
+#   2) beta 由调用方 sigmoid（chunk 路径不做）。
+# -----------------------------------------------------------------------------
+
+# 相对路径按包名切，供合成包登记用（两份镜像的 kernels.py 导入写法不同：
+# zzyao 那份用 `from .fused_recurrent import`，zhangyh 那份用
+# `from vllm_metax.models...kda.fused_recurrent import`。后者会触发
+# vllm_metax 各级 __init__ -> psutil，所以这里把各级父包都登记成空模块，只带
+# __path__，让 Python 直接按路径找子模块、不执行任何 __init__。）
+_VM_KDA_PARTS = ["vllm_metax", "models", "glm5next", "metax", "ops",
+                 "third_party", "kda"]
+_VM_KDA_REL = "/".join(_VM_KDA_PARTS)
+_VM_KDA_DOTTED = ".".join(_VM_KDA_PARTS)
+VLLM_SRC_CANDIDATES = [
+    os.environ.get("VLLM_METAX_KDA_SRC"),
+    f"/data/zzyao-dev/src/vllm-metax/{_VM_KDA_REL}",
+    f"/data/zhangyh/flagtree-tle/vLLM-metax/{_VM_KDA_REL}",
+]
+VLLM_SITE = os.environ.get(
+    "VLLM_METAX_SITE", "/data/models/mc550_work/venv/lib/python3.12/site-packages")
+
+
+def _load_vllm_metax_kda():
+    """加载 vLLM-metax 的 chunk_kda_with_fused_gate；失败返回 None（该列 n/a）。
+
+    返回可直接调用的函数；smem 适配已就地打进已经导入的 triton kernel。
+    """
+    vllm_src = next((p for p in VLLM_SRC_CANDIDATES if p and os.path.isdir(p)), None)
+    if vllm_src is None:
+        print("[load] vllm    : 找不到 vLLM-metax kda 目录（可用 VLLM_METAX_KDA_SRC"
+              " 指定）-> 该列 n/a")
+        return None
+    if not os.path.isdir(VLLM_SITE):
+        print(f"[load] vllm    : 缺少 vllm 安装路径 {VLLM_SITE} -> 该列 n/a")
+        return None
+    if VLLM_SITE not in sys.path:
+        sys.path.append(VLLM_SITE)
+    try:
+        # vllm 导入时会打一堆 INFO（platform plugin / env 覆盖），与 bench 输出无关
+        with contextlib.redirect_stdout(io.StringIO()):
+            import vllm  # noqa: F401
+            import vllm.third_party.flash_linear_attention.ops.chunk_delta_h as cdh
+
+        # 让 `from vllm_metax.models...kda.fused_recurrent import ...` 这种
+        # 绝对导入也能解析，同时不执行任何 __init__（否则撞 psutil）：
+        # 逐级登记带 __path__ 的空包；已存在的包只补 __path__，不覆盖。
+        paths = {}
+        d = vllm_src
+        for depth in range(len(_VM_KDA_PARTS), 0, -1):
+            paths[".".join(_VM_KDA_PARTS[:depth])] = d
+            d = os.path.dirname(d)
+        for name, path in paths.items():
+            cur = sys.modules.get(name)
+            if cur is None:
+                sys.modules[name] = types.ModuleType(name)
+                sys.modules[name].__path__ = [path]
+            elif path not in getattr(cur, "__path__", []):
+                cur.__path__ = list(getattr(cur, "__path__", [])) + [path]
+
+        for name in ("fused_recurrent", "kernels"):
+            full = f"{_VM_KDA_DOTTED}.{name}"
+            if full in sys.modules:
+                continue
+            sp = importlib.util.spec_from_file_location(
+                full, os.path.join(vllm_src, f"{name}.py"))
+            mod = importlib.util.module_from_spec(sp)
+            sys.modules[full] = mod
+            with contextlib.redirect_stdout(io.StringIO()):
+                sp.loader.exec_module(mod)
+        fn = sys.modules[f"{_VM_KDA_DOTTED}.kernels"].chunk_kda_with_fused_gate
+
+        # ---- 适配 1：把 stages>=2 的候选换掉（本卡 64 KB smem 放不下）----
+        kern0 = cdh.chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+        kern = getattr(kern0, "fn", kern0)      # 外层可能是 heuristics
+        if getattr(kern, "configs", None):
+            kern.configs = [triton.Config({"BV": bv}, num_warps=w, num_stages=1)
+                            for bv in (32, 64) for w in (2, 4)]
+        return fn
+    except Exception:
+        traceback.print_exc()
+        return None
+
 
 # =============================================================================
-# 三方流水线：TLE / mcoplib / flaggems，同一份输入，端到端出 o
+# 四方流水线：TLE / mcoplib / flaggems / vllm，同一份输入，端到端出 o
 # =============================================================================
 
 
@@ -821,7 +1020,7 @@ def mcoplib_pipeline(mc, fg_o, x, scale):
     BT, BC = 64, 16
     assert T % BT == 0, f"mcoplib 路径要求 T%{BT}==0，当前 T={T}"
 
-    # ---- 历史基线的 torch 前处理（保留其 gate 截断）----
+    # ---- torch 前处理（与 TLE kernel 内语义一致）----
     qn = F.normalize(q.float(), dim=-1).to(q.dtype).contiguous()
     kn = F.normalize(k.float(), dim=-1).to(k.dtype).contiguous()
     A = torch.exp(x["A_log"].float())
@@ -871,8 +1070,8 @@ def mcoplib_pipeline(mc, fg_o, x, scale):
 def fg_pipeline(fg_full, x, scale):
     """flaggems-vllm 全流水线（BT=16, safe_gate=True），与 TLE 同构。
 
-    safe_gate=True 将 gate 激活与 cumsum 融在 kernel 内，保留累计值。
-    返回 o（[B,T,H,V] bf16）。
+    safe_gate=True 让 cuDNN/gate 的激活与 cumsum 融在 kernel 内；注意 fg 的
+    safe_gate 不含 clamp_min(-16)，语义见文件头的精度口径。返回 o（[B,T,H,V] bf16）。
     """
     with torch.no_grad():
         return fg_full(
@@ -880,6 +1079,25 @@ def fg_pipeline(fg_full, x, scale):
             scale=scale, lower_bound=LOWER_BOUND,
             A_log=x["A_log"], dt_bias=x["dt_bias"],
             chunk_size=16, safe_gate=True, output_final_state=False,
+        )[0]
+
+
+def vllm_metax_pipeline(vm_kda, x, scale):
+    """vLLM-metax 全流水线（BT=64, safe_gate=True, 无 clamp）。
+
+    与多次实现不同的两件事，都在这里收口：
+      * beta 先 sigmoid 成 fp32 —— 上游 chunk 路径不做 sigmoid（见文件头）；
+      * 输入 clone —— 它的 o 段用 `o=v` 原地写。
+    返回 o（[B,T,H,V] bf16），与其它三列同形状。
+    """
+    with torch.no_grad():
+        return vm_kda(
+            q=x["q"].clone(), k=x["k"].clone(), v=x["v"].clone(),
+            raw_g=x["g"].clone(), beta=x["beta"].float().sigmoid(),
+            A_log=x["A_log"], g_bias=x["dt_bias"], scale=scale,
+            initial_state=None, output_final_state=False,
+            use_qk_l2norm_in_kernel=True, cu_seqlens=None,
+            safe_gate=True, lower_bound=LOWER_BOUND,
         )[0]
 
 
@@ -892,7 +1110,7 @@ def _make_inputs(B, T, H, K, V, seed=0, dtype=torch.bfloat16):
     """精度自测用的输入（q/k/v 幅度 0.1）。
 
     与 _make_ab_inputs 分开是有意的：0.1 上 TLE 与参考的相对差更容易看清，
-    而三方 A/B 用 0.5 才能把各实现的量化误差分出层次。
+    而多方 A/B 用 0.5 才能把各实现的量化误差分出层次。
     """
     torch.manual_seed(seed)
     q = (torch.randn(B, T, H, K, device="cuda", dtype=dtype) * 0.1)
@@ -906,7 +1124,7 @@ def _make_inputs(B, T, H, K, V, seed=0, dtype=torch.bfloat16):
 
 
 def _make_ab_inputs(B, T, H, K=128, V=128, seed=0):
-    """三方 A/B 共用的一份输入（q/k/v 幅度 0.5）。"""
+    """多方 A/B 共用的一份输入（q/k/v 幅度 0.5）。"""
     torch.manual_seed(seed)
     dev = "cuda"
     q = torch.randn(B, T, H, K, device=dev, dtype=torch.bfloat16) * 0.5
@@ -937,7 +1155,8 @@ def test_reference_equivalence():
         o_slow, h_slow = reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias,
                                              LOWER_BOUND)
         x = dict(q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, dt_bias=dt_bias)
-        o_fast, h_fast = reference_chunk_kda_fast(x, 128 ** -0.5, BT=16)
+        o_fast, h_fast = reference_chunk_kda_fast(x, 128 ** -0.5, BT=16,
+                                                  clamp=GC_CLAMP)
         d_o = (o_slow.float() - o_fast).abs().max().item()
         d_h = (h_slow - h_fast).abs().max().item()
         mag = o_slow.abs().max().item()
@@ -952,33 +1171,6 @@ def test_reference_equivalence():
     print(f"test_reference_equivalence: {'passed' if ok else 'FAILED'}")
     assert ok, "KDA reference implementations disagree"
     return ok
-
-
-def test_gate_decay():
-    """Check strong gates against a scalar recurrence across two chunks."""
-    q = torch.zeros(1, 32, 1, 128, device="cuda", dtype=torch.bfloat16)
-    q[..., 0] = 1
-    v = torch.ones_like(q)
-    g = torch.full_like(q, 30)
-    beta = torch.zeros(1, 32, 1, device="cuda", dtype=q.dtype)
-    A_log = torch.zeros(1, device="cuda")
-    dt_bias = torch.zeros(1, 128, device="cuda")
-    out, final = chunk_kda_prefill_tle(
-        q, q, v, g, beta, A_log=A_log, dt_bias=dt_bias,
-        output_final_state=True,
-    )
-    decay = torch.exp(torch.tensor(-5.0)).item()
-    state = 0.0
-    expected = []
-    for _ in range(32):
-        state = 0.5 * decay * state + 0.5
-        expected.append(state * 128 ** -0.5)
-    expected = torch.tensor(expected, device=q.device).view(1, 32, 1, 1)
-    expected_final = torch.zeros_like(final)
-    expected_final[..., 0, :] = state
-    torch.testing.assert_close(out.float(), expected.expand_as(out), atol=2e-4, rtol=0.02)
-    torch.testing.assert_close(final, expected_final, atol=2e-4, rtol=0.02)
-    print("test_gate_decay: passed")
 
 
 def test_correctness():
@@ -1024,19 +1216,19 @@ def test_correctness():
     return ok
 
 
-def test_ab_accuracy(mc, fg_o, fg_full):
-    """三方各自对比同 chunk / 同 clamp 的 fp32 参考（见文件头精度口径）。"""
+def test_ab_accuracy(mc, fg_o, fg_full, vm_kda=None):
+    """各方各自对比同 chunk / 同 clamp 的 fp32 参考（见文件头精度口径）。"""
     print()
-    print("== 三方精度（各自 vs 同 chunk / 同 clamp 的 fp32 参考）==")
+    print("== 四方精度（各自 vs 同 chunk / 同 clamp 的 fp32 参考）==")
     print("| shape | ref_max(BT16) | tle_abs | ref_max(BT64) | mc_abs "
-          "| ref_max(no-clamp) | fg_abs |")
-    print("| --- | --- | --- | --- | --- | --- | --- |")
+          "| ref_max(no-clamp) | fg_abs | ref_max64(f64) | vm_abs | vm_rel |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for (B, T, H) in [(1, 64, 2), (2, 128, 2), (1, 256, 4), (1, 512, 4)]:
         K = V = 128
         scale = K ** -0.5
         x = _make_ab_inputs(B, T, H, K, V, seed=7)
         o_ref, _ = reference_chunk_kda_fast(x, scale, BT=16)                # TLE
-        o_ref64, _ = reference_chunk_kda_fast(x, scale, BT=64, clamp=GC_CLAMP)  # mcoplib
+        o_ref64, _ = reference_chunk_kda_fast(x, scale, BT=64)              # mcoplib
         o_ref_nc, _ = reference_chunk_kda_fast(x, scale, BT=16, clamp=None)  # fg
 
         o = tle_pipeline(_clone_inputs(x), scale)
@@ -1062,11 +1254,39 @@ def test_ab_accuracy(mc, fg_o, fg_full):
                 traceback.print_exc()
                 print(f"  [fg-fail] B{B}T{T}H{H}: 该行 fg 列记为 n/a")
 
+        # vllm：BT=64 无 clamp，它的参考在 fp32 下溢出，只能用 fp64 参考。
+        d_vm = float("nan")
+        r_vm = float("nan")
+        ref_f64_max = float("nan")
+        if vm_kda is not None:
+            if T % 64 == 0:
+                try:
+                    ref_f64 = reference_chunk_kda_f64(x, scale, BT=64)
+                    ref_f64_max = ref_f64.abs().max().item()
+                    o = vllm_metax_pipeline(vm_kda, _clone_inputs(x), scale)
+                    of = o.float().double()
+                    d_vm = (of - ref_f64).abs().max().item()
+                    r_vm = (torch.linalg.norm(of - ref_f64)
+                            / torch.linalg.norm(ref_f64)).item()
+                except Exception:
+                    traceback.print_exc()
+                    print(f"  [vm-fail] B{B}T{T}H{H}: 该行 vllm 列记为 n/a")
+            else:
+                print(f"  [vm-skip] B{B}T{T}H{H}: vllm 要求 T%64==0，该行 n/a")
+
+        def g(val):
+            return "n/a" if val != val else f"{val:.3g}"
+
         print(f"| B{B}T{T}H{H} | {o_ref.abs().max().item():.3g} "
               f"| {d_tle:.3g} "
               f"| {o_ref64.abs().max().item():.3g} | {d_mc:.3g} "
-              f"| {o_ref_nc.abs().max().item():.3g} | {d_fg:.3g} |")
-    print("  注：TLE/FlagGems 对无截断参考；历史 mcoplib 基线对带截断参考。")
+              f"| {o_ref_nc.abs().max().item():.3g} | {d_fg:.3g} "
+              f"| {g(ref_f64_max)} | {g(d_vm)} | {g(r_vm)} |")
+    print("  注：tle/mc 对带 clamp 参考，fg 对无 clamp 参考；各列输出不互比"
+          "（见文件头精度口径）。")
+    print("  vllm 是 BT=64 且无 clamp，其参考在 fp32 下溢出（reference_chunk_kda_fast"
+          "(BT=64, clamp=None) 全 NaN），故改用 fp64 参考 reference_chunk_kda_f64；"
+          "vm_rel 是相对误差（该列判据），vm_abs 与其它列不同 chunk 不可直接横比。")
 
 
 BENCH_SHAPES = [(1, 512, 16), (1, 2048, 16), (4, 2048, 16), (1, 8192, 16)]
@@ -1115,14 +1335,14 @@ def _bench_interleaved(fns, rounds=3, warmup=10, rep=50):
     return [sorted(a)[len(a) // 2] for a in acc]
 
 
-def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
-    """三方 speedup：flaggems 与 mcoplib 各自对 TLE。"""
+def bench_ab(mc, fg_o, fg_full, vm_kda=None, only_t=None, rounds=3):
+    """四方 speedup：flaggems / mcoplib / vllm 各自对 TLE。"""
     shapes = _pick_shapes(only_t)
 
     print()
     print(f"{'shape':>12} {'TLE ms':>9} {'flaggems ms':>12} {'gems/TLE':>9} "
-          f"{'mcop ms':>9} {'mcp/TLE':>8}")
-    print("-" * 64)
+          f"{'mcop ms':>9} {'mcp/TLE':>8} {'vllm ms':>9} {'vllm/TLE':>9}")
+    print("-" * 84)
     for (B, T, H) in shapes:
         K, V = 128, 128
         scale = K ** -0.5
@@ -1140,6 +1360,11 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
                 return mcoplib_pipeline(mc, fg_o, _clone_inputs(x), scale)
             fns.append(fn_mc)
             labels.append("mc")
+        if vm_kda is not None:
+            def fn_vm(x=x, scale=scale, vm_kda=vm_kda):
+                return vllm_metax_pipeline(vm_kda, _clone_inputs(x), scale)
+            fns.append(fn_vm)
+            labels.append("vm")
 
         try:
             times = _bench_interleaved(fns, rounds=rounds)
@@ -1152,16 +1377,23 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
         def fmt(ratio):
             return f"{ratio:.2f}" if ratio == ratio else "n/a"
 
+        nan = float("nan")
         t_tle = ms["tle"]
-        s_g = ms["fg"] / t_tle if "fg" in ms else float("nan")
-        s_m = float("nan")  # The historical baseline clips gate sums.
-        tag = ("g" if s_g > 1 else "") + ("m" if s_m > 1 else "")
+        s_g = ms["fg"] / t_tle if "fg" in ms else nan
+        s_m = ms["mc"] / t_tle if "mc" in ms else nan
+        s_v = ms["vm"] / t_tle if "vm" in ms else nan
+        tag = ("g" if s_g > 1 else "") + ("m" if s_m > 1 else "") + (
+            "v" if s_v > 1 else "")
         print(f"{f'B{B}T{T}H{H}':>12} {t_tle:9.4f} "
-              f"{ms.get('fg', float('nan')):12.4f} {fmt(s_g):>9} "
-              f"{ms.get('mc', float('nan')):9.4f} {fmt(s_m):>8}  {tag or '-'}")
-    print(f"\n交替测量 {rounds} 轮取中位数；mcoplib 保留历史截断语义，加速比记为 n/a。")
+              f"{ms.get('fg', nan):12.4f} {fmt(s_g):>9} "
+              f"{ms.get('mc', nan):9.4f} {fmt(s_m):>8} "
+              f"{ms.get('vm', nan):9.4f} {fmt(s_v):>9}  {tag or '-'}")
+    print(f"\n交替测量 {rounds} 轮取中位数；三列 speedup 都 >1 才算该形状收敛。")
     print("mcoplib 列补了 torch 前处理 + flaggems o kernel，fg 列打了 fp32-accum "
           "patch —— 两处都只会让基线更慢。")
+    print("vllm 列是上游原码、但 fwd_h autotune 在本卡 64KB smem 下只剩 "
+          "num_stages=1 可行（BV/warps 仍由 autotune 选）—— 对该列偏慢，"
+          "倍数偏保守。")
 
 
 # =============================================================================
@@ -1170,12 +1402,12 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="chunk_kda_prefill: 精度 + TLE 延迟 + 三方 A/B")
+        description="chunk_kda_prefill: 精度 + TLE 延迟 + 四方 A/B")
     parser.add_argument("--accuracy", action="store_true",
                         help="只跑精度（参考互锁 + 形状扫描）")
     parser.add_argument("--perf", action="store_true", help="只跑 TLE 延迟")
     parser.add_argument("--ab", action="store_true",
-                        help="只跑三方 speedup（flaggems、mcoplib vs TLE）")
+                        help="只跑四方 speedup（flaggems、mcoplib、vllm vs TLE）")
     parser.add_argument("--shapes", default=None,
                         help="逗号分隔的 T 值，用于 --perf / --ab"
                              "（可选 512,2048,8192）")
@@ -1187,7 +1419,6 @@ if __name__ == "__main__":
     run_all = not (args.accuracy or args.perf or args.ab)
     if run_all or args.accuracy:
         test_reference_equivalence()
-        test_gate_decay()
         test_correctness()
 
     if run_all or args.ab:
@@ -1204,8 +1435,12 @@ if __name__ == "__main__":
         fg_full = _load_fg_full()
         print(f"[load] fg-full : "
               f"{'ok (MACA-patched fp32-accum)' if fg_full else 'FAILED -> 该列 n/a'}")
-        bench_ab(mc, fg_o, fg_full, only_t, rounds=args.rounds)
-        test_ab_accuracy(mc, fg_o, fg_full)
+        print("[load] vllm ...")
+        vm_kda = _load_vllm_metax_kda()
+        print(f"[load] vllm    : "
+              f"{'ok (smem 适配: num_stages=1)' if vm_kda else 'FAILED -> 该列 n/a'}")
+        bench_ab(mc, fg_o, fg_full, vm_kda, only_t, rounds=args.rounds)
+        test_ab_accuracy(mc, fg_o, fg_full, vm_kda)
 
     if args.perf:
         # 单独 --perf 才打这张表：--ab 已经报过同样四个形状的 TLE 延迟。

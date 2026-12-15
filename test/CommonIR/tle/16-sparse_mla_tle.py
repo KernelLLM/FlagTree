@@ -82,11 +82,37 @@ BASELINE
     own sparse-MLA kernels need 4 source patches plus small-tile overrides to
     run on C550 and land 22-29x slower -- correctness cross-check only.
 
+    ``flash_mla`` was re-added on 2026-12-02 under its own name (``--impls
+    ...,flash_mla``), because it is the vendor C++/mctlass reference for
+    exactly this op on C550 (package: ``flash_mla`` 1.0.1+metax3.7.2.0torch2.8,
+    source ``FlashMLA`` with ``csrc/flash_kernel/xcore1000/
+    flash_fwd_sparse_mla_kernel_k64_64x16_8waves_xcore1000.h``,
+    m64n16/8 waves/2 stages, 64 KB smem).  It is a *ceiling*, not a
+    same-orchestration baseline -- see the three hard limits below.  On the GLM
+    DQK=576 shapes it runs 30.6 ms vs TLE 57.4 ms, i.e. TLE is 0.53x of it,
+    matching the STRUCTURAL CEILING note above.
+
+    flash_mla adapter (``resolve_impl('flash_mla')``) carries three verified
+    hard limits -- all discovered by running it on C550, not guessed:
+      * DQK must be 576.  Only ``flash_fwd_sparse_mla_hdimqk576_*.cu`` is
+        instantiated for xcore1000; DQK=512 dies with "illegal memory access"
+        (a missing template instantiation, not an smem wall).  DQK=512 cases
+        are reported as SKIP, never as a failure.
+      * Invalid ``indices`` entries must be NEGATIVE.  The kernel tests
+        ``indices_smem_ptr[..] < 0`` (csrc/flash_kernel/feature/mask.h); this
+        file's generators pad with SKV / large positives instead, so the
+        adapter rewrites every out-of-range entry to -1.  Unfixed, DSA s2/s3
+        measured rel error 1.4-1.7; fixed, 1.8e-3.
+      * flash_mla's ``lse`` is natural-log, this file's is log2.  Multiplied by
+        1/ln2 in the adapter (measured ratio exactly 0.693147 per entry) so the
+        lse column cannot silently read 30% low.
+
 RUN (from anywhere)
     python 16-sparse_mla_tle.py --list-cases
     python 16-sparse_mla_tle.py --suite dsa                      # s1-s4
     python 16-sparse_mla_tle.py --impls sparse_mla_tle,torch     # accuracy
     python 16-sparse_mla_tle.py --impls sparse_mla_tle,flag_gems --csv
+    python 16-sparse_mla_tle.py --impls sparse_mla_tle,flash_mla  # vendor ceiling
     python 16-sparse_mla_tle.py --case s1 --no-check             # latency only
 
 Each case runs in its own worker process (FlagGems autotuning stays isolated);
@@ -1524,6 +1550,52 @@ def _tuple(result):
     return result, None
 
 
+# -----------------------------------------------------------------------------
+# flash_mla (the MetaX FlashMLA wheel) — the sparse prefill baseline
+#
+# Loaded lazily so the file still runs when the wheel is absent.  Two hard
+# limits, both verified on C550 (2026-12-02):
+#   * DQK must be 576.  csrc/instantiations/xcore1000 ships only
+#     flash_fwd_sparse_mla_hdimqk576_*.cu; a 512-element call dies with
+#     "illegal memory access" (not an smem error -- a missing instantiation).
+#   * invalid entries in `indices` must be NEGATIVE.  The kernel masks a row
+#     with `indices_smem_ptr[..] < 0` (csrc/flash_kernel/feature/mask.h), so
+#     out-of-range positives are read as real cache rows and silently corrupt
+#     the result (DSA shapes measured rel error 1.4-1.7 before the fix, 1.8e-3
+#     after).  This file's own generators pad with SKV / large positives, so
+#     the adapter rewrites every out-of-range / negative entry to -1.
+# -----------------------------------------------------------------------------
+
+_FLASHMLA = None
+_FLASHMLA_ERR = None
+INV_LN2 = 1.4426950408889634   # natural-log -> log2, the file's lse convention
+
+
+def _load_flashmla():
+    """Return the flash_mla module or raise with a one-line reason."""
+    global _FLASHMLA, _FLASHMLA_ERR
+    if _FLASHMLA is not None:
+        return _FLASHMLA
+    if _FLASHMLA_ERR is not None:
+        raise UnsupportedCase(_FLASHMLA_ERR)
+    try:
+        import flash_mla
+    except Exception as exc:
+        _FLASHMLA_ERR = f"flash_mla wheel unavailable: {type(exc).__name__}: {exc}"
+        raise UnsupportedCase(_FLASHMLA_ERR) from exc
+    if not hasattr(flash_mla, "flash_mla_sparse_fwd"):
+        _FLASHMLA_ERR = "flash_mla wheel has no flash_mla_sparse_fwd"
+        raise UnsupportedCase(_FLASHMLA_ERR)
+    _FLASHMLA = flash_mla
+    return _FLASHMLA
+
+
+def _flashmla_indices(indices, s_kv):
+    """Rewrite invalid (out-of-range / negative) ids to -1, flash_mla's convention."""
+    bad = (indices < 0) | (indices >= s_kv)
+    return torch.where(bad, torch.full_like(indices, -1), indices).contiguous()
+
+
 class UnsupportedCase(ValueError):
     """Known provider interface restriction, not a failed execution."""
 
@@ -1574,6 +1646,37 @@ def resolve_impl(name, case):
                                    **({"is_causal": False} if case.get("causal") is False else {})),
             f"{Path(__file__).name} (TLE, shipped, in-file)",
         )
+
+    if name == "flash_mla":
+        flash_mla = _load_flashmla()
+        if case["DQK"] != 576:
+            raise UnsupportedCase(
+                f"flash_mla sparse prefill is only instantiated for DQK=576 on "
+                f"xcore1000 (this case: DQK={case['DQK']})")
+        if case["B"] != 1 or case["HKV"] != 1:
+            raise UnsupportedCase("requires B=1, HKV=1")
+        q, kv, idx = case["q"], case["kv"], case["indices"]
+        sm, s_kv = case["sm_scale"], kv.shape[1]
+        # flash_mla takes the B/HKV axes squeezed out of q/kv and B out of idx.
+        q1, kv1 = q[0].contiguous(), kv[0].contiguous()
+        idx1 = _flashmla_indices(idx, s_kv)[0]
+        # A shape is "all valid" only if no row needed a -1 rewrite, which lets
+        # the kernel skip the per-row mask; it is a pure speed flag.
+        all_valid = bool((idx1 >= 0).all())
+        av = torch.full((q1.shape[0], 1), all_valid, dtype=torch.bool, device=q.device)
+
+        def run_flashmla():
+            out, _max, lse = flash_mla.flash_mla_sparse_fwd(
+                q1, kv1, idx1, sm_scale=sm, d_v=512, indices_all_valid_per_q=av)
+            # flash_mla's lse is natural-log; this file's convention is log2
+            # (ref_sparse_mla_fwd / glm_reference).  Measured exactly 1/ln2 on
+            # DSA s2 (ratio 0.693147 for every entry), so convert here rather
+            # than let a 30%-off lse read as a correctness result.
+            return out.unsqueeze(0), (lse.unsqueeze(0) * INV_LN2)
+
+        return run_flashmla, (
+            f"flash_mla {getattr(flash_mla, '__version__', '?')} "
+            f"sparse_prefill_fwd (xcore1000 C++/mctlass, DQK=576, indices->-1)")
 
     raise ValueError(f"unknown impl: {name}")
 
@@ -1639,7 +1742,7 @@ def device_meta(device):
 def run_isolated(args, names, cases):
     """Keep each shape's Gems autotuning independent and capture noisy imports."""
     columns = ("case", "SQ", "SKV", "H", "K", "tle_ms", "gems_ms",
-               "speedup_gems_over_tle")
+               "speedup_gems_over_tle", "fmla_ms", "speedup_fmla_over_tle")
     print(f"timer=do_bench; gems_config={args.gems_config}; warmup={args.warmup_ms}ms rep={args.rep_ms}ms; isolated per case", flush=True)
     print("  ".join(columns), flush=True)
     combined = {"meta": {"timing": "triton.testing.do_bench", "isolated": True,
@@ -1684,10 +1787,12 @@ def run_isolated(args, names, cases):
                 data = entry["impls"].get(impl, {})
                 return data.get("median_ms") or float("nan")
             tle, gems = timing("sparse_mla_tle"), timing("flag_gems")
+            fmla = timing("flash_mla")
             c = cases[name]
             row = dict(case=name, SQ=c["SQ"], SKV=c["SKV"], H=c["H"], K=c["topk"],
                        tle_ms=tle, gems_ms=gems,
-                       speedup_gems_over_tle=gems/tle)
+                       speedup_gems_over_tle=gems/tle,
+                       fmla_ms=fmla, speedup_fmla_over_tle=fmla/tle)
             print("  ".join(f"{row[k]:.6f}" if isinstance(row[k], float) else str(row[k])
                              for k in columns), flush=True)
             for impl, data in entry["impls"].items():
@@ -1714,7 +1819,7 @@ def main():
     ap.add_argument("--case", default="all",
                     help="comma-separated case names (s1-s4, glm_up00..12); "
                          "'all' runs every case in --suite")
-    ap.add_argument("--impls", default="sparse_mla_tle,flag_gems")
+    ap.add_argument("--impls", default="sparse_mla_tle,flag_gems,flash_mla")
     ap.add_argument("--csv", nargs="?", const=str(Path(__file__).resolve().parent / "results/compare.csv"))
     ap.add_argument("--gems-config", choices=("stock", "c550"), default="stock")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -1811,12 +1916,24 @@ def main():
                     tok in str(exc)
                     for tok in ("OutOfResources", "out of resource", "out of shared memory")
                 )
-                if resource_limited:
+                # flash_mla has no instantiation for some shapes and dies with an
+                # async "illegal memory access" (AcceleratorError) rather than a
+                # compile-time error; that is the same "baseline cannot run here"
+                # category, not a TLE failure -- and it would otherwise poison the
+                # rest of the worker, so keep it out of the FAILED path too.
+                unsupported_arch = impl_name == "flash_mla" and any(
+                    tok in str(exc)
+                    for tok in ("illegal memory access", "AcceleratorError",
+                                "out of memory", "CUDA error")
+                )
+                if resource_limited or unsupported_arch:
                     entry["impls"][impl_name] = {
                         "status": "SKIP", "skip_reason": str(exc), "median_ms": None,
                         "correct": None,
                     }
-                    print(f"[{name}] {impl_name}: SKIP (resource: {str(exc)[:120]})")
+                    print(f"[{name}] {impl_name}: SKIP "
+                          f"({'resource' if resource_limited else 'unsupported'}: "
+                          f"{str(exc)[:120]})")
                 else:
                     entry["impls"][impl_name] = {"error": f"{type(exc).__name__}: {exc}"}
                     print(f"[{name}] {impl_name:>12}: FAILED {type(exc).__name__}: {exc}")
@@ -1835,6 +1952,11 @@ def main():
             row["gems_over_tle_speedup"] = gems_ms / tle_ms
             print(f"[{name}] sparse_mla_tle vs flag_gems: speedup(gems/tle)="
                   f"{gems_ms/tle_ms:.3f}x  ({100.0*gems_ms/tle_ms:.1f}% of gems)")
+        fmla_ms = entry["impls"].get("flash_mla", {}).get("median_ms")
+        if tle_ms and fmla_ms:
+            entry["impls"]["sparse_mla_tle"]["fmla_over_tle_speedup"] = fmla_ms / tle_ms
+            print(f"[{name}] sparse_mla_tle vs flash_mla: speedup(fmla/tle)="
+                  f"{fmla_ms/tle_ms:.3f}x  ({100.0*fmla_ms/tle_ms:.1f}% of flash_mla)")
 
         result["cases"][name] = entry
 
