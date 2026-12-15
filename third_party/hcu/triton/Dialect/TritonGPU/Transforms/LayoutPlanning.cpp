@@ -1,4 +1,5 @@
 #include "triton/Dialect/TritonGPU/Transforms/LayoutPlanning.h"
+#include "TritonHCUGPUTransforms/LDSBypass.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Analysis/Utility.h"
@@ -512,6 +513,26 @@ bool isGlobalDataPort(Operation *op, Value value, StringRef direction) {
   if (auto store = dyn_cast<triton::hcugpu::BufferStoreOp>(op))
     return direction == "operand" && value == store.getValue();
   return false;
+}
+
+// The scheduler can also see descriptor reads. Only ordinary global loads
+// have a coupled pointer/mask/result relation in the candidate planner.
+HCU::LDSBypassPath candidateBypassPath(Operation *dot, Value operand) {
+  if (!isa<DotOp>(dot) || !dot->getParentOfType<scf::ForOp>())
+    return {};
+  auto path = HCU::inferLDSBypass(dot, operand);
+  if (path.empty())
+    return {};
+  auto [load, encoding] = path.back();
+  Value result = load->getResult(0);
+  if (load->getBlock() != dot->getBlock() ||
+      !isGlobalDataPort(load, result, "result"))
+    return {};
+  auto original = cast<RankedTensorType>(result.getType());
+  if (original.getEncoding() == encoding ||
+      !HCU::isCoalescedBypass(original, encoding))
+    return {};
+  return path;
 }
 
 bool changesAxes(Operation *op) {
@@ -1492,31 +1513,42 @@ bool isAddressExtremaReduction(triton::ReduceOp reduce) {
   return isIntegerExtremaReduction(reduce) && isTensorIndexProducer(reduce->getResult(0));
 }
 
-// Distinguish a tied alternate orientation from the official partition
-// retained for coordination with non-default supply/consumer layouts.
-bool tiedMmaHeuristics(RankedTensorType type, AMDMfmaEncodingAttr current,
-                       AMDMfmaEncodingAttr original) {
-  if (type.getRank() != 2 || current.getWarpsPerCTA().size() != 2 ||
-      original.getWarpsPerCTA().size() != 2) return false;
-  SmallVector<int64_t> granule{current.getInstrShape()[0], current.getInstrShape()[1]};
-  if (!current.getTilesPerWarp().empty())
-    for (unsigned axis = 0; axis < 2; ++axis) granule[axis] *= current.getTilesPerWarp()[axis];
-  int64_t rows = llvm::divideCeil(type.getDimSize(0), granule[0]);
-  int64_t cols = llvm::divideCeil(type.getDimSize(1), granule[1]);
-  // Even a numerical aspect tie must not revive unnecessary column warps.
-  // When the instruction already covers N, duplicate work along M instead.
-  if (original.getWarpsPerCTA()[1] > cols && current.getWarpsPerCTA()[1] <= cols)
-    return false;
-  auto score = [&](AMDMfmaEncodingAttr mma) {
-    auto warps = mma.getWarpsPerCTA();
-    int64_t useful = std::min<int64_t>(rows, warps[0]) * std::min<int64_t>(cols, warps[1]);
-    int64_t m = llvm::divideCeil(rows, int64_t(warps[0])) * granule[0];
-    int64_t n = llvm::divideCeil(cols, int64_t(warps[1])) * granule[1];
-    return std::make_tuple(useful, std::max(m, n), std::min(m, n));
-  };
-  auto [a, longA, shortA] = score(current);
-  auto [b, longB, shortB] = score(original);
-  return a == b && longA * shortB == longB * shortA;
+// The official MMA is the baseline. Also consider the partition that covers
+// the most instruction tiles, then minimizes the aspect ratio of each wave's
+// work. Prefer M on an exact tie, as in the former gfx936 MMA heuristic.
+AMDMfmaEncodingAttr balancedMmaPartition(RankedTensorType type,
+                                         AMDMfmaEncodingAttr mma) {
+  auto warps = mma.getWarpsPerCTA();
+  if (type.getRank() != 2 || warps.size() != 2)
+    return {};
+  auto tiles = mma.getTilesPerWarp();
+  int64_t tileM = mma.getInstrShape()[0] * (tiles.empty() ? 1 : tiles[0]);
+  int64_t tileN = mma.getInstrShape()[1] * (tiles.empty() ? 1 : tiles[1]);
+  int64_t rows = llvm::divideCeil(type.getDimSize(0), tileM);
+  int64_t cols = llvm::divideCeil(type.getDimSize(1), tileN);
+  unsigned waves = warps[0] * warps[1];
+  unsigned bestM = 1;
+  int64_t bestUseful = -1, bestLong = 1, bestShort = 1;
+  for (unsigned wm = 1; wm <= waves; wm *= 2) {
+    unsigned wn = waves / wm;
+    int64_t useful = std::min<int64_t>(rows, wm) * std::min<int64_t>(cols, wn);
+    int64_t m = llvm::divideCeil(rows, wm) * tileM;
+    int64_t n = llvm::divideCeil(cols, wn) * tileN;
+    auto [shortSide, longSide] = std::minmax(m, n);
+    if (useful > bestUseful ||
+        (useful == bestUseful && longSide * bestShort <= bestLong * shortSide)) {
+      bestM = wm;
+      bestUseful = useful;
+      bestLong = longSide;
+      bestShort = shortSide;
+    }
+  }
+  if (bestM == warps[0])
+    return {};
+  return AMDMfmaEncodingAttr::get(
+      type.getContext(), mma.getVersion(), {bestM, waves / bestM},
+      mma.getInstrShape(), mma.getIsTransposed(), mma.getCTALayout(), tiles,
+      mma.getElementBitWidth(), mma.getMmacLayout());
 }
 
 // Follow only shape/axis-preserving pointwise transfers. A matrix consumer
@@ -2594,7 +2626,15 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
             port["terminal_canonical"] = encodingText(canonical);
             port["terminal_canonical_physical"] = physicalMapping(type, canonical);
           }
+          AMDMfmaEncodingAttr balanced;
           if (auto mma = dyn_cast<AMDMfmaEncodingAttr>(type.getEncoding())) {
+            if (discover && direction == "result" && isa<DotOp>(op)) {
+              balanced = balancedMmaPartition(type, mma);
+              if (balanced) {
+                auto partition = balanced.getWarpsPerCTA();
+                port["balanced_warps_per_cta"] = Array{int64_t(partition[0]), int64_t(partition[1])};
+              }
+            }
             Array geometry, instruction, tiles;
             for (unsigned x : mma.getWarpsPerCTA()) geometry.push_back(static_cast<int64_t>(x));
             for (unsigned x : mma.getInstrShape()) instruction.push_back(static_cast<int64_t>(x));
@@ -2602,11 +2642,22 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
             port["matrix_geometry"] = Object{{"warps_per_cta", std::move(geometry)},
                 {"instruction_shape", std::move(instruction)}, {"tiles_per_warp", std::move(tiles)}};
           }
-          if (auto operand = dyn_cast<DotOperandEncodingAttr>(type.getEncoding()))
+          if (auto operand = dyn_cast<DotOperandEncodingAttr>(type.getEncoding())) {
             port["instruction_operand"] = Object{
                 {"parent_encoding", encodingText(operand.getParent())},
                 {"operand_index", static_cast<int64_t>(operand.getOpIdx())},
                 {"k_width", static_cast<int64_t>(operand.getKWidth())}};
+            // Production discovery also needs these facts without catalog seeds.
+            if (discover && direction == "operand" && entry.index() < 2) {
+              auto path = candidateBypassPath(op, value);
+              Array requests;
+              for (auto [step, target] : llvm::reverse(path))
+                requests.push_back(Object{{"operation", ids.lookup(step)},
+                                          {"encoding", encodingText(target)}});
+              if (!requests.empty())
+                port["lds_bypass"] = std::move(requests);
+            }
+          }
           CandidateSet set{maxCandidates};
           bool indexSource = kind == "soft-memory" && direction == "result" &&
               (element.isInteger(32) || element.isInteger(64)) &&
@@ -2659,10 +2710,8 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
               addMmaLoadAlternatives(set, type, current, op, numWarps);
               if (auto reduce = pointwiseReductionUser(value))
                 addReductionAlternatives(set, type, reduce, numWarps);
-              if (auto original = op->getAttrOfType<AMDMfmaEncodingAttr>("hcu.layout.original_mma"))
-                set.add(original, tiedMmaHeuristics(type, current, original)
-                                      ? "mma-original-heuristic-tie"
-                                      : "mma-original-partition", type.getRank());
+              if (balanced)
+                set.add(balanced, "mma-balanced-partition", type.getRank());
             } else if (indexSource && type.getRank() == 1) {
               // A tensor index can inherit a data consumer's warp split.
               // Keep ONE native contiguous index-load heuristic as a common

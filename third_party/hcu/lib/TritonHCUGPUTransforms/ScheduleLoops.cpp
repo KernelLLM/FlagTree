@@ -1,3 +1,4 @@
+#include "TritonHCUGPUTransforms/LDSBypass.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
@@ -133,203 +134,31 @@ mlir::ChainedDotSchedule::checkPreconditions(scf::ForOp forOp, int numStages,
 }
 
 namespace {
-/// Returns true if for a given global load with loadType, loading instead with
-/// targetLLAttr maintains at least the same level of coalescing/vectorization
-/// with same amount of load ops.
-static bool isCoalesced(RankedTensorType loadType,
-                        ttg::LinearEncodingAttr targetLLAttr) {
-  // Expect a BlockedEncoding on the load.
-  auto *ctx = loadType.getContext();
-  auto loadEnc = loadType.getEncoding();
-  auto blockedEnc = dyn_cast_or_null<ttg::BlockedEncodingAttr>(loadEnc);
-  auto shape = loadType.getShape();
-  if (!blockedEnc)
-    return false;
-
-  // Contiguous (fastest) dimension as defined by the blocked encoding.
-  const unsigned contigDim = blockedEnc.getOrder()[0];
-  const unsigned originalContigPerThread =
-      blockedEnc.getSizePerThread()[contigDim];
-
-  // This is the correct way to compute vectorization instead of using
-  // getContigPerThread. However, currently global load vectorizer doesn't
-  // support vectorization that require in thread permutation (NOTE: local_load
-  // op lowering does support this!) such as: #ttg.linear<{register = [[0, 2],
-  // [0, 1]], ...}>, so we don't use largest vectorization here as well. This
-  // should be updated once vectorization in load op lowering is fixed..
-  //
-  // auto ctaLayout = ttg::getCTALayout(loadType.getEncoding());
-  // // Dummy shared layout that emulates global memory so we can use
-  // // largestVectorisation utility.
-  // auto sharedEncoding = ttg::SwizzledSharedEncodingAttr::get(
-  //     ctx, 1, 1, 1, blockedEnc.getOrder(), ctaLayout);
-  // auto sharedLL = triton::gpu::toLinearLayout(shape, sharedEncoding);
-  // auto invertedLL = ll.invertAndCompose(sharedLL).flattenOuts();
-
-  // auto [contigPerThreadLL, permutation] =
-  //     largestVectorisation(ctx, invertedLL, bitwidth, std::nullopt);
-
-  const unsigned targetContigPerThread =
-      targetLLAttr.getContigPerThread()[contigDim];
-  const unsigned targetContigPerWarp =
-      targetLLAttr.getContigPerWarp()[contigDim];
-  const unsigned originalContigPerWarp =
-      targetLLAttr.getContigPerWarp()[contigDim];
-  auto targetLL = targetLLAttr.toLinearLayout(shape);
-
-  // 1) Require that the linear layout provides at least as much per-thread and
-  // per-warp contiguity as the original load encoding.
-  if (targetContigPerThread < originalContigPerThread ||
-      targetContigPerWarp < originalContigPerWarp)
-    return false;
-
-  // 2) Check that there is no broadcasting along the warp dimension.
-  // Broadcasting would force multiple warps to share the same elements,
-  // resulting in additional global_load instructions compared to a blocked
-  // layout.
-  auto kWarp = StringAttr::get(ctx, "warp");
-
-  auto basesIt = targetLL.getBases().find(kWarp);
-  if (basesIt == targetLL.getBases().end())
-    return false;
-
-  const auto &bases = basesIt->second;
-  for (const auto &basis : bases) {
-    const bool allZero = std::all_of(basis.begin(), basis.end(),
-                                     [](int64_t v) { return v == 0; });
-    if (allZero)
-      return false;
-  }
-
-  return true;
-}
-
-/// Determine if it is safe to bypass LDS for dot operands.
-/// Normally, dot operation operands are consumed in the dot MFMA layout,
-/// which is not coalesced. To better utilize global memory bandwidth,
-/// operands are usually loaded in a coalesced "blocked" layout and then
-/// rearranged through LDS.
-///
-/// However, certain optimizations allow dot operands to be preshuffled in
-/// global memory. In that case, the operands can be loaded efficiently
-/// (in a coalesced way) and consumed directly by the dot operation.
-/// When preshuffling is used, a sequence of transpose and reshape ops
-/// must be applied to the operand.
-///
-/// To verify that preshuffling was done correctly and the final layout
-/// remains coalesced, we start from the dot MFMA layout and apply the
-/// inverse of each transpose/reshape op (while ignoring convert_layout
-/// ops) until we reach the load. We then inspect the resulting layout
-/// to decide if it is coalesced enough to load directly, without needing
-/// any further rearrangement.
-static Attribute inferBypassEncoding(Operation *load, Operation *use) {
-  if (!load || !use)
-    return nullptr;
-
-  // Only applies to dot-like ops (scaled/regular) that conform to this
-  // interface.
-  if (!isa<tt::DotOpInterface>(use))
-    return nullptr;
-
-  // Find operands of 'use' that are in the forward slice of 'load'.
-  SetVector<Operation *> fwdSlice;
-  mlir::getForwardSlice(load, &fwdSlice);
-
-  SmallVector<Operation *> defs;
-  defs.reserve(use->getNumOperands());
-  for (Value opnd : use->getOperands()) {
-    if (Operation *def = opnd.getDefiningOp()) {
-      if (fwdSlice.contains(def))
-        defs.push_back(def);
-    }
-  }
-
-  // Expect that 'load' op matches with a single operand for dot op.
-  if (defs.size() != 1)
-    return nullptr;
-
-  Operation *def = defs.front();
-  if (!def)
-    return nullptr;
-
-  // Thread encodings from 'def' back to 'load', skipping explicit converts.
-  Attribute resultEnc =
-      cast<RankedTensorType>(def->getResult(0).getType()).getEncoding();
-  if (!resultEnc)
-    return nullptr;
-
-  Attribute srcEnc = nullptr;
-  Operation *cur = def;
-
-  while (cur && cur != load) {
-    // Do not bypass the supply of another consumer or a planned allocation.
-    if (load->hasAttr("hcu.layout.frozen") && !cur->hasOneUse())
-      return nullptr;
-    if (!isa<triton::ReshapeOp, triton::TransposeOpInterface,
-             ttg::ConvertLayoutOp>(cur)) {
-      return nullptr;
-    }
-    // Skip explicit layout converts.
-    if (auto cvt = dyn_cast<ttg::ConvertLayoutOp>(cur)) {
-      cur = cvt.getSrc().getDefiningOp();
-      continue;
-    }
-
-    // Infer the source encoding that would produce 'resultEnc' from 'cur' op.
-    srcEnc = inferSrcEncoding(cur, resultEnc);
-    if (!srcEnc)
-      return nullptr;
-
-    resultEnc = srcEnc;
-    assert(cur->getNumOperands() == 1);
-
-    Value in = cur->getOperand(0);
-    cur = in.getDefiningOp();
-  }
-
-  // Must land exactly on the original load.
-  if (cur != load || !srcEnc)
-    return nullptr;
-
-  return srcEnc;
-}
-
 static Operation *bypassLDS(Operation *load, Operation *use) {
-  if (!load || !use)
+  if (!load || !isa_and_nonnull<tt::DotOpInterface>(use))
     return nullptr;
   bool frozen = load->hasAttr("hcu.layout.frozen");
-  if (frozen && (!isa<tt::LoadOp>(load) || !load->hasOneUse()))
-    return nullptr;
-  Attribute srcEnc = inferBypassEncoding(load, use);
-  if (!srcEnc)
+  auto loadType = dyn_cast<RankedTensorType>(load->getResult(0).getType());
+  if (!loadType || (frozen && !isa<tt::LoadOp>(load)))
     return nullptr;
 
-  // For a selected plan reuse only the scheduling decision. The original
-  // profitability test compares a proposed *new* load with a Blocked one.
-  // Here no load, pointer, mask or consumer may be re-encoded.
-  auto loadType = cast<RankedTensorType>(load->getResult(0).getType());
-  if (frozen) {
-    if (srcEnc != loadType.getEncoding() ||
-        !isa<ttg::DistributedEncodingTrait>(srcEnc))
-      return nullptr;
+  for (Value operand : use->getOperands()) {
+    auto path = tt::HCU::inferLDSBypass(use, operand);
+    if (path.empty() || path.back().first != load)
+      continue;
+    Attribute encoding = path.back().second;
+    if (encoding != loadType.getEncoding()) {
+      // A different read, including its pointer and mask, must be selected
+      // as a separate complete plan before any of its ports are frozen.
+      if (frozen || !tt::HCU::isCoalescedBypass(loadType, encoding))
+        return nullptr;
+      load = convertDistributedOpEncoding(encoding, load);
+    }
     load->setAttr(AttrBypassLDS, BoolAttr::get(load->getContext(), true));
     return load;
   }
-
-  // Check coalescing under the inferred linear encoding.
-  auto distTrait = dyn_cast<ttg::DistributedEncodingTrait>(srcEnc);
-  if (!distTrait)
-    return nullptr;
-
-  auto srcLL = ttg::toLinearEncoding(distTrait, loadType.getShape());
-  if (!isCoalesced(loadType, srcLL))
-    return nullptr;
-
-  // Finally, rewrite the load to use the inferred (better) encoding.
-  auto newOp = convertDistributedOpEncoding(srcEnc, load);
-  newOp->setAttr(AttrBypassLDS, BoolAttr::get(newOp->getContext(), true));
-  return newOp;
-};
+  return nullptr;
+}
 
 namespace SingleDotSchedule {
 using namespace mlir::SingleDotSchedule;

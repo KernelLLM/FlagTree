@@ -1,6 +1,6 @@
 # HCU layout candidate construction
 
-The static policy is `layout-static.v5`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
+The static policy is `layout-static.v6`. Set `TRITON_HCU_LAYOUT_SEARCH=1` before importing Triton.
 See [HCU pass coverage and limits](layout-pass-coverage-cn.md) for the candidate suffix contracts.
 Use a fresh directory and consume the iterator to completion.
 
@@ -37,9 +37,12 @@ labels. They are always framework operations.
 
 ## Construction and evidence
 
-1. The candidate path normally plans immediately after the first MMA rewrite and before
-   the second RemoveLayoutConversions. Each topology and structural input has its own
-   immutable graph. The production coordinator never discovers another pool on a lowered graph.
+1. TTIR planning uses the official pass order and parameters through the first MMA
+   rewrite. Canonicalization then creates the snapshot before the second
+   RemoveLayoutConversions. The matrix rule can request a balanced wave partition
+   and infer a coalesced read through reshape and transpose from a dot operand. Each topology and
+   structural input has its own immutable graph. The production coordinator never
+   discovers another pool on a lowered graph.
    Already encoded TTGIR follows its input contract without repeating the pipeline.
 2. The worker builds the natural closure, proposes heuristic requests and performs bounded
    incremental expansion. A reachable MFMA parent can supply a loop field, reduction or
@@ -56,6 +59,8 @@ labels. They are always framework operations.
    may reuse a planned allocation in a ring buffer or read a fragment directly from a
    transient pipeline tile. Verification checks allocation origins,
    execution roles and the original typed loop fields, allowing appended pipeline state.
+   Constrained allocations are checked in final TTGIR before scoring and again
+   during LLVM lowering.
 4. `operator_dependencies.assignments_stream` emits sparse substitutions in schedule order. It retains
    call positions, streams, bindings, rejected template slots and the exact storage view of each
    producer and consumer. Canonical substitutions are deduplicated before full mappings are built.

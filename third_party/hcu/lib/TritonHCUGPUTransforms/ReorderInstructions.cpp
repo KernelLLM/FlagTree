@@ -118,10 +118,6 @@ static bool isCrossLoopBoundary(mlir::Operation *opInsideLoop,
 static void sinkDotConversion(triton::FuncOp funcOp) {
   DenseMap<Operation *, Operation *> opToMove;
   funcOp.walk([&](ttg::ConvertLayoutOp op) {
-    // Keep a deliberate loop-invariant hoist. The rest of instruction
-    // scheduling (including all same-block moves) is still applicable.
-    if (op->removeAttr("hcu.layout.hoisted"))
-      return;
     Attribute encoding = op.getType().getEncoding();
     if (!isa_and_nonnull<ttg::DotOperandEncodingAttr>(encoding))
       return;

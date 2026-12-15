@@ -19,7 +19,7 @@ llvm::Expected<std::string> exportHcuKernelArguments(ModuleOp module);
 // Read-only structural catalog. Candidate encodings still require whole-op
 // constraint solving and materialization; this function does not pick a winner.
 // maxCandidates=0 selects the constrained anchor catalog: natural encodings,
-// two reduction granularities, one original MMA-heuristic tie / reduction
+// two reduction granularities, a balanced MMA partition / reduction
 // alternative, and proven integer-address-load coalescing. No factor sweep or
 // disconnected rank-only injection. Positive caps retain the legacy diagnostic API.
 llvm::Expected<std::string> analyzeHcuLayoutModule(ModuleOp module, unsigned maxCandidates = 64,

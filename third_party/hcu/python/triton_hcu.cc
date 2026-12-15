@@ -117,9 +117,6 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_4("add_accelerate_matmul",
                             mlir::createTritonHCUGPUAccelerateMatmul,
                             const std::string, int, int, int);
-  ADD_PASS_OPTION_WRAPPER_5("add_accelerate_matmul_candidates",
-                            mlir::createTritonHCUGPUAccelerateMatmul,
-                            const std::string, int, int, int, bool);
   ADD_PASS_WRAPPER_0("add_optimize_epilogue",
                      mlir::createTritonHCUGPUOptimizeEpilogue);
   ADD_PASS_OPTION_WRAPPER_1(

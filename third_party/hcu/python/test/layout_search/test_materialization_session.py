@@ -172,10 +172,11 @@ class MaterializationSessionTests(unittest.TestCase):
                 self.assertEqual(reads, [{'op1'}, {'op2'}] if write else [{'op1', 'op2'}])
                 self.assertNotIn('__hcu_layout_provenance_probe', m.str())
 
-    def test_scheduling_keeps_frozen_load_and_loop_invariant_dot_conversion(self):
+    def test_scheduling_keeps_frozen_load_and_can_sink_hoisted_conversion(self):
         # Apply just the scheduling passes. The left read is either
         # fragment-ready or needs a real adaptation. The right fragment
-        # is loop-invariant and should only be hoisted once.
+        # is loop-invariant, so Hoist can move it out and Reorder can
+        # shorten its lifetime again once the single use is known.
         src = '''
         #b = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 8], warpsPerCTA = [2, 2], order = [1, 0]}>
         #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 2], instrShape = [16, 16, 4], isTransposed = true}>
@@ -208,6 +209,10 @@ class MaterializationSessionTests(unittest.TestCase):
                 before = json.loads(self.hcu.layout.facts(m))
                 pm = self.ir.pass_manager(self.context)
                 passes.add_hoist_layout_conversions(pm)
+                pm.run(m, 'layout-hoist')
+                self.assertEqual(m.str().split('scf.for')[0].count('ttg.convert_layout'), 1)
+                self.assertNotIn('hcu.layout.hoisted', m.str())
+                pm = self.ir.pass_manager(self.context)
                 passes.add_schedule_loops(pm, 3)
                 passes.add_reorder_instructions(pm)
                 pm.run(m, 'layout-scheduling')
@@ -218,7 +223,8 @@ class MaterializationSessionTests(unittest.TestCase):
                 self.assertEqual(load_layout(before), load_layout(after))
                 text = m.str()
                 self.assertEqual('hcug.bypass_lds_load' in text, encoding == '#a')
-                self.assertEqual(text.split('scf.for')[0].count('ttg.convert_layout'), 1)
+                self.assertNotIn('ttg.convert_layout', text.split('scf.for')[0])
+                self.assertEqual(text.split('scf.for')[1].count('ttg.convert_layout'), 2)
                 self.assertNotIn('hcu.layout.hoisted', text)
 
         plain = self.parse(src.replace('SOURCE', '#b').replace('HOIST', '').replace('{hcu.layout.frozen}', ''))
@@ -227,6 +233,104 @@ class MaterializationSessionTests(unittest.TestCase):
         passes.add_reorder_instructions(pm)
         pm.run(plain, 'ordinary-reorder')
         self.assertNotIn('ttg.convert_layout', plain.str().split('scf.for')[0])
+
+    def test_prepacked_dot_has_a_verified_bypass_and_the_original_read(self):
+        from triton.backends.hcu.layout_search.candidate_discovery import discover_closure
+        from triton.backends.hcu.layout_search.candidate_space import LocalCandidateSpace
+        from triton.backends.hcu.layout_search.compiler import KernelCompiler
+
+        source = '''
+        module {
+          tt.func public @packed(%x: !tt.ptr<f16> {tt.divisibility = 8 : i32}, %y: !tt.ptr<f32>) {
+            %zero = arith.constant 0 : i32
+            %one = arith.constant 1 : i32
+            %eight = arith.constant 8 : i32
+            %stride = arith.constant 1024 : i32
+            %limit = arith.constant dense<1016> : tensor<1024xi32>
+            %other = arith.constant dense<0.0> : tensor<1024xf16>
+            %init = arith.constant dense<0.0> : tensor<32x16xf32>
+            %idx = tt.make_range {start = 0 : i32, end = 1024 : i32} : tensor<1024xi32>
+            %mask = arith.cmpi slt, %idx, %limit : tensor<1024xi32>
+            %out = scf.for %iv = %zero to %eight step %one iter_args(%acc = %init) -> (tensor<32x16xf32>) : i32 {
+              %offset = arith.muli %iv, %stride : i32
+              %ptr = tt.addptr %x, %offset : !tt.ptr<f16>, i32
+              %base = tt.splat %ptr : !tt.ptr<f16> -> tensor<1024x!tt.ptr<f16>>
+              %p = tt.addptr %base, %idx : tensor<1024x!tt.ptr<f16>>, tensor<1024xi32>
+              %v = tt.load %p, %mask, %other : tensor<1024x!tt.ptr<f16>>
+              %view = tt.reshape %v : tensor<1024xf16> -> tensor<2x2x4x16x4xf16>
+              %tr = tt.trans %view {order = array<i32: 0, 3, 1, 2, 4>} : tensor<2x2x4x16x4xf16> -> tensor<2x16x2x4x4xf16>
+              %a = tt.reshape %tr : tensor<2x16x2x4x4xf16> -> tensor<32x32xf16>
+              %b = arith.constant dense<1.0> : tensor<32x16xf16>
+              %dot = tt.dot %a, %b, %acc : tensor<32x32xf16> * tensor<32x16xf16> -> tensor<32x16xf32>
+              scf.yield %dot : tensor<32x16xf32>
+            }
+            %outidx = tt.make_range {start = 0 : i32, end = 512 : i32} : tensor<512xi32>
+            %flat = tt.reshape %out : tensor<32x16xf32> -> tensor<512xf32>
+            %base_y = tt.splat %y : !tt.ptr<f32> -> tensor<512x!tt.ptr<f32>>
+            %py = tt.addptr %base_y, %outidx : tensor<512x!tt.ptr<f32>>, tensor<512xi32>
+            tt.store %py, %flat : tensor<512x!tt.ptr<f32>>
+            tt.return
+          }
+        }
+        '''
+
+        def discover(text):
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root) / 'packed.ttir'
+                path.write_text(text)
+                compiler = KernelCompiler(path, dict(num_warps=2, num_stages=3, matrix_instr_nonkdim=16),
+                                          candidate_mode=True, heuristic_facts=True)
+            catalog = copy.deepcopy(compiler.catalog)
+            catalog['candidate_stage'] = dict(source=compiler.source_identity, snapshot='early', topology=2,
+                                              representation='identity')
+            closure, memo, _ = discover_closure(catalog, compiler.infer, 200000, rules=('matrix',))
+            space = LocalCandidateSpace(catalog, closure, memo)
+            dot, = [op for op in catalog['operations'] if op['name'] == 'tt.dot']
+            return compiler, space, dot
+
+        compiler, space, _ = discover(source)
+        bypass, = [p for p in space.heuristic_proposals if p.reason == 'matrix-lds-bypass']
+        read, _, _, target = bypass.roots[0]
+        self.assertEqual(space.graph.operations[read]['name'], 'tt.load')
+        self.assertNotEqual(space.graph.port(read, 'result', 0)['encoding'], target)
+
+        # Scheduling an unfrozen copy must infer the same read independently.
+        ordinary = self.hcu.layout.clone(compiler.planning)
+        ordinary.context = compiler.context
+        pm = self.ir.pass_manager(compiler.context)
+        self.hcu.passes.ttgpuir.add_schedule_loops(pm, 3)
+        pm.run(ordinary, 'ordinary-lds-bypass')
+        facts = json.loads(self.hcu.layout.facts(ordinary))
+        ordinary_read, = [op for op in facts['operations'] if op['name'] == 'tt.load']
+        self.assertEqual(ordinary_read['results'][0]['encoding'], target)
+        self.assertIn('hcug.bypass_lds_load', ordinary.str())
+
+        plan = space._derive(bypass)
+        load = next(op for op in plan['operations'] if op['id'] == read)
+        self.assertEqual(load['operands'], [target] * 3)
+        self.assertEqual(load['results'], [target])
+        self.assertIn(plan, (s for s, _ in space.iter_specifications()))
+        before = compiler.prepare_selected_ir(space.baseline)
+        after = compiler.prepare_selected_ir(plan)
+        self.assertTrue(after['certificate']['passed'])
+        self.assertIn('ttg.local_load ', before['final_ir'])
+        self.assertNotIn('ttg.local_load ', after['final_ir'])
+        self.assertNotIn('ttg.local_alloc ', after['final_ir'])
+
+        # Four contiguous elements per thread still match. Moving a lane
+        # bit above a register bit breaks the original wave's 256-wide run.
+        scattered = source.replace('0, 3, 1, 2, 4', '0, 3, 2, 1, 4').replace('2x16x2x4x4', '2x16x4x2x4')
+        _, _, dot = discover(scattered)
+        self.assertNotIn('lds_bypass', dot['operands'][0])
+
+        # On a square tile the official split replicates A between waves.
+        # Preserve that baseline and also offer the balanced tie-break.
+        square = source.replace('32x16xf', '32x32xf').replace('512', '1024')
+        _, space, dot = discover(square)
+        self.assertEqual(dot['results'][0]['matrix_geometry']['warps_per_cta'], [1, 2])
+        self.assertNotIn('lds_bypass', dot['operands'][0])
+        balanced, = [p for p in space.heuristic_proposals if p.reason == 'matrix-balanced-parent']
+        self.assertIn('warpsPerCTA = [2, 1]', balanced.roots[0][3])
 
     def test_blocked_and_linear_representations_share_exact_full_physical_ir(self):
         module, catalog, _ = self.fixture()

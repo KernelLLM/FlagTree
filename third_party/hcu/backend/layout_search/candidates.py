@@ -32,7 +32,7 @@ from .operator_dependencies import assignments_stream, changed_interfaces
 from .structural_search import ActionScope
 from .wave_layout import propose_wave_layouts
 
-CANDIDATE_POLICY = 'layout-static.v5'
+CANDIDATE_POLICY = 'layout-static.v6'
 
 
 def _snapshot_rules(active, late_pipeline, structural_mode):

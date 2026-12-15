@@ -818,6 +818,12 @@ def _matrix_suppliers(graph, dot, *, joint):
     """Match the physical fragment only across edges that preserve coordinates."""
     for role in ('mma-lhs', 'mma-rhs'):
         for operand_key, operand in role_ports(dot, role):
+            # Pin the read and the intervening views together. The native
+            # memory relation also binds the pointer, mask and fallback value.
+            if path := operand.get('lds_bypass'):
+                roots = tuple((step['operation'], 'result', 0, step['encoding']) for step in path)
+                yield Proposal(roots, 'matrix', 'matrix-lds-bypass', (dot['id'],), True,
+                               witness=(roots[0][:3], operand_key))
             contract = operand.get('instruction_operand')
             if not contract or not operand.get('physical') or len(operand['shape']) != 2:
                 continue
@@ -880,7 +886,13 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
     spans = tuple(m * t for m, t in zip(geometry['instruction_shape'], geometry['tiles_per_warp']))
     useful = [axis for axis, extent in enumerate(port['shape']) if extent > 1]
     lineage = set(op.get('lineage_ids', ()))
-    for placement in _wave_moves(waves, port['shape'], spans, useful) if not late else ():
+    placements = {}
+    if not late:
+        if balanced := port.get('balanced_warps_per_cta'):
+            placements[tuple(balanced)] = 'matrix-balanced-parent'
+        for moved in _wave_moves(waves, port['shape'], spans, useful):
+            placements.setdefault(moved, 'matrix-parent')
+    for placement, reason in placements.items():
         roots = [(*key, _change_fields(port['encoding'], warpsPerCTA=placement))]
         for other in graph.operations.values():
             if other is op or not lineage.intersection(other.get('lineage_ids', ())):
@@ -889,9 +901,9 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
             if p and p.get('matrix_geometry') and p['matrix_geometry']['warps_per_cta'] == list(waves):
                 roots.append((*peer, _change_fields(p['encoding'], warpsPerCTA=placement)))
         if all(root[3] for root in roots):
-            yield Proposal(tuple(roots), 'matrix', 'matrix-parent', witness=tuple(sorted(lineage)))
+            yield Proposal(tuple(roots), 'matrix', reason, witness=tuple(sorted(lineage)))
             if terminals and not repartition:
-                yield Proposal(tuple(roots), 'matrix', 'matrix-parent-fixed-endpoints', isolate=True,
+                yield Proposal(tuple(roots), 'matrix', reason + '-fixed-endpoints', isolate=True,
                                witness=tuple(sorted(lineage)))
     for role in ('mma-lhs', 'mma-rhs') if late else ():
         for _, operand in role_ports(op, role):

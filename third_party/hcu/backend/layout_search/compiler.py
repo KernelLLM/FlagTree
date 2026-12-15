@@ -47,20 +47,10 @@ def check_search_scope(text):
         raise UnsupportedScope('Explicit or distributed layout requires the official specialization')
 
 
-def planning_point():
-    # Keep the conversion edges used by the matrix/SCF and collective
-    # frontiers. Alternate cuts are only for isolated diagnostic runs.
-    cut = os.environ.get("HCU_LAYOUT_PLANNING_POINT", "mma")
-    if cut not in ("mma", "before-mls", "hoist"):
-        raise ValueError("Unknown HCU layout planning point")
-    return cut
-
-
 def pipeline_identity():
-    """Bind process-local sessions and persistent artifacts to one cut."""
+    """Bind compiler sessions and cached artifacts to the HCU lowering settings."""
     from triton import knobs
-    return {'policy': 'hcu-single-region.v3',
-            'cut': planning_point(),
+    return {'policy': 'hcu-single-region.v5',
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
                 'use_block_pingpong', 'use_in_thread_transpose', 'use_async_copy',
@@ -347,7 +337,7 @@ class KernelCompiler:
         self.source = Path(source_ttir).resolve()
         self.source_identity = _file_identity(self.source)
         if not original_pipeline:
-            self.backend.layout_cut(self.options)
+            self.backend.validate_layout_search_options(self.options)
             check_search_scope(self.source.read_text())
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):
