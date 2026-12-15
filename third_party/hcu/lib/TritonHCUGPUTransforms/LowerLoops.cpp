@@ -1,5 +1,6 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "Utility.h"
+#include "hcu/lib/TritonHCUGPUToLLVM/Utility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
@@ -8,6 +9,7 @@
 #include "llvm/Support/Debug.h"
 #include <variant>
 
+#undef DEBUG_TYPE
 #define DEBUG_TYPE "tritonhcugpu-pipeline-lower-loops"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
@@ -59,6 +61,8 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
       builder, loc, loadOp.getPtr(), viewLoad, loadOp.getMask(),
       loadOp.getOther(), loadOp.getCache(), loadOp.getEvict(),
       loadOp.getIsVolatile(), contiguity);
+  if (loadOp->hasAttr("hcu.layout.frozen"))
+    copyOp->setAttr("hcu.layout.frozen", builder.getUnitAttr());
   auto commitOp =
       ttg::AsyncCommitGroupOp::create(builder, loc, copyOp->getResult(0));
   ttg::AsyncWaitOp waitOp =
@@ -66,6 +70,8 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
 
   auto maybeSharedLoad = tt::replaceUsesWithLocalLoad(
       builder, loadOp->getResult(0), viewLoad, waitOp);
+  if (maybeSharedLoad && loadOp->hasAttr("hcu.layout.frozen"))
+    maybeSharedLoad->setAttr(tt::HCU::AttrPipelineRead, builder.getUnitAttr());
 
   return {copyOp, commitOp, waitOp, maybeSharedLoad};
 }
@@ -97,6 +103,8 @@ StreamCopyChainOps createStreamCopy(tt::LoadOp loadOp, Value alloc,
   auto storeOp = ttg::LocalStoreOp::create(builder, loc, newLoadOp, viewLoad);
   auto maybeLocalLoad =
       tt::replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad);
+  if (maybeLocalLoad && loadOp->hasAttr("hcu.layout.frozen"))
+    maybeLocalLoad->setAttr(tt::HCU::AttrPipelineRead, builder.getUnitAttr());
 
   return {newLoadOp, viewLoad, storeOp, maybeLocalLoad};
 }
@@ -295,6 +303,17 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
     if (paddedEnc)
       vecSize = std::min(vecSize, paddedEnc.getMinInterval());
 
+    if (loadOp->hasAttr("hcu.layout.frozen")) {
+      // The generic path may subsequently redistribute a load. A frozen
+      // load must already have a legal gfx936 direct-to-LDS transaction.
+      unsigned width = axisInfoAnalysis.getContiguity(loadOp.getPtr());
+      if (auto mask = loadOp.getMask())
+        width = std::min<unsigned>(width, axisInfoAnalysis.getMaskAlignment(mask));
+      IRRewriter rewriter(loadOp.getContext());
+      if (width * elemBitWidth != 32 || width > vecSize ||
+          !LLVM::HCU::canCoalesceWriteIntoSharedMemory(rewriter, regToSharedLayout, 64, width))
+        return false;
+    }
     if (fitToValidDirectToLdsVecSize(vecSize, elemBitWidth, targetInfo) == 0)
       return false;
   }
@@ -350,6 +369,19 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
     Value alloc = triton::createAlloc(forOp, ty, loadOp->getLoc(),
                                       info.sharedEncoding, numBuffers);
     assert(alloc && "Failed to create alloc for the async load.");
+    // replaceUsesWithLocalLoad can subsume a planned allocation into this
+    // ring buffer. Preserve its origin on the new allocation, not the global
+    // read (which must continue to be audited as a separate memory access).
+    if (loadOp->hasAttr("hcu.layout.frozen")) {
+      for (Operation *user : loadOp->getUsers()) {
+        auto planned = dyn_cast<ttg::LocalAllocOp>(user);
+        if (!planned || planned.getType().getEncoding() != info.sharedEncoding)
+          continue;
+        auto loc = dyn_cast<NameLoc>(planned.getLoc());
+        if (loc && loc.getName().getValue().starts_with("hcu.layout.origin.supply"))
+          alloc.getDefiningOp()->setLoc(loc);
+      }
+    }
     auto arch = getHCUArch(loadOp->getParentOfType<ModuleOp>());
     triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
 

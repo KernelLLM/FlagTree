@@ -321,7 +321,18 @@ def handle_flagcx(*args, **kwargs):
 
 
 def get_package_data(backends):
+    root = Path("cost_model")
+    files = []
+    config = root / "configs/ttgir-ranking-v1.json"
+    if config.is_file():
+        calibration = json.loads(config.read_text())["prediction"]["calibration_root"]
+        files.append(str(config.relative_to(root)))
+        for directory in ("src/cost_model_ttgir", "data/prepared/reference", calibration):
+            for path in sorted((root / directory).rglob("*")):
+                if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
+                    files.append(str(path.relative_to(root)))
     return {
+        "triton.backends.hcu.layout_search._model": files,
         "triton._C": ["libflagcx.so"],
         "triton.backends.hcu": ["lib/libflagcx_device.bc", "lib/metadata.json"],
         "triton.experimental.tle.language": ["include/*.h"],

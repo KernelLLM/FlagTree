@@ -1,3 +1,4 @@
+#include "TritonHCUGPUTransforms/LayoutCapabilities.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/AsyncUtility.h"
@@ -37,6 +38,8 @@ struct CoalesceAsyncCopyWrites
 
   LogicalResult matchAndRewrite(ttg::AsyncCopyGlobalToLocalOp copyOp,
                                 PatternRewriter &rewriter) const override {
+    if (copyOp->hasAttr("hcu.layout.frozen"))
+      return rewriter.notifyMatchFailure(copyOp, "source ownership is frozen");
     auto src = copyOp.getSrc();
     auto dst = copyOp.getResult();
     Value mask = copyOp.getMask();
@@ -269,3 +272,57 @@ public:
 };
 
 } // namespace mlir
+
+bool mlir::triton::HCU::checkFrozenAsyncCopies(ModuleOp module) {
+  using BufferCopy = triton::hcugpu::BufferLoadToLocalOp;
+  using AsyncCopy = triton::gpu::AsyncCopyGlobalToLocalOp;
+  SmallVector<Operation *> copies;
+  module.walk([&](Operation *op) {
+    if (isa<BufferCopy, AsyncCopy>(op))
+      copies.push_back(op);
+  });
+  if (copies.empty())
+    return true;
+
+  TargetInfo target("gfx936");
+  ModuleAxisInfoAnalysis axis(module);
+  IRRewriter rewriter(module.getContext());
+  // Use precisely the vectorization inputs consumed by LoadStoreOpToLLVM,
+  // including the final mask, explicit hint and padded interval.
+  auto legal = [&](RankedTensorType source, ttg::MemDescType dest, Value mask,
+                   unsigned vec, unsigned hint) {
+    if (mask)
+      vec = std::min<unsigned>(vec, axis.getMaskAlignment(mask));
+    vec = std::max(vec, hint);
+    auto encoding = dest.getEncoding();
+    auto padded = dyn_cast<ttg::PaddedSharedEncodingAttr>(encoding);
+    if (padded)
+      vec = std::min<unsigned>(vec, padded.getMinInterval());
+    if (!target.supportsDirectToLdsLoadBitWidth(vec * dest.getElementTypeBitWidth()))
+      return false;
+    auto shared = padded ? padded.getLinearComponent() : ttg::toLinearLayout(dest);
+    auto map = ttg::toLinearLayout(source).invertAndCompose(shared);
+    auto swizzle = dyn_cast<ttg::SwizzledSharedEncodingAttr>(encoding);
+    if (swizzle && swizzle.getMaxPhase() != 1)
+      return LLVM::HCU::doesSwizzleInsideWarp(rewriter, map, 64);
+    return LLVM::HCU::canCoalesceWriteIntoSharedMemory(rewriter, map, 64, vec);
+  };
+  for (Operation *op : copies) {
+    if (auto copy = dyn_cast<AsyncCopy>(op)) {
+      if (!legal(cast<RankedTensorType>(copy.getSrc().getType()),
+                 copy.getResult().getType(), copy.getMask(),
+                 LLVM::HCU::getVectorSize(copy.getSrc(), axis), copy.getContiguity()))
+        return false;
+    } else {
+      auto buffer = cast<BufferCopy>(op);
+      Value ptr = buffer.getPtr(), offsets = buffer.getOffsets();
+      if (!axis.getAxisInfo(ptr))
+        return false;
+      auto source = cast<RankedTensorType>(LLVM::HCU::getPointerTypeWithShape(ptr, offsets));
+      if (!legal(source, buffer.getDest().getType(), buffer.getMask(),
+                 LLVM::HCU::getVectorSize(ptr, offsets, axis), buffer.getContiguity()))
+        return false;
+    }
+  }
+  return true;
+}

@@ -1,5 +1,8 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
+#include "triton/Analysis/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 
 #define DEBUG_TYPE "tritonhcugpu-pipeline-expand-loops"
@@ -14,6 +17,43 @@ namespace mlir {
 #include "TritonHCUGPUTransforms/Passes.h.inc"
 
 namespace {
+// A staged load already paid for its LDS tile. Read the requested fragment
+// from that same view instead of letting RDD write the tile out a second
+// time. Only the transient intermediate changes type. Keep the read in place
+// with its original token and location, including in peeled iterations.
+void foldStagedDotReads(ModuleOp module) {
+  SmallVector<ttg::LocalLoadOp> reads;
+  module.walk([&](ttg::LocalLoadOp read) {
+    if (read->removeAttr(tt::HCU::AttrPipelineRead))
+      reads.push_back(read);
+  });
+  for (auto read : reads) {
+    if (read->hasAttr("hcu.layout.frozen") || !read->hasOneUse())
+      continue;
+    auto cvt = dyn_cast<ttg::ConvertLayoutOp>(*read->getUsers().begin());
+    if (!cvt || !cvt->hasOneUse() ||
+        !isa<tt::DotOp>(*cvt->getUsers().begin()) ||
+        read->getBlock() != cvt->getBlock() ||
+        hasTleExplicitEncoding(read) || hasTleExplicitEncoding(cvt))
+      continue;
+    auto src = cast<RankedTensorType>(read.getType());
+    auto dst = cast<RankedTensorType>(cvt.getType());
+    auto dot = dyn_cast<ttg::DotOperandEncodingAttr>(dst.getEncoding());
+    auto desc = read.getSrc().getType();
+    if (!dot || !isa<ttg::AMDMfmaEncodingAttr>(dot.getParent()) ||
+        !isa<ttg::BlockedEncodingAttr>(src.getEncoding()) ||
+        !isa<ttg::SwizzledSharedEncodingAttr, ttg::PaddedSharedEncodingAttr>(
+            desc.getEncoding()) ||
+        src.getRank() != 2 || src.getShape() != dst.getShape() ||
+        src.getElementType() != dst.getElementType() ||
+        !cvtNeedsSharedMemory(src, dst))
+      continue;
+    read.getResult().setType(dst);
+    cvt.replaceAllUsesWith(read.getResult());
+    cvt.erase();
+  }
+}
+
 Operation *streamPredication(RewriterBase &rewriter, Operation *op,
                              Value pred) {
   // The epilogue peeling generates a select for the stage output. This causes
@@ -113,6 +153,8 @@ struct PipelinePass : impl::TritonHCUGPUPipelineBase<PipelinePass> {
     }
 
     tt::removePipeliningAttributes(moduleOp);
+    if (moduleOp->hasAttr("hcu.layout.candidate"))
+      foldStagedDotReads(moduleOp);
   }
 };
 } // namespace mlir

@@ -55,6 +55,16 @@ T = TypeVar("T")
 # -----------------------------------------------------------------------------
 
 
+def _check_global_values(global_values):
+    """The ordinary JIT comparison, also used before prepared operator replay."""
+    not_present=object()
+    for (name,_),(value,namespace) in global_values.items():
+        current=namespace.get(name,not_present)
+        if current!=value:
+            raise RuntimeError(
+                f"Global variable {name} has changed since we compiled this kernel, from {value} to {current}")
+
+
 class DependenciesFinder(ast.NodeVisitor):
     """
     This AST visitor is used to find dependencies of a JITFunction. This can
@@ -745,6 +755,26 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return options, signature, constexprs, attrs
 
     def run(self, *args, grid, warmup, **kwargs):
+        if knobs._HCU_LAYOUT_SEARCH_ENABLED:
+            # Only explicit HCU preparation/replay installs a region.
+            from ._layout_region import active_layout_region
+            layout_region = active_layout_region.get()
+            if layout_region is not None:
+                return layout_region.run_jit(self, args, grid, warmup, kwargs)
+        bound = self._bind_launch(args, kwargs, warmup=warmup)
+        if bound is None:
+            return None
+        kernel, bound_args, specialization, stream = bound
+        if warmup:
+            return kernel
+
+        assert grid is not None
+        if callable(grid):
+            grid = grid(bound_args)
+        return self._launch_bound(kernel, grid, bound_args, specialization, stream)
+
+    def _bind_launch(self, args, kwargs, *, warmup):
+        """Resolve one ordinary JIT call without evaluating its grid or launching it."""
         kwargs["debug"] = kwargs.get("debug", self.debug) or knobs.runtime.debug
         kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
         # FlagPrism: options must affect specialization and cache keys.
@@ -775,36 +805,28 @@ class JITFunction(JITCallable, KernelInterface[T]):
             if kernel is None:
                 return None
 
-        # Check that used global values have not changed.
-        not_present = object()
-        for (name, _), (val, globals_dict) in self.used_global_vals.items():
-            if (newVal := globals_dict.get(name, not_present)) != val:
-                raise RuntimeError(
-                    f"Global variable {name} has changed since we compiled this kernel, from {val} to {newVal}")
+        _check_global_values(self.used_global_vals)
+        return kernel, bound_args, specialization, stream
 
-        if not warmup:
-            # canonicalize grid
-            assert grid is not None
-            if callable(grid):
-                grid = grid(bound_args)
-            grid_size = len(grid)
-            grid_0 = grid[0]
-            grid_1 = grid[1] if grid_size > 1 else 1
-            grid_2 = grid[2] if grid_size > 2 else 1
-            if hasattr(kernel, "result"):
-                kernel = kernel.result()
-            validate_node_launch_bindings(kernel, bound_args, specialization)
-            # launch kernel
-            launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-            # flagtree tle distributed: Add dist_param to kernel.run
-            dist_param = []
-            ctx = DistributedRtContext()
-            if ctx.is_lite_mode:
-                dist_param += [ctx.comm_ptr, ctx.mem_ptr]
-            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
-                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
-                       *bound_args.values())
-
+    @staticmethod
+    def _launch_bound(kernel, grid, bound_args, specialization, stream):
+        """Launch a resolved call with an already evaluated grid and the original ABI."""
+        grid_size = len(grid)
+        grid_0 = grid[0]
+        grid_1 = grid[1] if grid_size > 1 else 1
+        grid_2 = grid[2] if grid_size > 2 else 1
+        if hasattr(kernel, "result"):
+            kernel = kernel.result()
+        validate_node_launch_bindings(kernel, bound_args, specialization)
+        launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
+        # flagtree tle distributed: Add dist_param to kernel.run
+        dist_param = []
+        ctx = DistributedRtContext()
+        if ctx.is_lite_mode:
+            dist_param += [ctx.comm_ptr, ctx.mem_ptr]
+        kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
+                   launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
+                   *bound_args.values())
         return kernel
 
     def repr(self, _):

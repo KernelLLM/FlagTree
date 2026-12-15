@@ -19,6 +19,7 @@
 #endif
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/LayoutPlanning.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 
 namespace mlir {
@@ -93,46 +94,80 @@ static bool comesFromRemoteLoad(Value value, DenseSet<Value> &visited) {
 #define GEN_PASS_DEF_TRITONGPUREDUCEDATADUPLICATION
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
+static unsigned lowerDotConversions(
+    ModuleOp mod, bool planning,
+    std::optional<ArrayRef<unsigned>> selected = std::nullopt) {
+  unsigned count = 0;
+  mod.walk([&](triton::gpu::ConvertLayoutOp cvtOp) -> void {
+    OpBuilder builder(cvtOp);
+    auto srcType = cast<RankedTensorType>(cvtOp.getSrc().getType());
+    auto dstType = cast<RankedTensorType>(cvtOp.getType());
+    auto srcEncoding = srcType.getEncoding();
+    if (isa<triton::gpu::SharedEncodingTrait>(srcEncoding))
+      return;
+    auto dstDotOp =
+        dyn_cast<triton::gpu::DotOperandEncodingAttr>(dstType.getEncoding());
+    if (!dstDotOp)
+      return;
+#ifdef __TLE__
+    DenseSet<Value> visited;
+    if (comesFromRemoteLoad(cvtOp.getSrc(), visited))
+      return;
+#endif
+    if (planning) {
+      // Keep fan-out, transposed/indirect paths and specialized reads
+      // available to their original lowering and bypass decisions.
+      auto load = cvtOp.getSrc().getDefiningOp<triton::LoadOp>();
+      if (!load || !load->hasOneUse() || !cvtOp->hasOneUse() ||
+          !isa<triton::DotOp>(*cvtOp->getUsers().begin()) ||
+          !isa<BlockedEncodingAttr>(srcEncoding) || srcType.getRank() != 2 ||
+          !isa<AMDMfmaEncodingAttr>(dstDotOp.getParent()))
+        return;
+    }
+    if (!cvtNeedsSharedMemory(srcType, dstType))
+      return;
+    // The ordinal counts all eligible edges, even those left to RDD.
+    // Selecting only B must still name it supply1 on every replay.
+    unsigned ordinal = count++;
+    if (selected && !llvm::is_contained(*selected, ordinal))
+      return;
+    auto order = getOrderForMemory(srcType);
+    auto sharedMemorySpace =
+        triton::gpu::SharedMemorySpaceAttr::get(srcType.getContext());
+    auto tmpType = triton::gpu::MemDescType::get(
+        dstType.getShape(), dstType.getElementType(),
+        triton::gpu::SwizzledSharedEncodingAttr::get(
+            mod.getContext(), dstDotOp, srcType.getShape(), order,
+            triton::gpu::getCTALayout(srcEncoding), srcType.getElementType()),
+        sharedMemorySpace);
+    Location loc = cvtOp.getLoc();
+    if (planning) {
+      auto id = "hcu.layout.origin.supply" + std::to_string(ordinal);
+      loc = NameLoc::get(StringAttr::get(mod.getContext(), id), loc);
+    }
+    auto tmp = triton::gpu::LocalAllocOp::create(builder, loc,
+                                                 tmpType, cvtOp.getSrc());
+    auto newConvert = triton::gpu::LocalLoadOp::create(
+        builder, loc, dstType, tmp);
+    if (planning)
+      freezeHcuLayoutPorts(newConvert);
+    cvtOp.replaceAllUsesWith(newConvert.getResult());
+    cvtOp.erase();
+  });
+  return count;
+}
+
+unsigned projectHcuDotSupplies(ModuleOp module,
+                              std::optional<ArrayRef<unsigned>> selected) {
+  return lowerDotConversions(module, /*planning=*/true, selected);
+}
+
 class TritonGPUReduceDataDuplicationPass
     : public impl::TritonGPUReduceDataDuplicationBase<
           TritonGPUReduceDataDuplicationPass> {
 public:
   void runOnOperation() override {
-    ModuleOp mod = getOperation();
-    mod.walk([&](triton::gpu::ConvertLayoutOp cvtOp) -> void {
-      OpBuilder builder(cvtOp);
-      auto srcType = cast<RankedTensorType>(cvtOp.getSrc().getType());
-      auto dstType = cast<RankedTensorType>(cvtOp.getType());
-      auto srcEncoding = srcType.getEncoding();
-      if (isa<triton::gpu::SharedEncodingTrait>(srcEncoding))
-        return;
-      auto dstDotOp =
-          dyn_cast<triton::gpu::DotOperandEncodingAttr>(dstType.getEncoding());
-      if (!dstDotOp)
-        return;
-#ifdef __TLE__
-      DenseSet<Value> visited;
-      if (comesFromRemoteLoad(cvtOp.getSrc(), visited))
-        return;
-#endif
-      if (!cvtNeedsSharedMemory(srcType, dstType))
-        return;
-      auto order = getOrderForMemory(srcType);
-      auto sharedMemorySpace =
-          triton::gpu::SharedMemorySpaceAttr::get(srcType.getContext());
-      auto tmpType = triton::gpu::MemDescType::get(
-          dstType.getShape(), dstType.getElementType(),
-          triton::gpu::SwizzledSharedEncodingAttr::get(
-              mod.getContext(), dstDotOp, srcType.getShape(), order,
-              triton::gpu::getCTALayout(srcEncoding), srcType.getElementType()),
-          sharedMemorySpace);
-      auto tmp = triton::gpu::LocalAllocOp::create(builder, cvtOp.getLoc(),
-                                                   tmpType, cvtOp.getSrc());
-      auto newConvert = triton::gpu::LocalLoadOp::create(
-          builder, cvtOp.getLoc(), dstType, tmp);
-      cvtOp.replaceAllUsesWith(newConvert.getResult());
-      cvtOp.erase();
-    });
+    lowerDotConversions(getOperation(), /*planning=*/false);
   }
 };
 

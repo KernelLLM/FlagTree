@@ -292,20 +292,44 @@ def make_so_cache_key(version_hash, signature, constants, ids, **kwargs):
 
 @functools.lru_cache()
 def triton_key():
+    import importlib
     import pkgutil
     TRITON_PATH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     contents = []
+
+    def source_files(modules):
+        for module in modules:
+            yield module.module_finder.find_spec(module.name).origin
+
+    def backend_files(paths, prefix, *, hcu=False):
+        for module in pkgutil.iter_modules(paths, prefix):
+            spec = module.module_finder.find_spec(module.name)
+            yield spec.origin
+            if not module.ispkg:
+                continue
+            child_prefix = module.name + "."
+            if hcu or module.name == "triton.backends.hcu":
+                # Hash HCU feature sources without executing package initializers.
+                # pkgutil.walk_packages would import layout search during plain JIT.
+                yield from backend_files(spec.submodule_search_locations, child_prefix, hcu=True)
+            else:
+                try:
+                    package = importlib.import_module(module.name)
+                except ImportError:
+                    continue
+                yield from source_files(pkgutil.walk_packages(getattr(package, "__path__", ()), child_prefix))
+
     # frontend
     with open(__file__, "rb") as f:
         contents += [hashlib.sha256(f.read()).hexdigest()]
     # compiler
-    path_prefixes = [
-        (os.path.join(TRITON_PATH, "compiler"), "triton.compiler."),
-        (os.path.join(TRITON_PATH, "backends"), "triton.backends."),
-    ]
-    for path, prefix in path_prefixes:
-        for lib in pkgutil.walk_packages([path], prefix=prefix):
-            with open(lib.module_finder.find_spec(lib.name).origin, "rb") as f:
+    compiler_path = os.path.join(TRITON_PATH, "compiler")
+    backend_path = os.path.join(TRITON_PATH, "backends")
+    files = (source_files(pkgutil.walk_packages([compiler_path], "triton.compiler.")),
+             backend_files([backend_path], "triton.backends."))
+    for group in files:
+        for path in group:
+            with open(path, "rb") as f:
                 contents += [hashlib.sha256(f.read()).hexdigest()]
 
     # backend

@@ -272,6 +272,10 @@ def compile(src, target=None, options=None, _env_vars=None):
     raw_options = dict(options or dict(), **extra_options)
     _flagprism.apply_compile_options(raw_options)
     options = backend.parse_options(raw_options)
+    layout_options = None
+    if (knobs._HCU_LAYOUT_SEARCH_ENABLED and not ir_source
+            and (target.backend, target.arch, target.warp_size) == ("hip", "gfx936", 64)):
+        layout_options = options
     # create cache manager
     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
     key = get_cache_key(src, backend, options, env_vars=env_vars)
@@ -295,7 +299,7 @@ def compile(src, target=None, options=None, _env_vars=None):
     always_compile = knobs.compilation.always_compile
     if not always_compile and metadata_path is not None:
         # cache hit!
-        res = CompiledKernel(src, metadata_group, hash)
+        res = CompiledKernel(src, metadata_group, hash, options=layout_options)
         if compilation_listener:
             compilation_listener(
                 src=src,
@@ -429,7 +433,7 @@ def compile(src, target=None, options=None, _env_vars=None):
         compilation_listener(src=src, metadata=metadata, metadata_group=metadata_group, times=timer.end(),
                              cache_hit=False)
     # return handle to compiled kernel
-    return CompiledKernel(src, metadata_group, hash)
+    return CompiledKernel(src, metadata_group, hash, options=layout_options)
 
 
 def make_backend(target: GPUTarget) -> BaseBackend:
@@ -469,6 +473,12 @@ def _raise_error(err, *args, **kwargs):
     raise copy.deepcopy(err)
 
 
+def _launch_owned(owner, launcher, grid_x, grid_y, grid_z, stream, *args):
+    if grid_x and grid_y and grid_z:
+        owner.track_launch(stream)
+    return launcher(grid_x, grid_y, grid_z, stream, *args)
+
+
 class CompiledKernel:
 
     # flagtree: compatibility for Torch Inductor versions that still read launch hooks
@@ -476,7 +486,7 @@ class CompiledKernel:
     launch_enter_hook = knobs.runtime.launch_enter_hook
     launch_exit_hook = knobs.runtime.launch_exit_hook
 
-    def __init__(self, src, metadata_group, hash):
+    def __init__(self, src, metadata_group, hash, *, options=None, manage_module=False):
         from collections import namedtuple
         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
         metadata = json.loads(metadata_path.read_text())
@@ -496,9 +506,12 @@ class CompiledKernel:
         backend = make_backend(self.metadata.target)
         self.packed_metadata = backend.pack_metadata(self.metadata)
         self.src = src
+        if options is not None:
+            # Explicit HCU preparation may capture an already-compiled JIT
+            # specialization. JSON cannot preserve tuple/list distinctions.
+            self.options = options
         self.hash = hash
         self.name = self.metadata.name
-        # stores the text of each level of IR that was generated during compilation
         asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
         binary_ext = backend.binary_ext
         self.asm = AsmDict({
@@ -513,6 +526,7 @@ class CompiledKernel:
         self.module = None
         self.function = None
         self._run = None
+        self._manage_module = manage_module
 
     def _get_kernel_driver(self):
         """Return the runtime driver paired with this kernel's compile target."""
@@ -535,7 +549,7 @@ class CompiledKernel:
         device = driver.active.get_current_device()
         kernel_driver = self._get_kernel_driver()
         # create launcher
-        self._run = kernel_driver.launcher_cls(self.src, self.metadata)
+        launcher = kernel_driver.launcher_cls(self.src, self.metadata)
         max_shared = max_shared_mem(device)
         # not enough shared memory to run the kernel
         if self.metadata.shared > max_shared:
@@ -548,12 +562,38 @@ class CompiledKernel:
         if knobs.runtime.kernel_load_start_hook is not None:
             knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
         # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
-        self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = kernel_driver.utils.load_binary(
+        utils = kernel_driver.utils
+        own_module = utils.own_binary if self._manage_module else None
+        module, function, n_regs, n_spills, n_max_threads = utils.load_binary(
             self.name, self.kernel, self.metadata.shared, device)
+
+        def discard():
+            unload = getattr(utils, 'unload_binary', None)
+            if unload is not None:
+                try:
+                    unload(module, device, False)  # No published function, no outstanding launch.
+                except Exception as cleanup_error:
+                    import logging
+                    logging.getLogger(__name__).warning('Could not unload rejected GPU module: %s', cleanup_error)
+
         warp_size = self.metadata.target.warp_size
-        if self.metadata.num_warps * warp_size > self.n_max_threads \
-            and self.metadata.target.backend != "maca":  # flagtree metax
-            raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
+        if self.metadata.num_warps * warp_size > n_max_threads and getattr(self.metadata.target, "backend", None) != "maca":
+            error = OutOfResources(self.metadata.num_warps * warp_size, n_max_threads, "threads")
+            discard()
+            raise_(error)
+        if own_module is not None:
+            try:
+                owner = own_module(module, device)
+            except Exception:
+                discard()
+                raise
+            launcher = functools.partial(_launch_owned, owner, launcher)
+        # Publish only after resource checks. The normal JIT keeps its existing
+        # process-lifetime driver handles (including handles used by external
+        # graphs); independently loaded HCU variants opt into managed ownership.
+        self.module, self.function = module, function
+        self.n_regs, self.n_spills, self.n_max_threads = n_regs, n_spills, n_max_threads
+        self._run = launcher
         if knobs.runtime.kernel_load_end_hook is not None:
             knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
 
