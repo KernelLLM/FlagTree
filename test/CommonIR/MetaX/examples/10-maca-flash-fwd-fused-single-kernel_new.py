@@ -7,6 +7,7 @@ Optimized FP16 equal-length suite:
   B1/H32; D64/D128; causal/dense; S64..32768 powers of two.
   D64 S>=1024: M128/N128, four warps.
   Other suite cases: N64, M64/M128 selected by shape, four warps.
+  Output rescaling uses O_PAIR and ordinary multiplication (no inline asm).
   Generic k2 fallback retains BF16, unequal lengths, tails and custom launch options.
 
 Performance (40 cases, native BHSD input):
@@ -35,7 +36,7 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton._common_ir import ENABLED
 
-VERSION = "v59-newbranch"
+VERSION = "v60-o-pair"
 DEFAULT_LENGTHS = (64,128,256,512,1024,2048,4096,8192,16384,32768)
 
 # General k2 fallback; preserved from the validated workspace copy.
@@ -617,6 +618,18 @@ def _launch_generic(q, k, v, out=None, lse=None, scale=None, causal=False, block
 
 # The new branch's basic/stages=2 "mla" preset selects the same LLVM flags
 # as the old removed "commonir-fa-fwd" preset. No compiler patch is needed.
+# Output rescaling layout, shared by the explicit N64 and N128 paths.
+def _o_pair_layout(bm, d):
+    # Match the default PV MMA (four warps, elementsMNK=(1,4,4)).
+    # Preserve lane/warp ownership; reorder thread-local register bits so
+    # (0,4), (8,12), ... pair naturally for packed FP32 rescaling.
+    # Other PV encodings require their own layout/performance validation.
+    return tle.gpu.distributed_linear_layout(
+        reg_bases=[[0,4],[0,8],[0,1],[0,2]] + ([[0,64]] if d==128 else []) + ([[64,0]] if bm==128 else []),
+        lane_bases=[[1,0],[2,0],[4,0],[8,0],[0,16],[0,32]],
+        warp_bases=[[16,0],[32,0]], block_bases=[], shape=[bm,d])
+
+
 # Explicit N64 path: K32 QK/PV fragments and shape-specific prefetch scheduling.
 def _layouts_n64(bm=128, d=128, pv_n=4):
     qk = tle.gpu.metax.MmaEncoding((2, 0), (4, 1), (1, 1, 8), col_major=True)
@@ -653,7 +666,7 @@ def _layouts_n64(bm=128, d=128, pv_n=4):
             reg_bases=registers,
             lane_bases=[[1,0,0,0,0],[2,0,0,0,0],[4,0,0,0,0],[8,0,0,0,0],[0,0,1,0,0],[0,0,2,0,0]],
             warp_bases=[[16,0,0,0,0],[32,0,0,0,0]], block_bases=[], shape=[bm,1,4,n//2,2]))
-    return dict(SPLITS=tuple(splits), PAIR=pair, PSUM=psum, PSUM_ROW=psum_row, COPY=copy, VCOPY=vcopy, K_SHARED=k_shared, V_SHARED=v_shared,
+    return dict(O_PAIR=_o_pair_layout(bm, d), SPLITS=tuple(splits), PAIR=pair, PSUM=psum, PSUM_ROW=psum_row, COPY=copy, VCOPY=vcopy, K_SHARED=k_shared, V_SHARED=v_shared,
                 QO_SHARED=qo_shared, QK_A=tle.gpu.metax.DotOperandEncoding(0, qk),
                 QK_B=tle.gpu.metax.DotOperandEncoding(1, qk), PV_MMA=pv,
                 PV_A=tle.gpu.metax.DotOperandEncoding(0, pv),
@@ -702,7 +715,7 @@ def _flash_fwd_n64_kernel(
     COPY: tl.constexpr, VCOPY: tl.constexpr,
     K_SHARED: tl.constexpr, V_SHARED: tl.constexpr, QO_SHARED: tl.constexpr,
     QK_A: tl.constexpr, QK_B: tl.constexpr,
-    PV_MMA: tl.constexpr, PV_A: tl.constexpr, PV_B: tl.constexpr,
+    O_PAIR: tl.constexpr, PV_MMA: tl.constexpr, PV_A: tl.constexpr, PV_B: tl.constexpr,
 ):
     # These full, noncausal shapes benefit from shorter shared-operand lifetimes.
     JUST_IN_TIME_K: tl.constexpr = D == 128 and not CAUSAL and (S == 2048 or S == 16384)
@@ -785,9 +798,8 @@ def _flash_fwd_n64_kernel(
                 alpha = tl.exp2((m - stable_m) * SCALE)
             else:
                 alpha = tl.exp2(m - stable_m)
-            scaled_acc = tl.inline_asm_elementwise(
-                'mul_f32 $0, $1, $2;', '=r,r,r', [acc, alpha[:, None]],
-                dtype=tl.float32, is_pure=True, pack=1)
+            weights = tle.gpu.set_layout(tl.broadcast_to(alpha[:, None], BM, D), O_PAIR)
+            scaled_acc = tle.gpu.set_layout(weights * acc, O_PAIR)
             acc = tle.gpu.set_layout(scaled_acc, PV_MMA)
             tle.gpu.metax.sched_bound()
             if RAW:
@@ -823,9 +835,8 @@ def _flash_fwd_n64_kernel(
         else:
             l = l * alpha + tl.sum(prob, axis=1)
         if BM == 64:
-            scaled_acc = tl.inline_asm_elementwise(
-                'mul_f32 $0, $1, $2;', '=r,r,r', [acc, alpha[:, None]],
-                dtype=tl.float32, is_pure=True, pack=1)
+            weights = tle.gpu.set_layout(tl.broadcast_to(alpha[:, None], BM, D), O_PAIR)
+            scaled_acc = tle.gpu.set_layout(weights * acc, O_PAIR)
             acc = tle.gpu.set_layout(scaled_acc, PV_MMA)
         m = new_m
         # P must keep its producing lanes; verify this conversion in generated IR.
@@ -924,7 +935,7 @@ def _layouts_n128(bm=128, d=128, pv_n=4, bn=128):
             reg_bases=registers,
             lane_bases=[[1,0,0,0,0],[2,0,0,0,0],[4,0,0,0,0],[8,0,0,0,0],[0,0,1,0,0],[0,0,2,0,0]],
             warp_bases=[[16,0,0,0,0],[32,0,0,0,0]], block_bases=[], shape=[bm,1,4,n//2,2]))
-    return dict(SPLITS=tuple(splits), PAIR=pair, PSUM=psum, PSUM_ROW=psum_row, COPY=copy, VCOPY=vcopy, K_SHARED=k_shared, V_SHARED=v_shared,
+    return dict(O_PAIR=_o_pair_layout(bm, d), SPLITS=tuple(splits), PAIR=pair, PSUM=psum, PSUM_ROW=psum_row, COPY=copy, VCOPY=vcopy, K_SHARED=k_shared, V_SHARED=v_shared,
                 QO_SHARED=qo_shared, QK_A=tle.gpu.metax.DotOperandEncoding(0, qk),
                 QK_B=tle.gpu.metax.DotOperandEncoding(1, qk), PV_MMA=pv,
                 PV_A=tle.gpu.metax.DotOperandEncoding(0, pv),
@@ -975,7 +986,7 @@ def _flash_fwd_n128_kernel(
     COPY: tl.constexpr, VCOPY: tl.constexpr,
     K_SHARED: tl.constexpr, V_SHARED: tl.constexpr, QO_SHARED: tl.constexpr,
     QK_A: tl.constexpr, QK_B: tl.constexpr,
-    PV_MMA: tl.constexpr, PV_A: tl.constexpr, PV_B: tl.constexpr,
+    O_PAIR: tl.constexpr, PV_MMA: tl.constexpr, PV_A: tl.constexpr, PV_B: tl.constexpr,
 ):
     m_block = tl.program_id(0)
     bh = tl.program_id(1)
@@ -1051,9 +1062,8 @@ def _flash_fwd_n128_kernel(
             alpha = tl.exp2((m - stable_m) * SCALE)
         else:
             alpha = tl.exp2(m - stable_m)
-        scaled_acc = tl.inline_asm_elementwise(
-            'mul_f32 $0, $1, $2;', '=r,r,r', [acc, alpha[:, None]],
-            dtype=tl.float32, is_pure=True, pack=1)
+        weights = tle.gpu.set_layout(tl.broadcast_to(alpha[:, None], BM, D), O_PAIR)
+        scaled_acc = tle.gpu.set_layout(weights * acc, O_PAIR)
         acc = tle.gpu.set_layout(scaled_acc, PV_MMA)
         tle.gpu.metax.sched_bound()
         if RAW:
@@ -1158,15 +1168,15 @@ def implementation_for(q,k,v,causal=False,block_m=None,num_stages=2,pipeline='cp
         and all(x.stride(-1)==1 and x.device==q.device for x in (q,k,v))
     )
     if specialized:
-        return 'v59_explicit_n128' if q.shape[3]==64 and q.shape[2]>=1024 else 'v59_explicit_n64'
+        return 'v60_explicit_n128' if q.shape[3]==64 and q.shape[2]>=1024 else 'v60_explicit_n64'
     return 'generic_k2'
 
 def launch_flash_fwd(q,k,v,out=None,lse=None,scale=None,causal=False,block_m=None,
                      num_stages=2,pipeline='cpasync',num_warps=4):
     name=implementation_for(q,k,v,causal,block_m,num_stages,pipeline,num_warps)
-    if name=='v59_explicit_n128':
+    if name=='v60_explicit_n128':
         return _launch_n128(q,k,v,out=out,lse=lse,scale=scale,causal=causal)
-    if name=='v59_explicit_n64':
+    if name=='v60_explicit_n64':
         return _launch_n64(q,k,v,out=out,lse=lse,scale=scale,causal=causal)
     return _launch_generic(q,k,v,out=out,lse=lse,scale=scale,causal=causal,
                                    block_m=block_m,num_stages=num_stages,
@@ -1425,4 +1435,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
