@@ -1,10 +1,13 @@
 """Index late allocation endpoints once, then route completed assignments by actual changes."""
 from collections import defaultdict, deque
 from dataclasses import replace
+from math import prod
 
 from .candidate_rules import Rule
-from .layout_encodings import parse_blocked
+from .configurations import configuration_key
+from .layout_encodings import parse_blocked, parse_mfma
 from .proposal import role_ports
+from .structural_graph import matrix_tile_capacity
 
 
 class AllocationIndex:
@@ -119,8 +122,34 @@ class ActionScope:
         self.matches = {}
         self.has_shared = has_shared
 
+    def _replicates_stream(self, root):
+        """Detect an isolated line-width probe that strands most of a CTA."""
+        op, side, index, encoding = root
+        port = self.space.graph.port(op, side, index)
+        base, trial = parse_blocked(port.get('encoding')), parse_blocked(encoding)
+        access = self.space.graph.operations[op].get('memory_access', {})
+        shape = port.get('shape', ())
+        if (not base or not trial or len(shape) != 2 or min(shape) < 2 or len(base.order) != 2
+                or set(access.get('varying_axes', ())) != {0, 1} or len(access.get('contiguity', ())) != 2
+                or (base.order, base.size_per_thread, base.warps_per_cta) !=
+                   (trial.order, trial.size_per_thread, trial.warps_per_cta)):
+            return False
+        fast, slow = base.order
+        span = tuple(s * t * w for s, t, w in zip(base.size_per_thread, base.threads_per_warp, base.warps_per_cta))
+        # A single-pass tile, an already replicated mapping or a shorter
+        # actual contiguous run can benefit from the smaller lane group.
+        if (any(n < used for n, used in zip(shape, span)) or prod(shape) <= prod(span)
+                or access['contiguity'][fast] < base.size_per_thread[fast] * base.threads_per_warp[fast]):
+            return False
+        return (trial.threads_per_warp[fast] < base.threads_per_warp[fast] and
+                trial.size_per_thread[slow] * trial.threads_per_warp[slow] * trial.warps_per_cta[slow]
+                >= 4 * shape[slow])
+
     def allows(self, action):
         from .heuristics import same_wave_anchor
+        if (action.reason == 'contiguous-span-boundary' and action.isolate and len(action.roots) == 1
+                and self._replicates_stream(action.roots[0])):
+            return False
         # Imported wave pins have already passed the exact typed comparison
         # in the worker. In particular, an empty lineage on both sides is
         # legal for the same operation and source roots. Locally generated
@@ -183,6 +212,73 @@ class SharedVariants:
         self.any_root = []
         self.stats['unknown_endpoints'] += len(self.index.unknown)
         self.matrix_pins = self._matrix_pins()
+        self.matrix_tiles = self._matrix_tiles()
+        self.max_tiles = max((prod(capacity) for _, _, capacity in self.matrix_tiles.values()), default=0)
+        self.multistage = len(self.matrix_tiles) > 1 and len(self.index.by_root) > 1 and self.max_tiles > 1
+        self.interfaces = {}
+        # Scoped to this exact late snapshot, including the source, wave and
+        # discovery inputs. A different descriptor recipe needs its own trial.
+        self.empty_factories = {}
+
+    def _matrix_tiles(self):
+        """Independent M/N instruction tiles available to each matrix result."""
+        tiles = {}
+        for dot in self.space.ownership['matrix_roots']:
+            for key, port in role_ports(self.space.graph.operations[dot], 'mma-result'):
+                geometry = port.get('matrix_geometry', {})
+                capacity = matrix_tile_capacity(port)
+                if key[1] != 'result' or not capacity:
+                    return {}
+                tiles[dot] = key[2], tuple(geometry['instruction_shape'][:2]), capacity
+        return tiles
+
+    def _index_interfaces(self, spec, changes, roots):
+        # self.rows owns the full specifications for the life of this index.
+        # Compare exact endpoint assignments within this snapshot only. This
+        # projection is a search decision, never a materialization alias.
+        if not roots or not self.matrix_tiles:
+            return
+        replicated = self.space.catalog['num_warps'] > self.max_tiles
+        for dot in self.matrix_tiles.keys() & changes.keys():
+            slot, instruction, capacity = self.matrix_tiles[dot]
+            layout = parse_mfma(changes[dot]['results'][slot])
+            if not layout or layout.instr_shape[:2] != instruction or len(layout.warps_per_cta) != 2:
+                return
+            replicated |= any(w > n for w, n in zip(layout.warps_per_cta, capacity))
+        # A one-instruction tile may deliberately share its accumulator.
+        replicated &= self.multistage
+        for root in roots:
+            endpoints = self.index.by_root[root]
+            if self.index.unknown.intersection(endpoints):
+                continue
+            local = tuple(configuration_key(changes[op]) for op in sorted(endpoints & changes.keys()))
+            if local and None not in local:
+                self.interfaces[id(spec), root] = local, replicated, (len(roots), len(changes))
+
+    def _reused_operands(self):
+        """A single preloaded fragment feeds several dot operations."""
+        space = self.space
+        consumers = defaultdict(set)
+        for dot in space.ownership['matrix_roots']:
+            for role in ('mma-lhs', 'mma-rhs'):
+                for _, port in role_ports(space.graph.operations[dot], role):
+                    consumers[port['value_id'], role].add(dot)
+        pins = defaultdict(set)
+        for (value, _), dots in consumers.items():
+            if len(dots) < 2:
+                continue
+            reader = space.graph.definitions.get(value)
+            if not reader or reader[0] in self.index.unknown:
+                continue
+            if space.graph.operations[reader[0]]['name'] != 'ttg.local_load':
+                continue
+            for root in self.index.by_endpoint.get(reader[0], ()):
+                alloc = space.graph.operations[root]
+                if not any(p.get('tensor') for p in alloc['operands']):
+                    continue
+                for dot in dots:
+                    pins[dot].add(root)
+        return pins
 
     def _matrix_pins(self):
         # A local load fixes a dot operand even when a conversion absorbs all
@@ -191,18 +287,30 @@ class SharedVariants:
         space = self.space
         pins = defaultdict(set)
         if space.catalog.get('num_warps') != space.original_wave:
+            if (2 * space.catalog.get('num_warps', 0) == space.original_wave and
+                    space.ownership.get('owned_reductions')):
+                return self._reused_operands()
             return pins
         for dot in space.ownership['matrix_roots']:
-            roots = set()
+            roots, direct = set(), set()
             for role in ('mma-lhs', 'mma-rhs'):
                 for _, port in role_ports(space.graph.operations[dot], role):
                     readers = space.dataflow.producers(port['value_id'],
                         lambda op, side, i: op['name'] == 'ttg.local_load')
+                    if not readers:
+                        payload = space.ownership.get('owned_loads', ())
+                        direct.update(space.dataflow.producers(port['value_id'],
+                            lambda op, side, i: op['id'] in payload))
                     for reader in readers:
                         if reader not in self.index.unknown:
                             roots.update(self.index.by_endpoint.get(reader, ()))
             if not roots:
                 continue
+            # With one resident supplier and a direct other operand the
+            # descriptor is not on the direct SSA path. Pair their controls
+            # only for a unique allocation and a proven downstream reduction.
+            if len(roots) == 1 and len(direct) == 1 and space.ownership.get('owned_reductions'):
+                pins[next(iter(direct))].update(roots)
             pins[dot].update(roots)
             for terminal in space.ownership['matrix_terminals'].get(dot, ()):
                 pins[terminal].update(roots)
@@ -221,16 +329,23 @@ class SharedVariants:
             base = self.space.graph.canonical_assignments
             for spec, family in self.rows:
                 roots = set()
-                for row in spec['operations']:
-                    if row != base[row['id']]:
-                        roots.update(self.index.by_endpoint.get(row['id'], ()))
+                changes = {row['id']: row for row in spec['operations'] if row != base[row['id']]}
+                for op in changes:
+                    roots.update(self.index.by_endpoint.get(op, ()))
+                self._index_interfaces(spec, changes, roots)
                 if self.matrix_pins and spec is not self.space.baseline:
                     key = self.space.physical.specification_identity(spec)
                     previous = len(roots)
+                    retargeted = self.space.catalog.get('num_warps') != self.space.original_wave
                     for origin in self.space.specification_rules[key].origins:
+                        # On the adjacent launch, pair a reused reader only
+                        # with a natural dot closure that leaves LDS intact.
+                        if retargeted and (previous or origin.rule != Rule.ANCHOR):
+                            continue
                         if origin.rule in (Rule.ANCHOR, Rule.MATRIX):
                             for pin in origin.roots:
-                                roots.update(self.matrix_pins.get(pin[0], ()))
+                                if not retargeted or pin[0] not in changes:
+                                    roots.update(self.matrix_pins.get(pin[0], ()))
                     self.stats['matrix_links'] += len(roots) - previous
                 if roots:
                     self.any_root.append((spec, family))

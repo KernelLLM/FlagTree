@@ -1,11 +1,11 @@
 """Load the source cost_model Git submodule, without installation or sys.path edits."""
-import importlib
+from functools import lru_cache
 import importlib.util
 from pathlib import Path
 import sys
 
 
-def _model_package():
+def _model_source():
     here = Path(__file__).resolve()
     root = here.parent / '_model'
     if not root.is_dir():
@@ -13,6 +13,11 @@ def _model_package():
     source = root / 'src/cost_model_ttgir'
     if not (source/'__init__.py').is_file():
         raise ImportError('Missing cost model source: git submodule update --init -- cost_model')
+    return source
+
+
+def _model_package():
+    source = _model_source()
     existing = sys.modules.get('cost_model_ttgir')
     if existing is not None:
         if Path(existing.__file__).resolve().parent != source.resolve():
@@ -30,9 +35,14 @@ def _model_package():
     return module
 
 
+@lru_cache(maxsize=1)
 def model_resources():
-    _model_package()
-    return importlib.import_module('cost_model_ttgir._resources')
+    # Resource identity is needed for a cache lookup before any model trial.
+    # The submodule's standalone resource reader has no predictor dependencies.
+    spec = importlib.util.spec_from_file_location('_hcu_model_resources', _model_source() / '_resources.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def model_identity():
@@ -44,6 +54,7 @@ def prediction_config():
 
 
 def create_predictor(*, score_observer=None):
+    _model_package()
     config = prediction_config()
     # The compiler owns the absolute pool deadline; the scorer applies the
     # per-candidate limits inside that deadline.
@@ -54,8 +65,4 @@ def create_predictor(*, score_observer=None):
 
 def model_runtime_options():
     """Canonical runtime selection/output controls, also part of cache identity."""
-    import os
-    output=os.environ.get('HCU_LAYOUT_OUTPUT_MODE','fast')
-    if output not in ('fast','evidence'):
-        raise ValueError('HCU_LAYOUT_OUTPUT_MODE must be fast or evidence')
-    return {'output_mode':output}
+    return {'output_mode': 'fast'}

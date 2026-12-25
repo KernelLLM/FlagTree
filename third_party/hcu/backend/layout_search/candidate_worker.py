@@ -27,16 +27,25 @@ def make_compiler(request, *, original=False, prefix=None):
 def run(request, *, compiler_factory=None, continuation_session=None):
     if request.get('schema') != 'hcu-candidate-worker.v1':
         raise ContractError('Unknown candidate worker protocol')
+    if request.get('phase') not in ('discover', 'verify-materializations', 'continue-isa', 'finalize-binary'):
+        raise ContractError('Unknown candidate worker phase')
+    if request['phase'] in ('continue-isa', 'finalize-binary'):
+        from .compiler import verify_selection
+        verify_selection(request['artifact_directory'], request.get('selection'))
     deadline=request.get('deadline')
     if deadline is not None:check_deadline(deadline)
     if request['phase']=='continue-isa':
-        from .compiler import continue_variant_isa
+        from .compiler import continue_variant_isa, LDSCapacityError
         def continued(phase,status,times):
             if request.get('progress_path'):
                 write_record(request['progress_path'],{'phase':phase,'status':status,'completed_phases':times})
         begin=time.monotonic()
-        artifact=continue_variant_isa(request['artifact_directory'],request['artifact_root'],
-                                      progress=continued,session=continuation_session)
+        try:
+            artifact = continue_variant_isa(request['artifact_directory'], request['artifact_root'],
+                                            selection=request['selection'], progress=continued, session=continuation_session)
+        except LDSCapacityError as error:
+            return dict(schema='hcu-candidate-worker.v1', status='rejected', execution_status='completed',
+                        error_type=type(error).__name__, reason=str(error), gpu_execution=False, model_called=False)
         if deadline is not None:check_deadline(deadline)
         manifest=json.loads((artifact.directory/'manifest.json').read_text())
         return {'schema':'hcu-candidate-worker.v1','status':'accepted',
@@ -46,7 +55,7 @@ def run(request, *, compiler_factory=None, continuation_session=None):
                 'gpu_execution':False,'model_called':False}
     if request['phase']=='finalize-binary':
         from .artifacts import finalize_selected_binary
-        binary=finalize_selected_binary(request['artifact_directory'])
+        binary=finalize_selected_binary(request['artifact_directory'], selection=request['selection'])
         if deadline is not None:check_deadline(deadline)
         return {'schema':'hcu-candidate-worker.v1','binary':str(binary),'gpu_execution':False,'model_called':False}
     if _file_identity(request['source']) != request['source_sha256']:
@@ -94,9 +103,13 @@ def run(request, *, compiler_factory=None, continuation_session=None):
         if key:
             result['shared_snapshot_key'] = key
         from .candidate_discovery import discover_closure
-        from .heuristics import HEURISTIC_RULES
+        from .candidates import _snapshot_rules, HEURISTIC_RULES, CANDIDATE_POLICY
+        if request.get('candidate_policy') != CANDIDATE_POLICY:
+            raise ContractError('Missing or stale layout policy')
+        rules = () if request.get('controls_only') else _snapshot_rules(
+            HEURISTIC_RULES, request.get('late_pipeline', False), request.get('structural_mode', 'identity'))
         # Source admission prunes seed lists. Keep the resident session's
-        # catalog immutable across policy ablations and prefix reuse.
+        # catalog immutable across snapshot reuse.
         from copy import deepcopy
         catalog = deepcopy(compiler.seed_catalog() if request.get('catalog_seeds') and hasattr(compiler, 'seed_catalog')
                            else compiler.catalog)
@@ -107,7 +120,7 @@ def run(request, *, compiler_factory=None, continuation_session=None):
         catalog['heuristic_original_topology'] = request.get('original_num_warps')
         catalog['heuristic_dedicated_matrix'] = request.get('dedicated_matrix', False)
         closure, memo, heuristic_report = discover_closure(
-            catalog, compiler.infer, request['request_cap'], rules=request.get('heuristic_rules', HEURISTIC_RULES),
+            catalog, compiler.infer, request['request_cap'], rules=rules,
             guide=getattr(compiler, 'guide', None),
             wave_requests=request.get('wave_requests', ()), checkpoint=checkpoint, deadline=deadline)
         with checkpoint('index-relations'):
@@ -150,28 +163,6 @@ def run(request, *, compiler_factory=None, continuation_session=None):
                 if certificate['status'] != 'accepted':
                     raise ContractError('The mandatory original pipeline failed native verification: ' + certificate['reason'])
                 result['original']['native_verification'] = certificate
-    elif phase == 'plan-supplies':
-        from .candidate_records import expand_verification_delta
-        from .dot_supply import plan_supplies
-        from .compiler import CandidateLoweringError
-        baseline = baseline_materialization(compiler.catalog)
-        assignments = {op['id']: op for op in baseline['operations']}
-        result['supplies'] = {}
-        with checkpoint('plan-supplies'):
-            for item in request['candidates']:
-                if deadline is not None:
-                    check_deadline(deadline)
-                spec = expand_verification_delta(baseline, assignments, item['delta'])
-                if _typed_plan(compiler, spec).id != item['plan_id']:
-                    raise ContractError('Supply projection belongs to another plan')
-                try:
-                    routes = plan_supplies(compiler, spec, deadline=deadline)
-                except (ValueError, CandidateLoweringError) as error:
-                    # Unsupported materializations still go through independent
-                    # ordinary verification with the original full plan.
-                    result.setdefault('supply_rejections', {})[item['plan_id']] = str(error)
-                    routes = []
-                result['supplies'][item['plan_id']] = routes
     elif phase == 'verify-materializations':
         from .verified_candidates import verify_materializations
         with checkpoint('native-materialization'):
@@ -182,6 +173,7 @@ def run(request, *, compiler_factory=None, continuation_session=None):
                 on_result=lambda rows: write_record(request['partial_path'],
                     {'schema':'hcu-candidate-worker.v1','verification':rows}))
             result['verification_timings'] = compiler.verification_timings
+            result['shared_input_reuses'] = compiler.shared_input_reuses
     else:
         raise ContractError('Unknown candidate worker phase')
     if _file_identity(request['source']) != request['source_sha256']:
@@ -207,20 +199,21 @@ class CompilerSession:
                         request.get('late_pipeline', False) and not original,
                         'identity' if original else request.get('structural_mode', 'identity'))
         if request.get('source_stage', 'ttir') != 'ttir': inputs += (request['source_stage'],)
-        from .compiler import pipeline_identity
-        policy = pipeline_identity()
-        key = identity((policy, inputs))
+        key = identity(inputs)
         if key in self.compilers:
             self.hits += 1
             self.compilers.move_to_end(key)
         else:
-            from .compiler import POST_PREFIX_RECIPES
+            from .compiler import POST_PREFIX_RECIPES, SHARED_RECIPES
             prefix = None
             if not original and inputs[-1].partition('@')[0] in POST_PREFIX_RECIPES and len(inputs) == 6:
-                prefix_key = identity((policy, (*inputs[:-1], 'identity')))
+                prefix_key = identity((*inputs[:-1], 'identity'))
                 prefix = self.compilers.get(prefix_key)
                 if prefix is not None:
                     self.compilers.move_to_end(prefix_key)
+                elif inputs[4] and inputs[5].partition('@')[0] in SHARED_RECIPES:
+                    # Restarted workers can receive a descriptor before its identity.
+                    prefix = self.compiler(dict(request, structural_mode='identity'))
             self.compilers[key] = make_compiler(request, original=original, **({'prefix': prefix} if prefix else {}))
             self.constructed.append(dict(getattr(self.compilers[key],'constructor_times',{})))
             self.snapshot_counts = getattr(self.compilers[key], 'snapshot_counts', {})

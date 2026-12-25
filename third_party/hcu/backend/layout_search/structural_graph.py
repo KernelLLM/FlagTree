@@ -27,6 +27,20 @@ def data_ports(op, role):
             yield ports[ref['index']]
 
 
+def matrix_tile_capacity(port):
+    """Count independent instruction tiles per output axis, including partial tiles."""
+    geometry = port.get('matrix_geometry', {})
+    instruction = geometry.get('instruction_shape', ())
+    repeats = geometry.get('tiles_per_warp', ())
+    shape = port.get('shape', ())
+    if len(shape) != 2 or len(instruction) < 2 or len(repeats) != 2:
+        return ()
+    spans = tuple(m * t for m, t in zip(instruction, repeats))
+    if min(spans) <= 0 or min(shape) <= 0:
+        return ()
+    return tuple((n + s - 1) // s for n, s in zip(shape, spans))
+
+
 def compute_ownership(catalog, graph):
     """Identify payload sources already governed by a coupled compute parent.
 

@@ -133,6 +133,9 @@ class PreparedInvocation:
         self.checked_specializations = {}
 
     def run_jit(self, function, args, grid, warmup, kwargs):
+        from triton.runtime._layout_region import operator_boundary, require_marker
+        if operator_boundary.get() is not None:
+            require_marker(function, self.position + 1)
         if warmup:
             raise UnsupportedScope('Warmup/autotuning inside a committed operator is not a kernel occurrence')
         calls = self.prepared.extraction.graph.calls
@@ -232,7 +235,6 @@ class PreparedOperator:
         self._signature_state = self._current_signature_state()
         self._source_guard_cache = {}
         self._argument_binders = None
-        self._benchmark_session = None
         self.benchmark_report_path = None
         from triton._C.libtriton import get_cache_invalidating_env_vars
         self._environment = dict(get_cache_invalidating_env_vars())
@@ -288,12 +290,6 @@ class PreparedOperator:
                     for call,function in zip(self.extraction.graph.calls,self.extraction.jit_functions)}
         return self._loaded[device]
 
-    def release_benchmark(self):
-        session = self._benchmark_session
-        if session is not None:
-            session.close()
-            self._benchmark_session = None
-
     def __call__(self, *args, **kwargs):
         _require_enabled()
         from triton.runtime._layout_region import active_layout_region
@@ -301,7 +297,9 @@ class PreparedOperator:
         if active_layout_region.get() is not None: raise UnsupportedScope('Nested prepared operator invocation is not supported')
         from .outcome import dispatch_mode
         if dispatch_mode(self.bundle.choice) == 'original_host':
-            return self.function(*args,**kwargs)
+            from triton.runtime._layout_region import outside_layout_region
+            with outside_layout_region():
+                return self.function(*args, **kwargs)
         if dict(get_cache_invalidating_env_vars()) != self._environment:
             raise ContractError('Cache-invalidating compilation environment changed; prepare a new operator')
         check_source_guards(self.extraction, source_cache=self._source_guard_cache)
@@ -330,83 +328,44 @@ class PreparedOperator:
             active_layout_region.reset(token)
 
 
-def prepare_operator(function, input_specs, directory, *, limits=None, model=None,
-                     prefix_certificate=None, benchmark=None,
-                     benchmark_fixture=None):
-    """Prepare a whole operator without trial launches on production inputs.
-
-    """
-    with terminal_report(Path(directory) / 'search/report.json') as report:
-        return _prepare_operator(function, input_specs, directory, report, limits=limits, model=model,
-                                 prefix_certificate=prefix_certificate,
-                                 benchmark=benchmark, benchmark_fixture=benchmark_fixture)
-
-
-def _prepare_operator(function, input_specs, directory, report, *, limits, model, prefix_certificate,
-                      benchmark, benchmark_fixture):
-    _require_enabled()
+def prepare_operator(function, arguments, directory, *, limits=None, model=None):
+    """Capture once on disposable inputs, then select and verify a deployment."""
+    from .automatic_fixture import AutomaticFixture
+    from .benchmark import BenchmarkConfig
+    from .benchmark_state import AdapterError, NumericalError
     from .candidates import CandidateLimits
-    from .artifacts import official_bundle
-    from .benchmark import BenchmarkConfig, BenchmarkFixture, BenchmarkSession, NumericalError, fixture_snapshot
-    from .benchmark_state import AdapterError
+    from triton.runtime._layout_region import LayoutTuneError
 
-    if benchmark is not None and not isinstance(benchmark, BenchmarkConfig):
-        raise TypeError('benchmark must be a BenchmarkConfig')
-    if benchmark_fixture is not None and not isinstance(benchmark_fixture, BenchmarkFixture):
-        raise TypeError('benchmark_fixture must be a BenchmarkFixture')
+    _require_enabled()
     limits = limits or CandidateLimits()
     deadline = time.monotonic() + limits.wall_time_seconds
     directory = Path(directory).resolve()
-    if directory.exists() and any(directory.iterdir()): raise ContractError('Prepared operator needs a fresh directory')
-    directory.mkdir(parents=True, exist_ok=True)
-    signature = inspect.signature(function)
-    bound = signature.bind(**input_specs); bound.apply_defaults()
-    snapshot = None
-    actual = dict(bound.arguments)
-
-    def skip(bundle, reason):
-        report['benchmark'] = {'status':'skipped','reason':str(reason),'winner':'main',
-                               'validation':'not_run','config':asdict(benchmark) if benchmark else None}
-        return bundle
-
-    def retain_host(error):
-        bundle = ordinary_host_bundle(directory/'search/report.json', error, report)
-        return PreparedOperator(function,{},None,skip(bundle,error))
-
-    if benchmark is None or benchmark_fixture is None:
-        return retain_host(UnsupportedScope('Cost-model trials require explicit benchmark counts and an isolated fixture'))
-    fixture_bound = signature.bind(**benchmark_fixture.inputs); fixture_bound.apply_defaults()
-    actual = dict(fixture_bound.arguments)
-    try:
-        snapshot = fixture_snapshot(benchmark_fixture, actual, dict(bound.arguments))
-    except (AdapterError, ContractError) as error:
-        return retain_host(error)
-
-    extractor = JITHostExtractor(directory / 'frontend', deadline=deadline)
-    capture_error = None
-    try:
+    benchmark = BenchmarkConfig(warmup_runs=5, sample_runs=100)
+    with terminal_report(directory / 'search/report.json') as report:
+        fixture = AutomaticFixture(arguments)
+        extractor = JITHostExtractor(directory / 'frontend', deadline=deadline, fixture=fixture)
         try:
-            extraction = extractor.extract(function, actual)
-        except Exception as error:
-            if not extractor.original_completed: raise
-            capture_error = error
-        if snapshot is not None:
-            try:
-                snapshot.reference()
-            except NumericalError as error:
-                capture_error = error
-    finally:
-        if snapshot is not None: snapshot.restore()
-    if capture_error is not None:
-        return retain_host(capture_error)
+            extraction = extractor.extract(function, fixture.inputs)
+            if extraction.unmodeled_host_ops:
+                raise UnsupportedScope('Host reads tensor values or performs unmodeled work')
+            snapshot = fixture.snapshot(extractor)
+            check_deadline(deadline)
+        except LayoutTuneError:
+            raise
+        except (AdapterError, ContractError, NumericalError, TimeoutError) as error:
+            if not extractor.original_completed:
+                raise
+            bundle = ordinary_host_bundle(directory / 'search/report.json', error, report)
+            return PreparedOperator(function, {}, None, bundle)
 
-    if snapshot is not None and any(value.untyped_storage()._cdata not in snapshot.storages
-                                    for value in extractor.registry.objects):
-        return retain_host(UnsupportedScope('Declare every captured device allocation in the isolated fixture'))
-    if time.monotonic() >= deadline:
-        return retain_host(TimeoutError('Search budget expired after ordinary JIT capture'))
-    bundle = _search_captured_operator(extraction,directory/'search',report,limits=limits,model=model,
-        prefix_certificate=prefix_certificate,deadline=deadline)
+        bundle = _search_captured_operator(extraction, directory / 'search', report, limits=limits,
+                                           model=model, prefix_certificate=None, deadline=deadline)
+        return _measure(function, extractor, extraction, bundle, snapshot, fixture, benchmark, deadline, report)
+
+
+def _measure(function, extractor, extraction, bundle, snapshot, benchmark_fixture, benchmark, deadline, report):
+    from .artifacts import official_bundle
+    from .benchmark import BenchmarkSession
     if bundle.choice.status in ('fallback_baseline_unjudged', 'fallback_baseline_incomplete'):
         from .warp_trials import measure_ordinary_warps
         reference = PreparedOperator(function, extractor.input_specs, extraction, bundle)
@@ -416,7 +375,9 @@ def _prepare_operator(function, input_specs, directory, report, *, limits, model
         prepared.benchmark_report_path = prepared.bundle.report_path
         return prepared
     if bundle.choice.status != 'selected':
-        return PreparedOperator(function, extractor.input_specs, extraction, skip(bundle,bundle.choice.reason))
+        report['benchmark'] = dict(status='skipped', reason=bundle.choice.reason, winner='main',
+                                   validation='not_run', config=asdict(benchmark))
+        return PreparedOperator(function, extractor.input_specs, extraction, bundle)
 
     reference = official_bundle(extraction.graph, extraction.sources, bundle.report_path,
         status='benchmark_reference',reason='Ordinary JIT reference',existing_binary=True)
@@ -426,7 +387,11 @@ def _prepare_operator(function, input_specs, directory, report, *, limits, model
                                          'model': executable_observations(bundle)}
     original = PreparedOperator(function, extractor.input_specs, extraction, reference)
     contender = PreparedOperator(function, extractor.input_specs, extraction, bundle)
-    prepared, result = BenchmarkSession(original, contender, snapshot, benchmark_fixture).measure(benchmark)
+    session = BenchmarkSession(original, contender, snapshot, benchmark_fixture)
+    try:
+        prepared, result = session.measure(benchmark)
+    finally:
+        session.close()
     record_benchmark(report, prepared.bundle, result)
     prepared.benchmark_report_path = prepared.bundle.report_path
     return prepared
@@ -437,15 +402,6 @@ def ordinary_host_bundle(path, error, report):
     report.update(schema='hcu-operator-search.v3', origin='ordinary_host',
                   optimization_error={'type': type(error).__name__, 'reason': str(error)})
     return record_selection(report, WinnerBundle(None, choice, {}, path, {}))
-
-
-def search_captured_operator(extraction,directory,*,limits=None,model=None,prefix_certificate=None,
-                            deadline=None):
-    """Standalone captured-host search used by numerical evaluation."""
-    with terminal_report(Path(directory) / 'report.json') as report:
-        return _search_captured_operator(extraction, directory, report, limits=limits, model=model,
-                                         prefix_certificate=prefix_certificate,
-                                         deadline=deadline)
 
 
 def _search_captured_operator(extraction, directory, report, *, limits, model, prefix_certificate,

@@ -5,18 +5,14 @@ from math import prod
 
 from .coordinates import integer_attribute
 
-from .layout_encodings import blocked_encoding, parse_blocked
+from .layout_encodings import blocked_encoding, is_power_of_two, parse_blocked
 from .structural_graph import TensorDataflow
-
-
-def _power_of_two(value):
-    return type(value) is int and value > 0 and value & (value - 1) == 0
 
 
 def _blocked(encoding, rank, waves):
     layout = parse_blocked(encoding)
     if (layout is not None and len(layout.order) == rank
-            and all(map(_power_of_two, layout.size_per_thread + layout.threads_per_warp + layout.warps_per_cta))
+            and all(map(is_power_of_two, layout.size_per_thread + layout.threads_per_warp + layout.warps_per_cta))
             and prod(layout.threads_per_warp) == 64 and prod(layout.warps_per_cta) == waves
             and blocked_encoding(layout) == encoding):
         return layout  # Round-trip excludes unsupported CTA layouts.
@@ -101,7 +97,7 @@ def _seed_layouts(port, rank, original, validated):
 
 def _anchor_requests(op, ref, role, port, original, waves, domains):
     shape = tuple(port.get('shape', ()))
-    if (not port.get('tensor') or len(shape) not in (1, 2, 3) or not all(map(_power_of_two, shape))
+    if (not port.get('tensor') or len(shape) not in (1, 2, 3) or not all(map(is_power_of_two, shape))
             or prod(shape) == 1):
         return
     key = op['id'], ref['side'], ref['index']
@@ -113,7 +109,7 @@ def _anchor_requests(op, ref, role, port, original, waves, domains):
         tiles = tuple(geometry.get('tiles_per_warp') or (1, 1))
         old = tuple(geometry.get('warps_per_cta', ()))
         if (len(shape) != 2 or len(old) != 2 or len(instruction) != 2 or len(tiles) != 2
-                or not all(map(_power_of_two, old + instruction + tiles)) or prod(old) != original):
+                or not all(map(is_power_of_two, old + instruction + tiles)) or prod(old) != original):
             return
         span = tuple(n * t for n, t in zip(instruction, tiles))
         packings.append((old, span, None))

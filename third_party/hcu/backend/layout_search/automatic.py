@@ -1,0 +1,200 @@
+"""Synchronous first-call HCU operator preparation and atomic deployment."""
+import ast
+import fcntl
+import inspect
+import json
+import logging
+import os
+from pathlib import Path
+import tempfile
+import textwrap
+from types import ModuleType
+
+from triton import knobs
+from triton.runtime._layout_region import LayoutTuneError, require_marker
+from triton.runtime.driver import driver
+from triton.runtime.jit import JITFunction
+
+from .automatic_fixture import AutomaticFixture
+from .candidates import CANDIDATE_POLICY
+from .contracts import ContractError, identity
+from .frontend import TensorRegistry
+from .operator import check_source_guards, prepare_operator
+from .outcome import dispatch_mode
+from .prepared_cache import deployment_identity, load_prepared_operator_isolated, save_prepared_operator
+from .recording import write_record
+
+
+_LOG = logging.getLogger(__name__)
+_SAFE_CALLS = {'int', 'float', 'bool', 'len', 'min', 'max', 'range', 'tuple', 'list', 'dict', 'abs'}
+_METADATA = {'numel', 'size', 'stride', 'dim', 'element_size', 'storage_offset', 'is_contiguous',
+             'view', 'reshape', 'flatten', 'transpose', 'permute', 'narrow', 'unsqueeze', 'squeeze',
+             'new_empty', 'new_empty_strided', 'item'}
+
+
+def _operator_source(function):
+    try:
+        source = textwrap.dedent(inspect.getsource(function))
+        definition = ast.parse(source).body[0]
+    except (OSError, TypeError, SyntaxError) as error:
+        raise LayoutTuneError("HCU tuning requires an inspectable Python operator") from error
+    closure = inspect.getclosurevars(function)
+    bindings = {**closure.globals, **closure.nonlocals}
+    dependencies = {}
+    for name, value in bindings.items():
+        if isinstance(value, JITFunction):
+            dependencies[name] = (value.cache_key, getattr(value, '_hcu_layout_tune', False))
+        elif isinstance(value, ModuleType):
+            dependencies[name] = value.__name__
+        elif getattr(value, '_hcu_layout_operator', False):
+            raise LayoutTuneError(f"{function.__qualname__}: nested operator {name}")
+        elif value is None or type(value) in (str, int, float, bool, tuple):
+            dependencies[name] = value
+        else:
+            raise LayoutTuneError(f"Cannot isolate external binding {name}")
+    for statement in definition.body:
+        if isinstance(statement, (ast.If, ast.Return, ast.For, ast.While, ast.Match)):
+            break
+        call = getattr(statement, 'value', None)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Subscript):
+            name = call.func.value
+            if isinstance(name, ast.Name) and isinstance(bindings.get(name.id), JITFunction):
+                kernel = bindings[name.id]
+                if not getattr(kernel, '_hcu_layout_tune', False):
+                    raise LayoutTuneError(f"{function.__qualname__}: unmarked kernel {kernel.__name__} "
+                                          f"at source line {call.lineno}")
+    # A Python host may allocate and make views. Reject mutation and opaque
+    # calls before it can reach a global object, stream or random generator.
+    for statement in definition.body:
+        for node in ast.walk(statement):
+            if isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete, ast.With, ast.Try,
+                                 ast.Yield, ast.YieldFrom, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom)):
+                raise LayoutTuneError(f"Unsupported host effect at line {node.lineno}")
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+                raise LayoutTuneError(f"Cannot isolate host writes at line {node.lineno}")
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func
+            if isinstance(callee, ast.Subscript):
+                if not isinstance(callee.value, ast.Name) or not isinstance(bindings.get(callee.value.id), JITFunction):
+                    raise LayoutTuneError(f"Unsupported indirect launch at line {node.lineno}")
+                continue
+            if isinstance(callee, ast.Name) and callee.id in _SAFE_CALLS and callee.id not in bindings:
+                continue
+            if isinstance(callee, ast.Attribute):
+                owner = bindings.get(callee.value.id) if isinstance(callee.value, ast.Name) else None
+                if owner is None and callee.attr in _METADATA:
+                    continue
+                if isinstance(owner, ModuleType) and callee.attr in {
+                    'torch': {'empty', 'empty_like', 'empty_strided'},
+                    'triton': {'cdiv', 'next_power_of_2'},
+                    'math': {'ceil', 'floor', 'prod'},
+                }.get(owner.__name__, ()):
+                    continue
+            raise LayoutTuneError(f"Unsupported host call at line {node.lineno}")
+    return source, dependencies
+
+
+def _input_key(function, arguments):
+    source, dependencies = _operator_source(function)
+    registry = TensorRegistry()
+    specs = registry.convert(arguments)
+    sizes = [v.untyped_storage().nbytes() for v in registry.objects]
+    return identity((CANDIDATE_POLICY, deployment_identity(), driver.active.get_current_device(),
+                     function.__module__, function.__qualname__, source, dependencies, specs, sizes))
+
+
+def _publish(prepared, temporary, destination):
+    """Publish only the sealed frontend and the binary closure of the winner."""
+    report_path = prepared.bundle.report_path
+    report = json.loads(report_path.read_text())
+    pool = report.get('candidate_pool', {})
+    lowering = report.get('lowering', {})
+    summary = {
+        'policy': CANDIDATE_POLICY,
+        'baseline': report.get('baseline_preflight', {}).get('reference_available'),
+        'proposals': pool.get('raw_operator_proposals'),
+        'admission': pool.get('structure_admission', {}),
+        'variants': pool.get('local_variants'),
+        'mappings': len(pool.get('plans', ())),
+        'joint_trials': pool.get('search_domain', {}).get('joint_trials', {}),
+        'scored': lowering.get('model_candidate_count'),
+        'batches': report.get('scoring_batches', ()),
+        'continued': len(report.get('isa_materialization', {}).get('materialized_for_selection', ())),
+        'benchmark': {k: v for k, v in report.get('benchmark', {}).items()
+                      if k in ('status', 'validation', 'winner', 'reason', 'median_us', 'trials')},
+        'choice': prepared.bundle.choice.status,
+        'reason': prepared.bundle.choice.reason,
+        'timings_seconds': report.get('timings_seconds', {}),
+    }
+    _LOG.info("HCU layout %s", summary)
+    write_record(report_path, summary)
+    manifest = save_prepared_operator(prepared)
+    record = json.loads(manifest.read_text())
+    staging = temporary / "published"
+    for relative in (*record['files'], "prepared.json"):
+        path = staging / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.link(manifest.parent / relative, path)
+    if destination.exists():
+        destination.rename(temporary / "stale")
+    staging.rename(destination)
+
+
+def _prepare(function, arguments, root, key):
+    destination = root / key
+    if (destination / 'prepared.json').is_file():
+        try:
+            fixture = AutomaticFixture(arguments)
+            prepared = load_prepared_operator_isolated(function, arguments, destination, fixture=fixture)
+            if dispatch_mode(prepared.bundle.choice) == 'bound_calls':
+                prepared._load(fallback=False)
+            _LOG.info("HCU layout disk hit %s", key)
+            return prepared
+        except LayoutTuneError:
+            raise
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            _LOG.info("HCU layout cache miss %s", error)
+    with tempfile.TemporaryDirectory(prefix='prepare-', dir=root) as work:
+        temporary = Path(work)
+        prepared = prepare_operator(function, arguments, temporary / 'search-run')
+        if prepared.extraction is None:
+            _LOG.info("HCU layout official fallback %s", prepared.bundle.choice.reason)
+            return prepared
+        if dispatch_mode(prepared.bundle.choice) == 'bound_calls':
+            prepared._load(fallback=False)
+        _publish(prepared, temporary, destination)
+        return prepared
+
+
+def call_operator(function, args, kwargs, cache):
+    target = driver.active.get_current_target()
+    if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
+        raise LayoutTuneError("HCU layout tuning requires gfx936 and Wave64")
+    bound = inspect.signature(function).bind(*args, **kwargs)
+    bound.apply_defaults()
+    arguments = dict(bound.arguments)
+    key = _input_key(function, arguments)
+    root = Path(knobs.cache.dir) / 'hcu-layout-v13'
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / (key + '.lock')).open('a+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prepared = cache.get(key)
+        if prepared is not None:
+            try:
+                check_source_guards(prepared.extraction, source_cache=prepared._source_guard_cache)
+                for index, kernel in enumerate(prepared.extraction.jit_functions, 1):
+                    require_marker(kernel, index)
+            except ContractError:
+                del cache[key]
+                prepared = None
+        if prepared is None:
+            prepared = _prepare(function, arguments, root, key)
+            if prepared.extraction is not None:
+                cache[key] = prepared
+                if len(cache) > 32:
+                    cache.popitem(last=False)
+        else:
+            _LOG.info("HCU layout memory hit %s", key)
+    # No fallback or retry is legal after entering the real function.
+    return prepared(*args, **kwargs)

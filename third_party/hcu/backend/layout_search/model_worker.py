@@ -115,12 +115,29 @@ def score_one(candidate_id, task):
         memo.evidence_handles.clear()
 
 
+def score_in_batches(candidates, score_group, size, on_batch):
+    """Schedule bounded groups while preserving one comparison and refinement domain."""
+    rows = {}
+    for offset in range(0, len(candidates), size):
+        group = candidates[offset:offset + size]
+        ids = [candidate['id'] for candidate in group]
+        scores = score_group(group)
+        if scores.keys() != set(ids) or rows.keys() & scores.keys() or len(scores) != len(ids):
+            raise ValueError('A scoring batch must cover its own candidates exactly once')
+        rows.update((cid, scores[cid]) for cid in ids)
+        finished = sum(row.get('execution_status') == 'completed' for row in scores.values())
+        on_batch(dict(offset=offset, count=len(group), completed=finished,
+                      remaining=len(candidates) - len(rows)))
+    return rows
+
+
 def run_request(a, executor):
     """Score one immutable TTGIR request with bounded CPU concurrency."""
     from _hcu_ttgir_model_task.budget import check_deadline, remaining
     from _hcu_ttgir_model_task.search import _write_json
     from _hcu_ttgir_model_task.recording import ProgressWriter
     from _hcu_ttgir_model_task.model_adapter import prepared_ttgir_payloads
+    from _hcu_ttgir_model_task.operator_trials import SCORE_BATCH_SIZE
     from cost_model_ttgir.execution import execution_scope, fast_prediction
     from cost_model_ttgir.storage import identity
     check_deadline(a.deadline)
@@ -151,7 +168,7 @@ def run_request(a, executor):
         return {'status':'unscorable','score':None,'execution_status':status,
                 'reason_code':'execution_timeout' if status=='timed_out' else 'execution_failure',
                 'reason':str(error),'analysis_invoked':False}
-    def score_batch(candidates):
+    def score_group(candidates):
         rows={}; pending={}; keys={}
         def collect(done):
             for future in done:
@@ -204,6 +221,16 @@ def run_request(a, executor):
         for candidate in requested:
             rows.setdefault(candidate['id'],unavailable('Search score budget exhausted'))
         return rows
+
+    batches = []
+    def record_batch(batch):
+        batches.append(batch)
+        if len(request['candidates']) > SCORE_BATCH_SIZE:
+            progress(dict(event='score_batch', **batch), final=True)
+
+    def score_batch(candidates):
+        return score_in_batches(candidates, score_group, SCORE_BATCH_SIZE, record_batch)
+
     try:
         with execution_scope(a.output_mode, selection_only=True):
             result=predictor._predict(request,score_batch=score_batch)
@@ -214,6 +241,7 @@ def run_request(a, executor):
         result['compiler_operator_scope']=request.get('comparison_kind')=='complete_compiler_operator_plan'
         result['inter_kernel_state_model']='serial_stage_sum_with_verified_bindings; no cache-state simulation'
         result['compiler_scoring_adapter']={'version':'ttgir-batches.v1','workers':a.jobs,
+            'batches':batches,
             'source_selection_unchanged':True,'completed_scores':len(completed),'output_mode':a.output_mode,
             'service_pid':os.getpid(),
             'unfinished_scores':sum(not f.done() for f in active),

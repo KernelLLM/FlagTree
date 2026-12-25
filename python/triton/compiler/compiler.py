@@ -273,7 +273,7 @@ def compile(src, target=None, options=None, _env_vars=None):
     _flagprism.apply_compile_options(raw_options)
     options = backend.parse_options(raw_options)
     layout_options = None
-    if (knobs._HCU_LAYOUT_SEARCH_ENABLED and not ir_source
+    if (knobs.enable_layout_tuning and not ir_source
             and (target.backend, target.arch, target.warp_size) == ("hip", "gfx936", 64)):
         layout_options = options
     # create cache manager

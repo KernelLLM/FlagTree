@@ -1,5 +1,5 @@
 """Layout requests from the immutable planning snapshot and natural closure."""
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from itertools import pairwise
 from math import gcd, prod
@@ -10,11 +10,13 @@ from .coordinates import coordinate_requests, integer_attribute, permutation_att
 from .layout_encodings import LinearSpec, linear_encoding, parse_blocked, parse_mfma
 from .physical_layout import ordered_physical_key
 from .proposal import Proposal, global_memory, data_ports, role_ports
-from .interface_probes import interface_probes
-from .structural_graph import TensorDataflow
+from .interface_probes import interface_probes, reduction_publication
+from .structural_graph import TensorDataflow, matrix_tile_capacity
 
 
 from .candidate_rules import HEURISTIC_RULES
+from .cohort_probes import cohort_probes, merged_readers
+from .matrix_probes import matrix_strips, packet_boundary
 
 RESOURCES = ('register', 'lane', 'warp', 'block')
 WIDTH_FACTS = ('contiguity', 'alignment_elements', 'mask_run')
@@ -77,15 +79,89 @@ def straight_line_tile_elements(catalog):
                 for _, port in data_ports(op)), default=0)
 
 
+def loop_expansion(catalog):
+    """Identify loops where more waves mostly replicate a recurring vector."""
+    operations = catalog['operations']
+    wave_size = catalog.get('wave_size')
+    if not wave_size or not any(op['name'] in ('scf.for', 'scf.while') for op in operations):
+        return None
+    if any(op['kind'] in ('coupled-compute', 'hard-atomic') or
+           op['name'] in ('tt.scan', 'tt.call', 'func.call', 'ttg.local_alloc') for op in operations):
+        return None
+    reads, writes = [], []
+    reductions = Counter()
+    for op in operations:
+        if global_memory(op):
+            for key, port in data_ports(op):
+                (reads if key[1] == 'result' else writes).append(tuple(port['shape']))
+        if op['name'] == 'tt.reduce':
+            for _, port in role_ports(op, 'reduce-input'):
+                shape = tuple(port['shape'])
+                axis = _axis(op, shape)
+                if axis is not None:
+                    reductions[len(shape), shape[axis]] += 1
+    if not reads or not writes:
+        return None
+    # Require multiple streams. A single load/store loop may distribute
+    # independent work even if the visible tensor has only a few elements.
+    shape = reads[0]
+    original = catalog['num_warps']
+    if (len(reads) + len(writes) > 2 and len(shape) == 1 and
+            all(s == shape for s in (*reads, *writes)) and
+            1 < shape[0] <= wave_size * original and
+            all(prod(p['shape']) <= shape[0] for op in operations
+                for p in (*op['operands'], *op['results']) if p.get('tensor'))):
+        return 'uniform-vector-loop', original
+
+    # Repeated scalar and row reductions sharing a long inner extent.
+    # Preserve the adjacent launch above both vector coverage and the
+    # original topology. Larger launches still get their natural controls.
+    paired = [width for (rank, width), count in reductions.items()
+              if rank == 1 and count > 1 and reductions[2, width] > 1 and width > wave_size]
+    if paired:
+        return 'recurrent-reduction', 2 * max(original, (max(paired) + wave_size - 1) // wave_size)
+    return None
+
+
 def single_matrix_wave_tiles(catalog):
     matrices = [port for op in catalog['operations'] for _, port in role_ports(op, 'mma-result')
                 if port.get('matrix_geometry')]
     if len(matrices) != 1:
         return 0
-    port, = matrices
-    geometry = port['matrix_geometry']
-    spans = (size * count for size, count in zip(geometry['instruction_shape'], geometry['tiles_per_warp']))
-    return prod((extent + span - 1) // span for extent, span in zip(port['shape'], spans))
+    capacity = matrix_tile_capacity(matrices[0])
+    return prod(capacity) if capacity else 0
+
+
+def matrix_reduction_expansion(space):
+    """Find the launch boundary for dots sharing the surviving reduction axis."""
+    matrices = space.ownership.get('matrix_roots', ())
+    reductions = space.ownership.get('owned_reductions', ())
+    if len(matrices) < 2 or not reductions:
+        return None
+    outputs = [p for dot in matrices for _, p in role_ports(space.graph.operations[dot], 'mma-result')]
+    tiles = [matrix_tile_capacity(p) for p in outputs]
+    if len(tiles) != len(matrices) or not all(tiles):
+        return None
+    components = {space.dataflow.coordinate_component(p['value_id']) for p in outputs}
+    survivors = set()
+    for ident in reductions:
+        op = space.graph.operations[ident]
+        for _, port in role_ports(op, 'reduce-input'):
+            axis = _axis(op, port['shape'])
+            if (len(port['shape']) != 2 or axis is None or
+                    space.dataflow.coordinate_component(port['value_id']) not in components):
+                return None
+            survivors.add((1 - axis, port['shape'][1 - axis]))
+    if len(survivors) != 1:
+        return None
+    (axis, extent), = survivors
+    if any(p['shape'][axis] != extent for p in outputs):
+        return None
+    # Beyond the first split across the reduced dimension, the row
+    # statistics have to cross additional waves for each dependent dot.
+    # Always retain the original launch and complete natural controls.
+    coverage = min(max(map(prod, tiles)), 2 * max(tile[axis] for tile in tiles))
+    return 'matrix-reduction', max(space.original_wave, coverage)
 
 
 def _one_role(op, role):
@@ -659,7 +735,9 @@ def _edge_proposals(graph, op):
         yield Proposal(((*key, port['encoding']),), 'handoff', 'producer-owner', witness=witness)
         for layout in sorted(requested - {port['encoding']}):
             compatible = tuple((*p, layout) for p in peers if graph.port(*p)['encoding'] == layout)
-            if len(compatible) > 1:
+            if len(compatible) > 1 or len(requested) > 1:
+                # A conversion on a branch is a port choice. A whole-op
+                # barrier can freeze unrelated SCF fields on the same user.
                 cuts = tuple(p for p in peers if graph.port(*p)['encoding'] != layout)
                 yield Proposal(((*key, layout), *compatible), 'handoff', 'compatible-consumers',
                                preserve_ports=cuts, witness=witness)
@@ -818,12 +896,6 @@ def _matrix_suppliers(graph, dot, *, joint):
     """Match the physical fragment only across edges that preserve coordinates."""
     for role in ('mma-lhs', 'mma-rhs'):
         for operand_key, operand in role_ports(dot, role):
-            # Pin the read and the intervening views together. The native
-            # memory relation also binds the pointer, mask and fallback value.
-            if path := operand.get('lds_bypass'):
-                roots = tuple((step['operation'], 'result', 0, step['encoding']) for step in path)
-                yield Proposal(roots, 'matrix', 'matrix-lds-bypass', (dot['id'],), True,
-                               witness=(roots[0][:3], operand_key))
             contract = operand.get('instruction_operand')
             if not contract or not operand.get('physical') or len(operand['shape']) != 2:
                 continue
@@ -869,6 +941,13 @@ def _matrix_suppliers(graph, dot, *, joint):
                             yield Proposal((root, (*operand_key, operand['encoding'])), 'matrix',
                                            'fixed-fragment-and-supplier', isolate=True,
                                            contributors=('matrix',), witness=witness)
+                    if joint and global_memory(op):
+                        middle = packet_boundary(physical, fragment, k, contract['k_width'])
+                        if middle and middle != port['encoding']:
+                            yield Proposal(((*source, middle), (*operand_key, operand['encoding'])),
+                                           'matrix', 'fixed-fragment-and-supplier', isolate=True,
+                                           contributors=('matrix',),
+                                           witness=(source, operand_key, 'packet-boundary', contract['k_width']))
                     break
                 tensors = [p for p in op['operands'] if p.get('tensor')]
                 if (op['name'] not in ('ttg.convert_layout', 'tt.fp_to_fp', 'arith.extf', 'arith.truncf',
@@ -886,13 +965,7 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
     spans = tuple(m * t for m, t in zip(geometry['instruction_shape'], geometry['tiles_per_warp']))
     useful = [axis for axis, extent in enumerate(port['shape']) if extent > 1]
     lineage = set(op.get('lineage_ids', ()))
-    placements = {}
-    if not late:
-        if balanced := port.get('balanced_warps_per_cta'):
-            placements[tuple(balanced)] = 'matrix-balanced-parent'
-        for moved in _wave_moves(waves, port['shape'], spans, useful):
-            placements.setdefault(moved, 'matrix-parent')
-    for placement, reason in placements.items():
+    for placement in _wave_moves(waves, port['shape'], spans, useful) if not late else ():
         roots = [(*key, _change_fields(port['encoding'], warpsPerCTA=placement))]
         for other in graph.operations.values():
             if other is op or not lineage.intersection(other.get('lineage_ids', ())):
@@ -901,9 +974,9 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
             if p and p.get('matrix_geometry') and p['matrix_geometry']['warps_per_cta'] == list(waves):
                 roots.append((*peer, _change_fields(p['encoding'], warpsPerCTA=placement)))
         if all(root[3] for root in roots):
-            yield Proposal(tuple(roots), 'matrix', reason, witness=tuple(sorted(lineage)))
+            yield Proposal(tuple(roots), 'matrix', 'matrix-parent', witness=tuple(sorted(lineage)))
             if terminals and not repartition:
-                yield Proposal(tuple(roots), 'matrix', reason + '-fixed-endpoints', isolate=True,
+                yield Proposal(tuple(roots), 'matrix', 'matrix-parent-fixed-endpoints', isolate=True,
                                witness=tuple(sorted(lineage)))
     for role in ('mma-lhs', 'mma-rhs') if late else ():
         for _, operand in role_ports(op, role):
@@ -1053,6 +1126,9 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
             for encoding, reason in _collective_moves(collective, _axis(op, collective['shape'])):
                 add(collective_key, collective, encoding, 'collective', reason)
         if 'collective' in enabled and op['name'] == 'tt.reduce':
+            if (collective and not late and {'memory', 'handoff'} <= enabled
+                    and not ownership.get('matrix_roots')):
+                yield from reduction_publication(graph, flow, op, _axis(op, collective['shape']))
             for result, output in role_ports(op, 'reduce-result'):
                 for user in graph.uses.get(output['value_id'], ()):
                     desired = graph.port(*user)
@@ -1135,6 +1211,10 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
         for action in _joint_proposals(graph, local, flow, deadline):
             if action.rule in enabled:
                 yield action
+    if not late and {'handoff', 'memory', 'wave'} <= enabled:
+        yield from cohort_probes(graph, flow, collective='collective' in enabled)
+    if late and {'matrix', 'wave', 'shared'} <= enabled:
+        yield from matrix_strips(graph, flow)
 
 
 def _compensated_tiles(graph, local):
@@ -1186,6 +1266,7 @@ def _joint_proposals(graph, proposals, flow, deadline):
             by_port[root[:3]].setdefault((proposal.rule, root[3]), proposal)
     coordinates = graph.coordinates
     sources = defaultdict(list)
+    cohorts = defaultdict(set)
     for port, variants in by_port.items():
         if port[1] == 'result' and global_memory(graph.operations[port[0]]):
             sources[port[0]].append((port, variants))
@@ -1237,3 +1318,29 @@ def _joint_proposals(graph, proposals, flow, deadline):
                     contributors = tuple(dict.fromkeys((rule, *(name for name, _ in matching))))
                     yield Proposal((p.roots[0], q.roots[0]), 'handoff', 'producer-consumer',
                                    preserve, True, contributors, (origin['value_id'], target['value_id']))
+                    if (not preserve and len(target['shape']) == 1 and
+                            origin.get('encoding') == target.get('encoding')):
+                        group = (encoding, tuple(target['shape']), target.get('element_type'), target['encoding'])
+                        cohorts[group].add((source, port))
+
+    # A fan-in followed by a fan-out may require *all* payloads to agree.
+    # Pairwise edits leave the other paths cutting back to the old layout.
+    # Require a complete set of proven paths, never fill in a missing edge.
+    for (encoding, *_), edges in cohorts.items():
+        reads = sorted({a for a, _ in edges})
+        writes = sorted({b for _, b in edges})
+        if len(edges) != len(reads) * len(writes):
+            continue
+        reason = 'coherent-payload'
+        if len(edges) <= len(reads) + len(writes):
+            # A single output cannot form a dense bipartite graph. Its
+            # independent readers may still feed one pointwise epilogue.
+            # Only group a proven fan-in in the separate scalar-sum view.
+            if (len(reads) < 2 or len(writes) != 1 or
+                    graph.catalog.get('structural_mode') != 'scalar-views'):
+                continue
+            yield from merged_readers(graph, reads, writes[0], encoding)
+            reason = 'terminal-fan-in'
+        pins = tuple((*key, encoding) for key in (*reads, *writes))
+        yield Proposal(pins, 'handoff', reason, isolate=True,
+                       witness=(len(reads), len(writes)))

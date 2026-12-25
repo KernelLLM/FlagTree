@@ -1,6 +1,6 @@
 #pragma once
 
-#include "triton/Dialect/TritonGPU/Transforms/LayoutPlanning.h"
+#include "HCULayout/LayoutPlanning.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "mlir/IR/BuiltinTypes.h"

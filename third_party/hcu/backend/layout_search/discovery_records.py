@@ -96,7 +96,7 @@ def shared_snapshot_key(compiler, request):
     from .contracts import identity
     return identity((compiler.catalog['module_fingerprint'], compiler.codegen_identity,
                      request['source_sha256'], request['options'],
-                     tuple(request.get(k) for k in ('candidate_policy', 'heuristic_rules', 'catalog_seeds', 'wave_requests', 'request_cap', 'original_num_warps', 'dedicated_matrix'))))
+                     tuple(request.get(k) for k in ('candidate_policy', 'controls_only', 'catalog_seeds', 'wave_requests', 'request_cap', 'original_num_warps', 'dedicated_matrix'))))
 
 
 class SharedDiscovery:

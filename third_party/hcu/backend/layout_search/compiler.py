@@ -50,7 +50,7 @@ def check_search_scope(text):
 def pipeline_identity():
     """Bind compiler sessions and cached artifacts to the HCU lowering settings."""
     from triton import knobs
-    return {'policy': 'hcu-single-region.v5',
+    return {'policy': 'layout-static.v13',
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
                 'use_block_pingpong', 'use_in_thread_transpose', 'use_async_copy',
@@ -88,6 +88,26 @@ def executable_identity(assembly_sha256, abi, metadata):
 
 class CandidateLoweringError(RuntimeError):
     pass
+
+
+class LDSCapacityError(CandidateLoweringError):
+    """The gfx936 allocator reported more LDS than a CTA can launch with."""
+
+
+def check_lds_capacity(metadata):
+    # The backend reads ttg.shared after allocating all live buffers and
+    # exchange scratch. Individual descriptor sizes cannot prove this.
+    size = metadata.get('shared')
+    if type(size) is int and size > 64 * 1024:
+        raise LDSCapacityError(f'gfx936 CTA requires {size} bytes of LDS, maximum 65536')
+
+
+class EmptySharedFactory(CandidateLoweringError):
+    """A completed global factory pass left the materialized snapshot intact."""
+
+    def __init__(self, fingerprint):
+        super().__init__('No private LDS descriptor changed')
+        self.fingerprint = fingerprint
 
 
 @dataclass(frozen=True)
@@ -149,6 +169,8 @@ def cached_codegen_stage(cache, codegen_identity, name, source, metadata, comput
         metadata.clear()
         metadata.update(restored)
         metadata.update(trace)
+    if name == 'llvm':
+        check_lds_capacity(metadata)
     return files['output'].decode()
 
 
@@ -219,14 +241,29 @@ class ContinuationSession:
         return cached
 
 
-def continue_variant_isa(source, artifact_root, *, progress=None, session=None):
+def verify_selection(directory, selection):
+    """Only the scored variants in the winning operator may enter codegen."""
+    directory = Path(directory)
+    if not selection or not selection.get('plan_id'):
+        raise ContractError('Missing model selection for continuation')
+    manifest = json.loads((directory / 'manifest.json').read_text())
+    variant = manifest['variant_id']
+    calls = selection['calls']
+    matches = [call for call in calls if call['variant'] == variant]
+    if not matches or any(call['sha256'] != file_sha256(directory / 'final.ttgir') for call in matches):
+        raise ContractError('Unselected variant or changed final TTGIR')
+
+
+def continue_variant_isa(source, artifact_root, *, selection, progress=None, session=None):
     """Only final IR and codegen context cross this boundary, never a search plan."""
     import fcntl
     import tempfile
     from .artifacts import read_verified_variant
 
+    verify_selection(source, selection)
     original = read_verified_variant(source, stage='ttgir')
     if original.stage == 'isa':
+        check_lds_capacity(original.metadata)
         return original
     from .serde import restore_canonical
     context = restore_canonical(json.loads((original.directory/'continuation.json').read_text()))
@@ -241,6 +278,7 @@ def continue_variant_isa(source, artifact_root, *, progress=None, session=None):
             if existing.id != original.id or any(file_sha256(destination/name) != file_sha256(original.directory/name)
                     for name in ('final.ttgir', 'kernel-abi.json', 'continuation.json')):
                 raise ContractError('Cached executable does not match the scored TTGIR and ABI')
+            check_lds_capacity(existing.metadata)
             return existing
         with tempfile.TemporaryDirectory(prefix='.lower-', dir=parent) as temporary:
             directory = Path(temporary) / original.id
@@ -460,8 +498,8 @@ class KernelCompiler:
         elif late_pipeline or original_pipeline:
             self.planning = self.backend.make_ttgir(module, initial_metadata, self.options)
         else:
-            self.planning = self.backend.make_layout_planning_ttgir(
-                module, initial_metadata, self.options, candidate_mode=candidate_mode)
+            from .pipeline import make_layout_planning_ttgir
+            self.planning = make_layout_planning_ttgir(module, initial_metadata, self.options)
         self.planning.context = self.context
         if post_structure:
             self.structural_source_ir = self.planning.str()
@@ -512,6 +550,8 @@ class KernelCompiler:
         self.constructor_times['planning']=time.monotonic()-begin
         begin=time.monotonic()
         same_snapshot = prefix is not None and prefix.planning is self.planning
+        self._shared_inputs = prefix._shared_inputs if same_snapshot else OrderedDict()
+        self.shared_input_hits = 0
         self.session = None
         if same_snapshot:
             self.session = prefix.session
@@ -610,8 +650,23 @@ class KernelCompiler:
             self._guidance_session = self.hcu.layout.guidance_session(self.planning)
         return json.loads(self._guidance_session(operation, side, index, encoding))
 
+    def _shared_input(self, encoded):
+        cache = self._shared_inputs
+        if encoded in cache:
+            cache.move_to_end(encoded)
+            self.shared_input_hits += 1
+            return cache[encoded]
+        module = self.materialization_session(encoded)
+        module.context = self.context
+        cache[encoded] = module, module.str()
+        # Descriptor modes revisit a small window of complete assignments.
+        if len(cache) > 32:
+            cache.popitem(last=False)
+        return cache[encoded]
+
     def materialize(self, specification):
         verified = False
+        cached_input = False
         if self.original_pipeline:
             # The ordinary full pipeline already contains lowered backend ops
             # outside the searchable prefix. Its baseline is immutable, not a
@@ -623,8 +678,13 @@ class KernelCompiler:
         else:
             materializer = getattr(self, 'materialization_session', None)
             if materializer is not None:
-                encoded = self.materialization_encoder.encode(specification)
-                module = materializer(json.dumps(encoded, separators=(',', ':')))
+                encoded = json.dumps(self.materialization_encoder.encode(specification), separators=(',', ':'))
+                cached_input = (getattr(self, 'deferred_shared_interfaces', False)
+                                and getattr(self, 'session', None) is not None)
+                if cached_input:
+                    module, self.structural_source_ir = self._shared_input(encoded)
+                else:
+                    module = materializer(encoded)
             else:
                 module = self.hcu.layout.materialize(
                     self.planning, json.dumps(specification, separators=(',', ':')))
@@ -635,20 +695,23 @@ class KernelCompiler:
             verified = True
         if getattr(self, 'deferred_scalar_views', False) or getattr(self, 'deferred_shared_interfaces', False):
             module.context = self.context
-            self.structural_source_ir = module.str()
+            if not cached_input:
+                self.structural_source_ir = module.str()
             mode = 'scalar-views' if self.deferred_scalar_views else self.structural_mode
             module, raw = self.hcu.layout.pack_static_fields(module, mode)
             self.structural_proof = json.loads(raw)
             if self.deferred_shared_interfaces and not self.structural_proof['groups']:
+                proof = self.structural_proof
+                if (mode == 'shared-interfaces' and proof.get('schema') == 'hcu-shared-interface.v1'
+                        and proof.get('mode') == mode and proof.get('ir_stage') == 'ttgir'
+                        and proof.get('source_fingerprint')
+                        and proof['source_fingerprint'] == proof.get('transformed_fingerprint')):
+                    raise EmptySharedFactory(proof['source_fingerprint'])
                 raise CandidateLoweringError('No private LDS descriptor changed')
             self.structural_ttir = module.str()
             self.structural_ir_stage = 'ttgir'
             verified = False
         module.context = self.context
-        if 'dot_supply' in specification:
-            from .dot_supply import apply_supply
-            module = apply_supply(self, module, specification['dot_supply'])
-            verified = False
         if not verified and not module.verify():
             raise CandidateLoweringError('Materialized candidate failed native verification')
         return module
@@ -745,11 +808,6 @@ class KernelCompiler:
                 roles = set(op.get('semantic_roles', ())).intersection(PRIMARY_ROLES)
                 if roles and any(port.get('tensor') for side in ('operands', 'results') for port in op[side]):
                     edited[op['id']] = roles
-        supply = specification.get('dot_supply')
-        if supply:
-            for origin in supply['descriptors']:
-                if origin.startswith('supply'):
-                    edited[origin] = {'load-value'}
         materialized = facts(module, edited)
         expected = capture_expectations(self.catalog, specification, materialized, edited=edited)
         times['materialized_facts'] = time.monotonic() - begin
@@ -763,7 +821,8 @@ class KernelCompiler:
         if not self.original_pipeline and not getattr(self, 'late_pipeline', False) and \
                 getattr(self, 'source_stage', 'ttir') == 'ttir':
             try:
-                module = self.backend.make_layout_suffix(module, metadata, self.options)
+                from .pipeline import make_layout_suffix
+                module = make_layout_suffix(module, metadata, self.options)
             except RuntimeError as error:
                 if str(error) != 'PassManager::run failed':
                     raise
@@ -779,7 +838,10 @@ class KernelCompiler:
         if not self.original_pipeline:
             if not self.candidate_normalization_supported:
                 raise ContractError('Candidate normalization requires the matching private native build')
-            normalized, proof = self.hcu.layout.canonicalize_physical_encodings(module)
+            try:
+                normalized, proof = self.hcu.layout.canonicalize_physical_encodings(module)
+            except ValueError as error:
+                raise CandidateLoweringError(str(error)) from error
             normalized.context = self.context
             physical_normalization = json.loads(proof)
             if physical_normalization.get('changed'):
@@ -807,8 +869,8 @@ class KernelCompiler:
         begin = time.monotonic()
         lowered = facts(module, expected)
         certificate = asdict(audit_lowered_anchors(expected, lowered))
-        if supply or getattr(self, 'deferred_shared_interfaces', False):
-            expected_shared = supply['descriptors'] if supply else {
+        if getattr(self, 'deferred_shared_interfaces', False):
+            expected_shared = {
                 origin: group['new_encoding'] for group in self.structural_proof['groups']
                 for origin in group.get('origins', ())}
             if not expected_shared:
@@ -871,6 +933,7 @@ def verified_binary_path(directory,variant_id):
 def finalize_variant_binary(lowered,*,backend=None,options=None,cache=None):
     """One cached-binary check and linker path for all compiler entry points."""
     import fcntl
+    check_lds_capacity(lowered.metadata)
     directory = lowered.directory
     cached = verified_binary_path(directory, lowered.id)
     if cached is not None:
@@ -884,6 +947,7 @@ def finalize_variant_binary(lowered,*,backend=None,options=None,cache=None):
 
 
 def _link_variant_binary(lowered, backend, options, cache):
+    check_lds_capacity(lowered.metadata)
     directory = lowered.directory
     destination = directory/'kernel.hsaco'
     binary_manifest = directory/'binary-manifest.json'

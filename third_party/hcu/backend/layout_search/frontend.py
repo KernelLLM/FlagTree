@@ -43,6 +43,7 @@ class FrontendExport:
     frontend_identity: str
     jit_identity: dict | None = None
     occurrence_record: Path | None = None
+    written_arguments: tuple[int, ...] = ()
 
 
 def bind_frontend_abi(abi, values, *, callsite, descriptor_expansions=None):
@@ -237,6 +238,7 @@ class _SpecializationExport:
     ttir_sha256: str
     public_abi: tuple[dict, ...]
     frontend_identity: str
+    written_arguments: tuple[int, ...]
 
 
 def _export_specialization(kernel, packed_options, directory, *, reference=None):
@@ -277,7 +279,8 @@ def _export_specialization(kernel, packed_options, directory, *, reference=None)
                     'same_public_abi': True, 'same_ttir': 'bytes' if binding == digest else 'native-nondebug-ir'}
     export_official_variant(kernel, directory / 'official', binding, abi, **(
         {'warp_binding': evidence} if evidence is not None else {}))
-    return _SpecializationExport(KernelSource(path, packed_options), digest, abi, kernel.src.hash())
+    writes = tuple(hcu.layout.written_arguments(module))
+    return _SpecializationExport(KernelSource(path, packed_options), digest, abi, kernel.src.hash(), writes)
 
 
 def export_jit_specialization(jit_function, values, grid, directory, *, callsite, options=None,
@@ -348,7 +351,7 @@ def export_jit_specialization(jit_function, values, grid, directory, *, callsite
     if _specializations is not None:
         _specializations[key] = spec
     return FrontendExport(call, spec.source, controls, tensors, abi, spec.frontend_identity, jit_identity,
-                          occurrence_record)
+                          occurrence_record, spec.written_arguments)
 
 
 def export_official_variant(kernel,directory,source_sha256,abi, *, warp_binding=None):

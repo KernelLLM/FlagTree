@@ -25,6 +25,7 @@ def verify_materializations(compiler, items, directory, *, progress=None, publis
     environment = identity((getattr(compiler, 'codegen_identity', compiler.compilation_identity),
                             getattr(compiler, 'initial_metadata', {}), continuation))
     results = []
+    initial_hits = getattr(compiler, 'shared_input_hits', 0)
     choices = {}
     last_progress = -float('inf')
     accepted = 0
@@ -155,10 +156,12 @@ def verify_materializations(compiler, items, directory, *, progress=None, publis
         except Exception as error:
             if storage_full(error):
                 raise
-            from .compiler import CandidateLoweringError
+            from .compiler import CandidateLoweringError, EmptySharedFactory
             rejected=isinstance(error,(ValueError,CandidateLoweringError))
             row.update(status='rejected' if rejected else 'unfinished',execution_status='completed' if rejected else 'failed',
                        error_type=type(error).__name__, reason=str(error))
+            if isinstance(error, EmptySharedFactory):
+                row['empty_shared_factory'] = error.fingerprint
             if getattr(error, 'survival_certificate', None) is not None:
                 row['physical_survival'] = error.survival_certificate
         results.append(row)
@@ -168,6 +171,7 @@ def verify_materializations(compiler, items, directory, *, progress=None, publis
             last_progress = now
             progress(completed=ordinal + 1, total=len(items), accepted=accepted,
                      rejected=ordinal + 1 - accepted)
+    compiler.shared_input_reuses = getattr(compiler, 'shared_input_hits', 0) - initial_hits
     compiler.verification_timings = timings
     return results
 

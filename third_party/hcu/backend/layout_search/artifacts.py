@@ -69,7 +69,7 @@ def _read_verified_variant(directory, stage, signature, manifest_text):
     return artifact, payloads.get('kernel-abi.json')
 
 
-def finalize_selected_binary(directory, *, deadline=None, workers=None):
+def finalize_selected_binary(directory, *, deadline=None, workers=None, selection=None):
     """Verify a hot binary or link it under the caller's bounded worker lifetime."""
     directory=Path(directory)
     if workers is not None:
@@ -80,6 +80,8 @@ def finalize_selected_binary(directory, *, deadline=None, workers=None):
         from .compiler import verified_binary_path
         lowered=read_verified_variant(directory,deadline=deadline)
         return verified_binary_path(directory,lowered.id)
+    from .compiler import verify_selection
+    verify_selection(directory, selection)
     if deadline is not None:
         # Linking may enter Native code or wait for clang/cache locks. Reuse
         # compiler isolation so the same search deadline can cancel descendants.
@@ -92,7 +94,7 @@ def finalize_selected_binary(directory, *, deadline=None, workers=None):
         else:
             scope = nullcontext(workers)
         with scope as active:
-            result = active.run({'schema': 'hcu-candidate-worker.v1', 'phase': 'finalize-binary',
+            result = active.run({'schema': 'hcu-candidate-worker.v1', 'phase': 'finalize-binary', 'selection': selection,
                                  'artifact_directory': str(directory.resolve())})
         check_deadline(deadline)
         return Path(result['binary'])

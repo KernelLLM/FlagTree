@@ -3,8 +3,157 @@ from collections import defaultdict
 from dataclasses import replace
 
 from .proposal import Proposal, data_ports, global_memory, role_ports
-from .layout_encodings import LinearSpec, blocked_encoding, linear_encoding, parse_blocked
+from .layout_encodings import BlockedSpec, LinearSpec, blocked_encoding, linear_encoding, parse_blocked
 from .physical_layout import ordered_physical_key
+
+
+def _vector_width(access, axis):
+    """Width witnessed by the same varying axis, including the predicate."""
+    fields = ('contiguity', 'alignment_elements', 'mask_run')
+    if axis not in access.get('varying_axes', ()) or any(len(access.get(k, ())) != 2 for k in fields):
+        return 0
+    return min(access.get('instruction_limit', 1), *(access[k][axis] for k in fields))
+
+
+def _fragment_store(fragment, store, access):
+    """Keep the MMAC wave's exact coordinates and pack only within that wave."""
+    shape = fragment.get('shape', ())
+    layout = parse_blocked(store.get('encoding'))
+    if (not layout or len(layout.order) != 2 or len(shape) != 2 or shape != store.get('shape')
+            or not fragment.get('physical') or not store.get('physical')):
+        return None
+    _, (register, lane, wave, block) = ordered_physical_key(shape, fragment['physical'])
+    _, current = ordered_physical_key(shape, store['physical'])
+    if (not wave or wave == current[2] or len(wave) != len(current[2]) or len(lane) != 6
+            or block or current[3] or any(n & (n - 1) for n in shape)):
+        return None
+    # The fragment must be a permutation of independent coordinate bits.
+    # A zero, XOR basis or shared accumulator requires a different proof.
+    bits = [tuple((1 << i) if dim == axis else 0 for dim in range(2))
+            for axis in layout.order for i in range((shape[axis] - 1).bit_length())]
+    physical = register + lane + wave
+    if len(bits) != len(physical) or set(bits) != set(physical):
+        return None
+    fast = layout.order[0]
+    width = _vector_width(access, fast)
+    inside = [row for row in bits if row not in wave]
+    packet = 0
+    while (packet < len(register) and 2 << packet <= width and inside[packet][fast] == 1 << packet):
+        packet += 1
+    if not packet:
+        return None
+    end = packet + len(lane)
+    registers = tuple(inside[:packet] + inside[end:])
+    return linear_encoding(LinearSpec(registers, tuple(inside[packet:end]), wave, block))
+
+
+def _matrix_publication(graph, convert):
+    if len(convert['operands']) != 1 or len(convert['results']) != 1:
+        return
+    fragment, output = convert['operands'][0], convert['results'][0]
+    if not fragment.get('matrix_geometry') or not output.get('tensor'):
+        return
+    source = graph.definitions.get(fragment.get('value_id'))
+    if not source or graph.operations[source[0]]['name'] != 'tt.dot':
+        return
+    uses = graph.uses.get(output['value_id'], ())
+    if len(uses) != 1:
+        return
+    sink, = uses
+    store = graph.operations[sink[0]]
+    if not global_memory(store) or not any(key == sink for key, _ in role_ports(store, 'store-value')):
+        return
+    encoding = _fragment_store(fragment, graph.port(*sink), store.get('memory_access', {}))
+    if encoding:
+        roots = ((convert['id'], 'result', 0, encoding), (*sink, encoding))
+        yield Proposal(roots, 'matrix', 'wave-local-store', (source[0],), True, witness=(source, sink))
+
+
+def _row_parents(tile, axis, grain, span, lanes, waves):
+    """Vary surviving-row ownership without growing a vector/lane grid."""
+    kept = 1 - axis
+    row_lanes = lanes // span
+    rows = tile['shape'][kept] // (waves * row_lanes)
+
+    def factors(inner, outer):
+        return (inner, outer) if axis == 0 else (outer, inner)
+
+    # Assign consecutive surviving rows to a thread instead of spreading
+    # them over successive repetitions of the entire CTA. The inner packet
+    # and the number of elements per thread stay fixed.
+    parent = BlockedSpec(factors(grain, rows), factors(span, row_lanes),
+                         factors(1, waves), (axis, kept))
+    yield blocked_encoding(parent), 'wave-local-publication'
+
+    # Keep the native register and wave bases, moving only the row bits
+    # to the low lanes. The slice can then publish adjacent results from
+    # adjacent lanes without a cross-wave redistribution.
+    if not tile.get('physical'):
+        return
+    _, (reg, lane, wave, block) = ordered_physical_key(tile['shape'], tile['physical'])
+    row_bits = tuple(bit for bit in lane if bit[kept] and not bit[axis])
+    column_bits = tuple(bit for bit in lane if bit[axis] and not bit[kept])
+    if (not row_bits or not column_bits or len(row_bits) + len(column_bits) != len(lane)
+            or row_bits + column_bits == lane or any(bit[axis] for bit in wave) or block):
+        return
+    yield linear_encoding(LinearSpec(reg, row_bits + column_bits, wave, block)), 'row-first-publication'
+
+
+def reduction_publication(graph, flow, op, axis):
+    """Use a common parent for a full payload and its reduced output."""
+    inputs = tuple(role_ports(op, 'reduce-input'))
+    results = tuple(role_ports(op, 'reduce-result'))
+    if len(inputs) != 1 or len(results) != 1 or axis not in (0, 1):
+        return
+    (key, tile), (_, output) = inputs[0], results[0]
+    shape = tile['shape']
+    kept = 1 - axis
+    layout = parse_blocked(tile.get('encoding'))
+    if (len(shape) != 2 or min(shape) < 2 or any(n & (n - 1) for n in shape)
+            or tuple(output['shape']) != (shape[kept],) or not layout or layout.extra_fields):
+        return
+
+    def payload(node, side, index):
+        return global_memory(node) and any(k == (node['id'], side, index) for k, _ in data_ports(node))
+
+    sources = flow.producers(tile['value_id'], payload)
+    sinks = flow.consumers(output['value_id'], payload)
+    reads, writes, projected = [], [], []
+    for ident in (*sources, *sinks):
+        for port, value in data_ports(graph.operations[ident]):
+            if value['shape'] == shape:
+                (reads if port[1] == 'result' else writes).append(port)
+            elif value['shape'] == output['shape'] and port[1] == 'operand':
+                projected.append(port)
+    if not reads or not writes or not projected:
+        return
+    # Keep both sides of the reduction on one wave. A wider packing
+    # must be supported by every bulk endpoint, including narrowing stores.
+    waves = graph.catalog['num_warps']
+    lanes = graph.catalog.get('wave_size', 64)
+    bulk = (*reads, *writes)
+    width = min(_vector_width(graph.operations[p[0]].get('memory_access', {}), axis) for p in bulk)
+    if width < 2 or waves > shape[kept]:
+        return
+    grain = 1 << (min(width, shape[axis]).bit_length() - 1)
+    while grain > 1 and shape[axis] // grain * shape[kept] < waves * lanes:
+        grain //= 2
+    span = min(lanes, shape[axis] // grain)
+    if grain < 2 or span * shape[kept] < waves * lanes:
+        return
+
+    terminals = []
+    for pin in projected:
+        definition = graph.definitions.get(graph.port(*pin)['value_id'])
+        if definition and graph.operations[definition[0]]['name'] == 'ttg.convert_layout':
+            terminals.append(definition)
+        terminals.append(pin)
+    for parent, reason in _row_parents(tile, axis, grain, span, lanes, waves):
+        child = f'#ttg.slice<{{dim = {axis}, parent = {parent}}}>'
+        pins = [(*pin, parent) for pin in (key, *bulk)]
+        pins.extend((*pin, child) for pin in terminals)
+        yield Proposal(tuple(dict.fromkeys(pins)), 'collective', reason, isolate=True,
+                       contributors=('memory', 'handoff'), witness=(axis, *projected))
 
 
 def _owner_exchange(port, axis):
@@ -140,6 +289,8 @@ def interface_probes(graph, enabled, late, *, catalog=None):
     segments = defaultdict(dict)
     index = AllocationIndex(catalog or graph.catalog) if late and 'matrix' in enabled else None
     for op in graph.operations.values():
+        if not late and 'matrix' in enabled and op['name'] == 'ttg.convert_layout':
+            yield from _matrix_publication(graph, op)
         if 'handoff' in enabled and not late:
             yield from _narrow_handoffs(graph, op)
         if index and op['name'] in ('ttg.local_alloc', 'ttg.local_store'):

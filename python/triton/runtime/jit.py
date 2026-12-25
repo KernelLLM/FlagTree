@@ -755,12 +755,13 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return options, signature, constexprs, attrs
 
     def run(self, *args, grid, warmup, **kwargs):
-        if knobs._HCU_LAYOUT_SEARCH_ENABLED:
-            # Only explicit HCU preparation/replay installs a region.
-            from ._layout_region import active_layout_region
+        if knobs.enable_layout_tuning:
+            from ._layout_region import active_layout_region, internal_launch, LayoutTuneError
             layout_region = active_layout_region.get()
             if layout_region is not None:
                 return layout_region.run_jit(self, args, grid, warmup, kwargs)
+            if getattr(self, "_hcu_layout_tune", False) and not internal_launch.get() and not warmup:
+                raise LayoutTuneError(f"{self.__name__} requires a @triton.layout_tune_op() boundary")
         bound = self._bind_launch(args, kwargs, warmup=warmup)
         if bound is None:
             return None

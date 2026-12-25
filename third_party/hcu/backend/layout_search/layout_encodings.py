@@ -15,6 +15,16 @@ def _ints(text):
     return tuple(int(value) for value in re.findall(r'-?\d+', text))
 
 
+def scalar_shared_order(encoding):
+    """Return the address order only for a plain two-dimensional LDS tile."""
+    if not isinstance(encoding, str):
+        return
+    match = re.fullmatch(r'#ttg\.swizzled_shared<\{vec = 1, perPhase = 1, maxPhase = 1, '
+                         r'order = \[([01]), ([01])\]\}>', encoding)
+    if match and match[1] != match[2]:
+        return int(match[1]), int(match[2])
+
+
 @dataclass(frozen=True)
 class BlockedSpec:
     size_per_thread: tuple[int, ...]
@@ -183,6 +193,10 @@ def parse_slice(encoding):
     if parsed is None:
         return None
     return SliceSpec(int(dim.group(1)), parsed)
+
+
+def is_power_of_two(n):
+    return type(n) is int and n > 0 and n & (n - 1) == 0
 
 
 def axis_bits(extent) -> int:

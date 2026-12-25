@@ -632,7 +632,9 @@ class amd_knobs(base_knobs):
 # flagtree hcu
 # Read once at import. Ordinary JIT codegen is identical in both modes, so this
 # is not a cache-invalidating compilation option or a mutable descriptor.
-_HCU_LAYOUT_SEARCH_ENABLED = os.environ.get("TRITON_HCU_LAYOUT_SEARCH") == "1"
+enable_layout_tuning = os.environ.get(
+    "TRITON_HCU_ENABLE_LAYOUT_TUNING", os.environ.get("TRITON_HCU_LAYOUT_SEARCH", "0")
+) == "1"
 
 
 class hcu_knobs(base_knobs):

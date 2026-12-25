@@ -4,7 +4,7 @@ from dataclasses import asdict
 
 from .budget import check_deadline
 from .candidate_intents import adapt_source
-from .candidate_rules import HEURISTIC_RULES, source_rule
+from .candidate_rules import HEURISTIC_RULES, Rule, source_rule
 from .coordinates import coordinate_requests
 from .guidance import propose_from_arrivals
 from .heuristics import natural_roots, proposals
@@ -38,6 +38,14 @@ def _sources(catalog, graph, natural, rules, guide):
                         retained.append(item)
                         continue
                     rule = source_rule(adapt_source(op, port, root, item['family']))
+                    # Native field packing emits the record width (and the
+                    # store transaction width) as transport seeds. They are
+                    # required inputs of the closed record template even
+                    # when independent memory sweeps are off in this view.
+                    if (op.get('packing_fields', 0) > 1 and op.get('packing_ids') and
+                            catalog.get('structural_mode') in ('inputs', 'outputs', 'all') and
+                            item['family'].startswith('memory-register-group-') and 'record' in rules):
+                        rule = Rule.RECORD
                     if rule.code in rules:
                         retained.append(item)
                         yield Proposal((root,), rule.code, item['family'], template_source=True)
@@ -98,15 +106,6 @@ def discover_closure(catalog, infer, request_cap, *, rules=HEURISTIC_RULES,
                     catalog['experience_requests'].extend(projected)
                     extra = [Proposal((tuple(row['request']),), 'record', row['family'], template_source=True)
                              for row in projected]
-                    requested.extend(extra)
-                    closure = extend(closure, ((p.roots[0], p.rule) for p in extra))
-
-        if (not closure.truncated and catalog.get('candidate_stage', {}).get('snapshot') == 'early'
-                and catalog.get('source_stage', 'ttir') == 'ttir'):
-            from .matrix_frontiers import discover_matrix_fields
-            with checkpoint('matrix-fields'):
-                extra = list(discover_matrix_fields(catalog, graph, rules, memo))
-                if extra:
                     requested.extend(extra)
                     closure = extend(closure, ((p.roots[0], p.rule) for p in extra))
 

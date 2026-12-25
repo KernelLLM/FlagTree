@@ -30,7 +30,6 @@ add_triton_library(TritonGPUTransforms
   Utility.cpp
   CoalesceUtils.cpp
   LayoutPropagationUtility.cpp
-  LayoutPlanning.cpp
   WarpSpecialization/AutomaticWarpSpecialization.cpp
   WarpSpecialization/Partition.cpp
   WarpSpecialization/OptimizePartitionWarps.cpp
@@ -42,8 +41,6 @@ add_triton_library(TritonGPUTransforms
   TritonGPUTransformsIncGen
 
   LINK_LIBS PUBLIC
-  MLIRAsmParser
-  TritonHCUGPUIR
   MLIRTransforms
   MLIRTransformUtils
   TritonAnalysis

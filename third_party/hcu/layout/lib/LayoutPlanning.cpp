@@ -1,5 +1,4 @@
-#include "triton/Dialect/TritonGPU/Transforms/LayoutPlanning.h"
-#include "TritonHCUGPUTransforms/LDSBypass.h"
+#include "HCULayout/LayoutPlanning.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Analysis/Utility.h"
@@ -44,7 +43,6 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
-#include <mutex>
 #include <optional>
 #include <tuple>
 
@@ -322,14 +320,6 @@ Object semanticRoles(Operation *op) {
   } else if (auto atomic = dyn_cast<triton::AtomicRMWOp>(op)) {
     append("atomic-value", atomic.getVal()); append("address", atomic.getPtr());
     append("mask", atomic.getMask()); append("atomic-result", atomic.getResult());
-  } else if (auto atomic = dyn_cast<triton::hcugpu::BufferAtomicRMWOp>(op)) {
-    // Buffer lowering splits the old tensor of pointers into a uniform
-    // base and distributed offsets. Value/return remain the logical anchors.
-    append("atomic-value", atomic.getValue());
-    append("atomic-result", atomic.getResult());
-    append("address", atomic.getPtr());
-    append("offsets", atomic.getOffsets());
-    append("mask", atomic.getMask());
   } else if (auto allocation = dyn_cast<LocalAllocOp>(op)) {
     if (allocation.getSrc()) {
       append("store-value", allocation.getSrc());
@@ -379,8 +369,7 @@ Object semanticRoles(Operation *op) {
 }
 
 std::string anchorKind(Operation *op) {
-  if (isa<triton::AtomicRMWOp, triton::AtomicCASOp,
-          triton::hcugpu::BufferAtomicRMWOp>(op))
+  if (isa<triton::AtomicRMWOp, triton::AtomicCASOp>(op))
     return "hard-atomic";
   if (isa<triton::ReduceOp>(op))
     return "reduction-input";
@@ -513,26 +502,6 @@ bool isGlobalDataPort(Operation *op, Value value, StringRef direction) {
   if (auto store = dyn_cast<triton::hcugpu::BufferStoreOp>(op))
     return direction == "operand" && value == store.getValue();
   return false;
-}
-
-// The scheduler can also see descriptor reads. Only ordinary global loads
-// have a coupled pointer/mask/result relation in the candidate planner.
-HCU::LDSBypassPath candidateBypassPath(Operation *dot, Value operand) {
-  if (!isa<DotOp>(dot) || !dot->getParentOfType<scf::ForOp>())
-    return {};
-  auto path = HCU::inferLDSBypass(dot, operand);
-  if (path.empty())
-    return {};
-  auto [load, encoding] = path.back();
-  Value result = load->getResult(0);
-  if (load->getBlock() != dot->getBlock() ||
-      !isGlobalDataPort(load, result, "result"))
-    return {};
-  auto original = cast<RankedTensorType>(result.getType());
-  if (original.getEncoding() == encoding ||
-      !HCU::isCoalescedBypass(original, encoding))
-    return {};
-  return path;
 }
 
 bool changesAxes(Operation *op) {
@@ -1513,42 +1482,32 @@ bool isAddressExtremaReduction(triton::ReduceOp reduce) {
   return isIntegerExtremaReduction(reduce) && isTensorIndexProducer(reduce->getResult(0));
 }
 
-// The official MMA is the baseline. Also consider the partition that covers
-// the most instruction tiles, then minimizes the aspect ratio of each wave's
-// work. Prefer M on an exact tie, as in the former gfx936 MMA heuristic.
-AMDMfmaEncodingAttr balancedMmaPartition(RankedTensorType type,
-                                         AMDMfmaEncodingAttr mma) {
-  auto warps = mma.getWarpsPerCTA();
-  if (type.getRank() != 2 || warps.size() != 2)
-    return {};
-  auto tiles = mma.getTilesPerWarp();
-  int64_t tileM = mma.getInstrShape()[0] * (tiles.empty() ? 1 : tiles[0]);
-  int64_t tileN = mma.getInstrShape()[1] * (tiles.empty() ? 1 : tiles[1]);
-  int64_t rows = llvm::divideCeil(type.getDimSize(0), tileM);
-  int64_t cols = llvm::divideCeil(type.getDimSize(1), tileN);
-  unsigned waves = warps[0] * warps[1];
-  unsigned bestM = 1;
-  int64_t bestUseful = -1, bestLong = 1, bestShort = 1;
-  for (unsigned wm = 1; wm <= waves; wm *= 2) {
-    unsigned wn = waves / wm;
-    int64_t useful = std::min<int64_t>(rows, wm) * std::min<int64_t>(cols, wn);
-    int64_t m = llvm::divideCeil(rows, wm) * tileM;
-    int64_t n = llvm::divideCeil(cols, wn) * tileN;
-    auto [shortSide, longSide] = std::minmax(m, n);
-    if (useful > bestUseful ||
-        (useful == bestUseful && longSide * bestShort <= bestLong * shortSide)) {
-      bestM = wm;
-      bestUseful = useful;
-      bestLong = longSide;
-      bestShort = shortSide;
-    }
-  }
-  if (bestM == warps[0])
-    return {};
-  return AMDMfmaEncodingAttr::get(
-      type.getContext(), mma.getVersion(), {bestM, waves / bestM},
-      mma.getInstrShape(), mma.getIsTransposed(), mma.getCTALayout(), tiles,
-      mma.getElementBitWidth(), mma.getMmacLayout());
+// Retain the original matrix heuristic only on a genuine quality tie. This
+// supplies the alternate orientation for rectangular work (e.g. 32x64), not
+// every possible factorization or an idle-warp alternative.
+bool tiedMmaHeuristics(RankedTensorType type, AMDMfmaEncodingAttr current,
+                       AMDMfmaEncodingAttr original) {
+  if (type.getRank() != 2 || current.getWarpsPerCTA().size() != 2 ||
+      original.getWarpsPerCTA().size() != 2) return false;
+  SmallVector<int64_t> granule{current.getInstrShape()[0], current.getInstrShape()[1]};
+  if (!current.getTilesPerWarp().empty())
+    for (unsigned axis = 0; axis < 2; ++axis) granule[axis] *= current.getTilesPerWarp()[axis];
+  int64_t rows = llvm::divideCeil(type.getDimSize(0), granule[0]);
+  int64_t cols = llvm::divideCeil(type.getDimSize(1), granule[1]);
+  // Even a numerical aspect tie must not revive unnecessary column warps.
+  // When the instruction already covers N, duplicate work along M instead.
+  if (original.getWarpsPerCTA()[1] > cols && current.getWarpsPerCTA()[1] <= cols)
+    return false;
+  auto score = [&](AMDMfmaEncodingAttr mma) {
+    auto warps = mma.getWarpsPerCTA();
+    int64_t useful = std::min<int64_t>(rows, warps[0]) * std::min<int64_t>(cols, warps[1]);
+    int64_t m = llvm::divideCeil(rows, int64_t(warps[0])) * granule[0];
+    int64_t n = llvm::divideCeil(cols, int64_t(warps[1])) * granule[1];
+    return std::make_tuple(useful, std::max(m, n), std::min(m, n));
+  };
+  auto [a, longA, shortA] = score(current);
+  auto [b, longB, shortB] = score(original);
+  return a == b && longA * shortB == longB * shortA;
 }
 
 // Follow only shape/axis-preserving pointwise transfers. A matrix consumer
@@ -1613,12 +1572,6 @@ public:
 
   LogicalResult matchAndRewrite(Operation *op,
                                 PatternRewriter &rewriter) const override {
-    if (op->hasAttr("hcu.layout.frozen") ||
-        llvm::any_of(op->getOperands(), [](Value v) {
-          Operation *producer = v.getDefiningOp();
-          return producer && producer->hasAttr("hcu.layout.frozen");
-        }))
-      return failure();
     // Cast(convert(x)): put a narrowing cast before the conversion. Require
     // a single-use conversion so that this cannot add a second data movement
     // while the original wider conversion remains live for another consumer.
@@ -1792,190 +1745,6 @@ llvm::Error prepareHcuLayoutModuleInPlace(ModuleOp module) {
   return llvm::Error::success();
 }
 
-llvm::Error checkHcuLayoutConfig(Operation *op, ArrayRef<Attribute> operands,
-                               ArrayRef<Attribute> results) {
-  // A pure dead operation (including one inside a dead region) never reaches
-  // its LLVM pattern. Do not reject a compilable plan for such an interface.
-  for (Operation *owner = op; owner && !isa<FuncOp, ModuleOp>(owner);
-       owner = owner->getParentOp())
-    if (isOpTriviallyDead(owner)) return llvm::Error::success();
-  auto unsupported = [&](StringRef reason) {
-    return llvm::createStringError(llvm::inconvertibleErrorCode(),
-        "HCU layout capability: %s: %s", op->getName().getStringRef().str().c_str(),
-        reason.str().c_str());
-  };
-  // MLS reads dispatch to a dedicated instruction. Keep the already
-  // specialized result and allow another encoding on an external use.
-  if (auto read = dyn_cast<LocalLoadOp>(op)) {
-    if (isa<HCUMlsSharedEncodingAttr>(read.getSrc().getType().getEncoding())) {
-      auto encoding = read.getType().getEncoding();
-      auto dot = dyn_cast_or_null<DotOperandEncodingAttr>(encoding);
-      if (!dot || !isa<AMDMfmaEncodingAttr>(dot.getParent()) ||
-          results.size() != 1 || results.front() != encoding)
-        return unsupported("MLS local_load requires its specialized MFMA dot operand");
-    }
-  }
-  // Analysis/Utility.cpp: ScanLoweringHelper::isSupported tests the nominal
-  // encoding, not its LinearLayout. All Blocked geometries remain admissible.
-  if (isa<ScanOp>(op)) {
-    for (Attribute encoding : operands)
-      if (encoding && !isa<BlockedEncodingAttr>(encoding))
-        return unsupported("scan requires Blocked encoding at the operation boundary");
-    for (Attribute encoding : results)
-      if (encoding && !isa<BlockedEncodingAttr>(encoding))
-        return unsupported("scan requires Blocked encoding at the operation boundary");
-  }
-  if (auto reduce = dyn_cast<ReduceOp>(op)) {
-    for (Attribute encoding : operands)
-      if (encoding && getCTASplitNum(encoding)[reduce.getAxis()] != 1)
-        return unsupported("cross-CTA reduction is not supported");
-    // Result Slice/parent/axis are already enforced by ReduceOp type inference
-    // and the IR verifier; they are not another backend capability restriction.
-  }
-  // TritonHCUGPUToLLVM/DotOpToLLVM.cpp dispatches on the result encoding.
-  // Instruction geometry, operand identity/kWidth and dtype stay with the
-  // existing dot verifier and the fixed instruction family in inference.
-  if (isa<DotOp, DotScaledOp>(op) && !results.empty()) {
-    Attribute encoding = results.front();
-    bool matrix = isa_and_nonnull<AMDMfmaEncodingAttr, AMDWmmaEncodingAttr>(encoding);
-    if (!matrix && !(isa<DotOp>(op) && isa_and_nonnull<BlockedEncodingAttr>(encoding)))
-      return unsupported("dot result has no HCU instruction lowering");
-  }
-  // The array-constant LLVM pattern requires all literals per thread, but
-  // folding/DCE can remove that operation first. Applying its local packing
-  // requirement here would reject valid kernels; leave it to the real pattern.
-  return llvm::Error::success();
-}
-
-// Keep typed constraints in the private IR so cloning carries them to every
-// unrolled instance. The key is structural, never an operation serial number.
-// In particular this does not pin SSA names or inhibit CSE of identical plans.
-static ArrayAttr frozenSignature(Operation *op, ArrayAttr expected = {}) {
-  SmallVector<Attribute> attrs;
-  auto *ctx = op->getContext();
-  attrs.push_back(StringAttr::get(ctx, op->getName().getStringRef()));
-  // Software pipelining can append new state. Freeze the original field
-  // count as well as its indexed types. Never match a moved or lost field by
-  // searching for the same type elsewhere in the expanded signature.
-  bool loop = isa<scf::ForOp>(op);
-  bool yield = isa<scf::YieldOp>(op) && isa<scf::ForOp>(op->getParentOp());
-  bool load = isa<LoadOp>(op);
-  unsigned fields = loop ? op->getNumResults() : op->getNumOperands();
-  if (loop || yield || load) {
-    if (expected) {
-      if (expected.size() < 2)
-        return {};
-      auto arity = dyn_cast<IntegerAttr>(expected[1]);
-      if (!arity || arity.getInt() < 0 || arity.getInt() > fields)
-        return {};
-      if (load && fields != arity.getInt()) {
-        // Predicate insertion may add an i1 mask to an unmasked load.
-        auto read = cast<LoadOp>(op);
-        auto result = dyn_cast<RankedTensorType>(read.getType());
-        auto mask = read.getMask() ? dyn_cast<RankedTensorType>(read.getMask().getType())
-                                   : RankedTensorType{};
-        if (arity.getInt() != 1 || fields != 2 || !result || !mask ||
-            !mask.getElementType().isInteger(1) || mask.getShape() != result.getShape() ||
-            mask.getEncoding() != result.getEncoding())
-          return {};
-      }
-      fields = arity.getInt();
-    }
-    attrs.push_back(IntegerAttr::get(IntegerType::get(ctx, 32), fields));
-  }
-  auto append = [&](TypeRange types, unsigned limit) {
-    for (auto [index, type] : llvm::enumerate(types)) {
-      if (index >= limit)
-        break;
-      if (!isa<RankedTensorType>(type))
-        continue;
-      attrs.push_back(IntegerAttr::get(IntegerType::get(ctx, 32), index));
-      attrs.push_back(TypeAttr::get(type));
-    }
-    attrs.push_back(UnitAttr::get(ctx));
-  };
-  append(op->getOperandTypes(), loop ? 3 + fields : fields);
-  append(op->getResultTypes(), loop ? fields : op->getNumResults());
-  for (Region &region : op->getRegions())
-    for (Block &block : region)
-      append(block.getArgumentTypes(), loop ? 1 + fields : block.getNumArguments());
-  return ArrayAttr::get(ctx, attrs);
-}
-
-void freezeHcuLayoutPorts(Operation *op) {
-  op->setAttr("hcu.layout.frozen", frozenSignature(op));
-}
-
-llvm::Error checkFrozenHcuLayoutPorts(Operation *root) {
-  Operation *mismatch = nullptr;
-  root->walk([&](Operation *op) -> WalkResult {
-    auto signature = op->getAttrOfType<ArrayAttr>("hcu.layout.frozen");
-    // A replacement instruction, e.g. buffer_load, uses different operand
-    // indices. Its logical roles are checked by the origin-based audit.
-    if (signature && !signature.empty() &&
-        signature[0] == op->getName().getIdentifier() &&
-        signature != frozenSignature(op, signature)) {
-      mismatch = op;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  if (mismatch)
-    return llvm::createStringError(llvm::inconvertibleErrorCode(),
-        "Frozen layout changed at %s", mismatch->getName().getStringRef().str().c_str());
-  return llvm::Error::success();
-}
-
-namespace {
-class LayoutTrace final : public PassInstrumentation {
-public:
-  explicit LayoutTrace(std::shared_ptr<std::string> first) : first(std::move(first)) {}
-  void runAfterPass(Pass *pass, Operation *op) override {
-    // Nested passes may run in parallel, on a function rather than a module.
-    std::lock_guard<std::mutex> lock(mutex);
-    if (!first->empty()) return;
-    std::string name = pass->getArgument().str();
-    unsigned occurrence = ++counts[name];
-    if (auto error = checkFrozenHcuLayoutPorts(op))
-      *first = name + "#" + std::to_string(occurrence) + ": " +
-               llvm::toString(std::move(error));
-  }
-private:
-  std::mutex mutex;
-  llvm::StringMap<unsigned> counts;
-  std::shared_ptr<std::string> first;
-};
-} // namespace
-
-std::shared_ptr<std::string> traceFrozenHcuLayouts(PassManager &pm) {
-  auto first = std::make_shared<std::string>();
-  pm.addInstrumentation(std::make_unique<LayoutTrace>(first));
-  return first;
-}
-
-llvm::Error checkHcuLayoutCapabilities(ModuleOp module) {
-  if (module->hasAttr("hcu.layout.candidate"))
-    if (auto error = checkFrozenHcuLayoutPorts(module)) return error;
-  llvm::Error result = llvm::Error::success();
-  module.walk([&](Operation *op) -> WalkResult {
-    SmallVector<Attribute> inputs, outputs;
-    auto append = [](TypeRange types, SmallVectorImpl<Attribute> &encodings) {
-      for (Type type : types) {
-        auto tensor = dyn_cast<RankedTensorType>(type);
-        encodings.push_back(tensor ? tensor.getEncoding() : Attribute{});
-      }
-    };
-    append(op->getOperandTypes(), inputs);
-    append(op->getResultTypes(), outputs);
-    if (auto error = checkHcuLayoutConfig(op, inputs, outputs)) {
-      result = llvm::joinErrors(std::move(result), std::move(error));
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  return result;
-}
-
 unsigned reconcileHcuLayoutCasts(ModuleOp module) {
   SmallVector<UnrealizedConversionCastOp> bridges;
   module.walk([&](UnrealizedConversionCastOp cast) {
@@ -2016,6 +1785,8 @@ llvm::Expected<HcuStaticPackingResult> canonicalizeHcuPhysicalEncodings(ModuleOp
   if (failed(verify(module)))
     return llvm::createStringError(llvm::inconvertibleErrorCode(), "Physical encoding normalization requires verified IR");
   if (auto error = checkHcuLayoutCapabilities(module)) return std::move(error);
+  if (auto error = checkFrozenHcuLayoutPorts(module))
+    return std::move(error);
   const std::string sourceFingerprint = hcuLayoutModuleFingerprint(module);
   Object proof{{"schema", "hcu-physical-encoding-normalization.v1"},
       {"source_fingerprint", sourceFingerprint},
@@ -2029,10 +1800,6 @@ llvm::Expected<HcuStaticPackingResult> canonicalizeHcuPhysicalEncodings(ModuleOp
   auto retain = [&]() {
     return finish(cast<ModuleOp>(module->clone()), sourceFingerprint);
   };
-  if (module->hasAttr("hcu.layout.candidate")) {
-    proof["reason"] = "retain frozen nominal interfaces";
-    return retain();
-  }
   // Tensor ABI types are nominal contracts. Ordinary kernel arguments are
   // pointers/scalars/descriptors, and need no ABI rewrite for this operation.
   for (auto function : module.getOps<triton::FuncOp>())
@@ -2179,6 +1946,13 @@ llvm::Expected<HcuStaticPackingResult> canonicalizeHcuPhysicalEncodings(ModuleOp
   }
   if (auto error = checkHcuLayoutCapabilities(*clone)) return std::move(error);
   proof["changed"] = true;
+  // Canonicalization can change the nominal type even though every ordered
+  // physical basis was proved equal. Subsequent CSE must preserve the new
+  // nominal boundary, including any conversions at the protected interfaces.
+  clone->walk([](Operation *op) {
+    if (op->hasAttr("hcu.layout.frozen"))
+      freezeHcuLayoutPorts(op);
+  });
   proof["backend_interface_conversions"] = int64_t(conversions);
   proof["canonicalized_encoding_expressions"] = static_cast<int64_t>(replacements.size());
   std::string transformedFingerprint = hcuLayoutModuleFingerprint(*clone);
@@ -2233,14 +2007,13 @@ llvm::Expected<ModuleOp> cseHcuLayoutModule(ModuleOp module) {
   return storage.release();
 }
 
-namespace {
-LogicalResult runCSEWithOrigins(ModuleOp module) {
+llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
+  ModuleOp module = clone;
   SmallVector<std::pair<Operation *, Location>> probes;
   SmallVector<Operation *> anchors;
-  module->walk([&](Operation *op) {
+  clone->walk([&](Operation *op) {
     auto kind = anchorKind(op);
-    if (kind == "soft-memory" || kind == "reduction-input" ||
-        kind == "coupled-compute" || kind == "constrained-collective")
+    if (kind == "soft-memory" || kind == "reduction-input" || kind == "coupled-compute")
       anchors.push_back(op);
   });
   for (Operation *anchor : anchors) {
@@ -2258,7 +2031,7 @@ LogicalResult runCSEWithOrigins(ModuleOp module) {
   // they exist. The input and the cleaned result are independently verified.
   manager.enableVerifier(false);
   manager.addPass(createCSEPass());
-  LogicalResult result = manager.run(module);
+  bool passSucceeded = succeeded(manager.run(clone));
   llvm::DenseMap<Operation *, SmallVector<Location>> origins;
   for (auto [probe, origin] : probes)
     if (Operation *definition = probe->getOperand(0).getDefiningOp()) {
@@ -2269,28 +2042,6 @@ LogicalResult runCSEWithOrigins(ModuleOp module) {
   for (auto &entry : origins)
     entry.first->setLoc(FusedLoc::get(module.getContext(), entry.second));
   for (auto [probe, origin] : probes) probe->erase();
-  return result;
-}
-
-// A second walk after CSE erased a definition cannot recover its origin.
-// The surrounding pass manager verifies the probe-free IR.
-struct HcuLayoutCSE final : PassWrapper<HcuLayoutCSE, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(HcuLayoutCSE)
-  StringRef getArgument() const final { return "hcu-layout-cse"; }
-  void runOnOperation() override {
-    if (failed(runCSEWithOrigins(getOperation())))
-      signalPassFailure();
-  }
-};
-} // namespace
-
-void addHcuLayoutCSE(PassManager &pm) {
-  pm.addPass(std::make_unique<HcuLayoutCSE>());
-}
-
-llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
-  if (failed(runCSEWithOrigins(clone)))
-    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Provenance CSE failed");
   // Identity and exact A->B->A round trips cannot change a logical tensor.
   // Keep general A->B->C routes: their intermediate ownership can affect real
   // communication. A pair of strictly register-local conversions is different:
@@ -2310,8 +2061,6 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
     Value replacement;
     auto inner = op.getSrc().getDefiningOp<ConvertLayoutOp>();
     if (op.getSrc().getType() == op.getType()) replacement = op.getSrc();
-    else if (op->hasAttr("hcu.layout.frozen") ||
-             (inner && inner->hasAttr("hcu.layout.frozen"))) continue;
     else if (inner && inner.getSrc().getType() == op.getType()) replacement = inner.getSrc();
     else if (inner && cvtReordersRegisters(inner.getSrc().getType(), inner.getType()) &&
              cvtReordersRegisters(op.getSrc().getType(), op.getType())) {
@@ -2334,9 +2083,9 @@ llvm::Error cseHcuLayoutModuleInPlace(ModuleOp clone) {
       inner->erase();
     }
   }
-  if (failed(verify(clone)))
+  if (!passSucceeded || failed(verify(clone)))
     return llvm::createStringError(llvm::inconvertibleErrorCode(), "Provenance CSE failed verification");
-  return checkFrozenHcuLayoutPorts(clone);
+  return llvm::Error::success();
 }
 
 llvm::Expected<std::string> exportHcuKernelArguments(ModuleOp module) {
@@ -2378,6 +2127,35 @@ static std::optional<unsigned> globalPointerArgument(Value pointer) {
       return std::nullopt;
   }
   return std::nullopt;
+}
+
+// Follow only the pointer operand of a write. Index expressions can read
+// unrelated tensors, so general SSA dependence would overstate the write set.
+llvm::Expected<std::vector<unsigned>> writtenHcuArguments(ModuleOp module) {
+  llvm::SetVector<unsigned> writes;
+  auto walk = module.walk([&](Operation *op) {
+    Value pointer;
+    if (auto store = dyn_cast<StoreOp>(op))
+      pointer = store.getPtr();
+    else if (auto atomic = dyn_cast<AtomicRMWOp>(op))
+      pointer = atomic.getPtr();
+    else if (auto cas = dyn_cast<AtomicCASOp>(op))
+      pointer = cas.getPtr();
+    else if (isa<triton::DescriptorStoreLikeOpInterface, ElementwiseInlineAsmOp>(op) ||
+             op->getName().getStringRef() == "tt.call")
+      return WalkResult::interrupt();
+    else
+      return WalkResult::advance();
+    auto argument = globalPointerArgument(pointer);
+    if (!argument)
+      return WalkResult::interrupt();
+    writes.insert(*argument);
+    return WalkResult::advance();
+  });
+  if (walk.wasInterrupted())
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "Cannot prove the destination of a kernel write");
+  return std::vector<unsigned>(writes.begin(), writes.end());
 }
 
 static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCandidates, bool discover,
@@ -2472,11 +2250,8 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
   };
   auto encodingText = [&](Attribute encoding) -> const std::string & {
     auto found = encodingSpellings.find(encoding);
-    if (found == encodingSpellings.end()) {
+    if (found == encodingSpellings.end())
       found = encodingSpellings.insert({encoding, printAttribute(encoding)}).first;
-      if (snapshot)
-        snapshot->encodings.try_emplace(found->second, encoding);
-    }
     return found->second;
   };
   auto geometryJSON = [&](Attribute encoding) -> Object {
@@ -2626,15 +2401,7 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
             port["terminal_canonical"] = encodingText(canonical);
             port["terminal_canonical_physical"] = physicalMapping(type, canonical);
           }
-          AMDMfmaEncodingAttr balanced;
           if (auto mma = dyn_cast<AMDMfmaEncodingAttr>(type.getEncoding())) {
-            if (discover && direction == "result" && isa<DotOp>(op)) {
-              balanced = balancedMmaPartition(type, mma);
-              if (balanced) {
-                auto partition = balanced.getWarpsPerCTA();
-                port["balanced_warps_per_cta"] = Array{int64_t(partition[0]), int64_t(partition[1])};
-              }
-            }
             Array geometry, instruction, tiles;
             for (unsigned x : mma.getWarpsPerCTA()) geometry.push_back(static_cast<int64_t>(x));
             for (unsigned x : mma.getInstrShape()) instruction.push_back(static_cast<int64_t>(x));
@@ -2642,22 +2409,11 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
             port["matrix_geometry"] = Object{{"warps_per_cta", std::move(geometry)},
                 {"instruction_shape", std::move(instruction)}, {"tiles_per_warp", std::move(tiles)}};
           }
-          if (auto operand = dyn_cast<DotOperandEncodingAttr>(type.getEncoding())) {
+          if (auto operand = dyn_cast<DotOperandEncodingAttr>(type.getEncoding()))
             port["instruction_operand"] = Object{
                 {"parent_encoding", encodingText(operand.getParent())},
                 {"operand_index", static_cast<int64_t>(operand.getOpIdx())},
                 {"k_width", static_cast<int64_t>(operand.getKWidth())}};
-            // Production discovery also needs these facts without catalog seeds.
-            if (discover && direction == "operand" && entry.index() < 2) {
-              auto path = candidateBypassPath(op, value);
-              Array requests;
-              for (auto [step, target] : llvm::reverse(path))
-                requests.push_back(Object{{"operation", ids.lookup(step)},
-                                          {"encoding", encodingText(target)}});
-              if (!requests.empty())
-                port["lds_bypass"] = std::move(requests);
-            }
-          }
           CandidateSet set{maxCandidates};
           bool indexSource = kind == "soft-memory" && direction == "result" &&
               (element.isInteger(32) || element.isInteger(64)) &&
@@ -2710,8 +2466,9 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
               addMmaLoadAlternatives(set, type, current, op, numWarps);
               if (auto reduce = pointwiseReductionUser(value))
                 addReductionAlternatives(set, type, reduce, numWarps);
-              if (balanced)
-                set.add(balanced, "mma-balanced-partition", type.getRank());
+              if (auto original = op->getAttrOfType<AMDMfmaEncodingAttr>("hcu.layout.original_mma"))
+                if (tiedMmaHeuristics(type, current, original))
+                  set.add(original, "mma-original-heuristic-tie", type.getRank());
             } else if (indexSource && type.getRank() == 1) {
               // A tensor index can inherit a data consumer's warp split.
               // Keep ONE native contiguous index-load heuristic as a common
@@ -3211,14 +2968,6 @@ static llvm::Expected<std::string> inferHcuLayoutConfigIndexed(
                 {"configurations", std::move(configurations)},
                 {"block_arguments", std::move(blockArguments)},
                 {"equivalent_requests", std::move(equivalentRequests)}};
-  // A new reduction parent changes the survivor's physical projection.
-  // Export it with the certified relation, without a second planning module.
-  if (isa<ReduceOp>(op) && !inputs.empty() &&
-      isa_and_nonnull<AMDMfmaEncodingAttr>(inputs.front()) && !outputs.empty() &&
-      outputs.front()) {
-    auto type = cast<RankedTensorType>(op->getResult(0).getType());
-    result["survivor_physical"] = physicalJSON(type, outputs.front());
-  }
   return llvm::formatv("{0}", llvm::json::Value(std::move(result))).str();
 }
 llvm::Expected<std::string> inferHcuLayoutConfig(

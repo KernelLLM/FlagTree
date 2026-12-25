@@ -21,6 +21,7 @@ from .candidate_templates import instantiate, ConstructedCandidate, complete
 from .candidate_rules import BY_CODE, HEURISTIC_RULES, Rule, RuleAttribution, source_rule
 from .proposal import Proposal
 from .heuristics import natural_roots
+from .cohort_probes import coordinated_replays
 
 _CONTROL = {'scf.for', 'scf.if', 'scf.while', 'scf.yield', 'scf.condition'}
 
@@ -68,6 +69,30 @@ def _is_reduction(operation):
     return operation.get('kind') == 'reduction-input' or _short_name(operation) in {
         'reduce', 'reduction', 'sum', 'max', 'min',
     }
+
+
+def _split_atomic_protocol(roots, counts, source_families):
+    """Try independent counter ownership without moving any returned ticket.
+
+    A pure count only needs to reach its bin. A ticket, on the other hand,
+    has to stay coordinated with the scatter addressed by that ticket. Use
+    one alternate native convention across the entire count subgroup.
+    """
+    pure = [r for r in roots if r[:3] in counts]
+    if not pure or len(pure) == len(roots):
+        return
+    for original, alternative in (('atomic-producer-interface', 'atomic-field-subgroup'),
+                                  ('atomic-field-subgroup', 'atomic-producer-interface')):
+        if not all(original in source_families(r) for r in roots):
+            continue
+        replacements = {}
+        for r in pure:
+            matches = counts[r[:3]].get(alternative, ())
+            if len(matches) != 1 or matches[0] == r:
+                break
+            replacements[r] = matches[0]
+        else:
+            yield tuple(replacements.get(r, r) for r in roots)
 
 
 class LocalCandidateSpace(CandidateSpace):
@@ -870,6 +895,26 @@ class LocalCandidateSpace(CandidateSpace):
                            (('structured:co-producer', PropagationPolicy(preserve_operations=fixed)),),
                            strategy='co-producer', parameters=(adapt_family(family), relation))
 
+    def _native_transport_group(self, family, ports):
+        """Resolve each ambiguous supplier against its own original parent."""
+        if (not self.late_pipeline or self.catalog.get('num_warps') != self.original_wave
+                or sum(len(options) > 1 for options in ports.values()) < 2):
+            return ()
+        matches = {}
+        for item in self.catalog.get('experience_requests', ()):
+            request = tuple(item['request'])
+            key = request[:3]
+            if request not in ports.get(key, ()):
+                continue
+            local = (*key, self.graph.port(*key)['encoding'])
+            if any(source.get('family') == family.removeprefix('guided-') and
+                   tuple(source.get('parent_request') or ()) == local
+                   for source in item.get('native_sources', ())):
+                matches.setdefault(key, set()).add(request)
+        if any(len(matches.get(key, ())) != 1 for key in ports):
+            return ()
+        return tuple(next(iter(matches[key])) for key in ports)
+
     def _compute_transport_roots(self):
         """A matrix consumer's coordinate direction at its real transport edge.
 
@@ -892,7 +937,7 @@ class LocalCandidateSpace(CandidateSpace):
                         continue
                     families.setdefault(family, {}).setdefault(root[:3], set()).add(root)
         groups = []
-        for ports in families.values():
+        for family, ports in families.items():
             common = [next(iter(values)) for values in ports.values() if len(values) == 1]
             ambiguous = [root for values in ports.values() if len(values) > 1 for root in sorted(values)]
             # One kernel strategy coordinates all unambiguous transport sites.
@@ -900,10 +945,16 @@ class LocalCandidateSpace(CandidateSpace):
             # over all other ambiguous sites. Every request still has its own
             # native coupled relation and storage/SCF verification.
             if ambiguous:
-                groups.extend([*common, root] for root in ambiguous)
+                groups.extend(('compute-transport', [*common, root]) for root in ambiguous)
+                # A closure can bring another load's geometry to every
+                # supplier. Try one diagonal through the actual native
+                # parents in addition to the individual site experiments.
+                native = self._native_transport_group(family, ports)
+                if native:
+                    groups.append(('native-axis-transport', native))
             elif common:
-                groups.append(common)
-        for roots in groups:
+                groups.append(('compute-transport', common))
+        for strategy, roots in groups:
             requests = list(roots)
             for root in roots:
                 p = self.graph.port(*root[:3])
@@ -921,9 +972,9 @@ class LocalCandidateSpace(CandidateSpace):
             requests = list(dict.fromkeys(requests))
             families = tuple(sorted({f for root in roots for f in self.root_recipes[root]}))
             yield self._proposal(requests[0], tuple(requests[1:]),
-                   tuple('coherent:compute-transport:' + f for f in families),
-                   (('structured:compute-transport', PropagationPolicy(preserve_other_anchors=True)),),
-                   kind=TemplateKind.MATRIX, strategy='compute-transport', closed=True)
+                   tuple('coherent:' + strategy + ':' + f for f in families),
+                   (('structured:' + strategy, PropagationPolicy(preserve_other_anchors=True)),),
+                   kind=TemplateKind.MATRIX, strategy=strategy, closed=True)
 
     @cached_property
     def scalar_sum_stages(self):
@@ -1115,6 +1166,26 @@ class LocalCandidateSpace(CandidateSpace):
                        (('structured:typed-stage', PropagationPolicy(preserve_other_anchors=True)),),
                        kind=TemplateKind.COLLECTIVE, strategy='scalar-stage-io', closed=True,
                        canonical_sums=name == 'io-grain-canonical-boundary', parameters=(name,))
+            # A large row and shorter scalar stages can share a kernel.
+            # Hold the small stages' reduction order fixed and decouple the
+            # longest sum from the packet width on its own payload.
+            lengths = {info[3][0] for info in self.scalar_sum_stages.values()}
+            largest = (max(lengths),)
+            if (len(lengths) > 1 and self.catalog['num_warps'] == self.original_wave and
+                    self.catalog.get('structural_mode') == 'identity' and all(canonical) and
+                    all(tuple(p.get('shape', ())) == largest for p in reductions.values())):
+                stream = [p for p in io_ports if tuple(self.graph.port(*p).get('shape', ())) == largest]
+                if {p[1] for p in stream} == {'operand', 'result'}:
+                    for width in sorted({1, max(1, grain//2), grain*2}):
+                        packets = [self._endpoint_at_grain(*pin, width) for pin in stream]
+                        if not all(packets):
+                            continue
+                        roots = tuple(dict.fromkeys((*canonical, *packets)))
+                        yield self._proposal(roots[0], roots[1:], ('coherent:typed-stage:scalar-stream',),
+                            (('structured:typed-stage', PropagationPolicy(preserve_other_anchors=True)),),
+                            kind=TemplateKind.COLLECTIVE, strategy='scalar-stage-io', closed=True,
+                            parameters=('scalar-stream', width), coordination_sources=())
+
             # One logical register grain across the complete, actually linked
             # IO/compute stage. The finite domain comes from Native transport
             # primitives (32/64/128 bits and one natural widening), not an
@@ -1181,12 +1252,18 @@ class LocalCandidateSpace(CandidateSpace):
         from .coordinates import CoordinateIndex
         coordinates = CoordinateIndex(self.catalog)
         groups = {}
+        counter_sources = {}
         for root, _ in self.roots:
             op = self.graph.operations[root[0]]
             if not op.get('layout_mutable'):
                 continue
             source_families = self._source_families(root)
             field = 'atomic-field-subgroup' in source_families
+            returned = any(self.graph.uses.get(p.get('value_id')) for p in data_ports(op, 'atomic-result'))
+            if not returned and self.catalog.get('wave_size') == 64:
+                sources = counter_sources.setdefault(root[:3], {})
+                for family in source_families:
+                    sources.setdefault(family, []).append(root)
             if self.late_atomic_available and source_families <= {
                     'natural-anchor', 'atomic-field-subgroup', 'atomic-producer-interface'}:
                 # Producer ownership is a source-SSA interface; field ownership
@@ -1203,7 +1280,6 @@ class LocalCandidateSpace(CandidateSpace):
             # Shared allocations remain distinct native memory operations;
             # adopting one ownership strategy does not alias their storage.
             scopes = [('kernel',)]
-            returned = any(self.graph.uses.get(p.get('value_id')) for p in data_ports(op, 'atomic-result'))
             if field and not returned:
                 # Histogram updates have no returned-ticket address contract.
                 # Keep their complete field interface independently of the
@@ -1264,6 +1340,12 @@ class LocalCandidateSpace(CandidateSpace):
                 yield self._proposal(roots[0], tuple([*roots[1:], *coordinate_requests]),
                        tuple('coherent:atomic-coordinate-stores:' + f for f in recipes), policy,
                        kind=TemplateKind.PROTOCOL, strategy='atomic-coordinate-stores', closed=True)
+                if stores:
+                    for pins in _split_atomic_protocol(roots, counter_sources, self._source_families):
+                        names = sorted({f for r in pins for f in self.root_recipes[r]})
+                        yield self._proposal(pins[0], (*pins[1:], *coordinate_requests),
+                              tuple('coherent:atomic-count-scatter:' + f for f in names), policy,
+                              kind=TemplateKind.PROTOCOL, strategy='atomic-count-scatter', closed=True)
                 # A payload may retain an existing *consumer* ownership while
                 # the histogram and selection sinks use a field subgroup.
                 # Only actual natural atomic interfaces supply these layouts.
@@ -1596,6 +1678,9 @@ class LocalCandidateSpace(CandidateSpace):
         protocol = any(op.get('layout_mutable') for op in self.catalog['operations'])
         instruction_owned = bool(self.ownership['matrix_roots'])
         typed_view = self.catalog.get('structural_mode') in ('use-ownership', 'scalar-views')
+        if instruction_owned and not self.late_pipeline and self.late_matrix_available:
+            self.statistics['ownership_source_omissions']['late-instruction-interface-owner'] = len(self.roots)
+            return
         typed_stage_proposals = tuple(self._typed_stage_roots()) if not protocol else ()
         collective_proposals = tuple(self._collective_transport_roots())
         self._owned_scalar_requests = {
@@ -1614,6 +1699,12 @@ class LocalCandidateSpace(CandidateSpace):
                 # factory owns the new interface; replaying every unrelated
                 # memory/reduction experiment duplicates the identity graph.
                 omitted('typed-stage-view-owner')
+                continue
+            if not self.late_pipeline and self.late_matrix_available and root[0] in self.ownership['matrix_roots']:
+                # Use the actual lowered instruction corridor when discovery
+                # supplies it. Encoded/standalone snapshots without a later
+                # planning stage must retain their matrix sources.
+                omitted('late-instruction-owner')
                 continue
             if self.graph.operations[root[0]].get('layout_mutable'):
                 continue  # Atomic protocols below coordinate the real update/scatter domains.
@@ -1805,6 +1896,12 @@ class LocalCandidateSpace(CandidateSpace):
         return result.specification
 
     def _requests(self):
+        if (self.catalog.get('structural_mode') == 'all' and
+                self.catalog.get('num_warps') != self.original_wave and 'record' in self.enabled):
+            # The alternate packed snapshot exists for the joint interface.
+            # Avoid repeating every convert in the field split/join tree.
+            yield from self._packing_joint_roots()
+            return
         if 'heuristic_proposals' in self.catalog:
             for root in natural_roots(self.catalog):
                 if root in self.inference.cache:
@@ -2478,6 +2575,11 @@ class LocalCandidateSpace(CandidateSpace):
                         yield candidate.frontier(coherent, name, rule=Rule.RECORD)
                 if not projected:
                     yield candidate
+                    for origin, role, requests in coordinated_replays(self, candidate):
+                        relative = self._replay_frontier(origin, requests, freeze_others=True)
+                        if relative is not None and relative != specification and relative != self.baseline:
+                            variant = candidate.frontier(relative, role, rule=Rule.HANDOFF)
+                            yield replace(variant, intent=variant.intent.step(('requests', requests)))
                 if contract.closed:
                     continue
                 if contract.storage_peers:
@@ -2494,22 +2596,7 @@ class LocalCandidateSpace(CandidateSpace):
                     if projected is not None:
                         rule = Rule.RECORD if projected != specification else None
                         yield candidate.frontier(projected, 'address-projection-frontier', rule=rule)
-        def with_matrix_fields():
-            if not self.catalog.get('matrix_fields'):
-                yield from construct()
-                return
-            from .matrix_frontiers import replay_matrix_fields
-            expanded = set()
-            for base in construct():
-                yield base
-                if not complete(base, self):
-                    continue
-                key = self.physical.local_specification_key(base.specification)
-                if key not in expanded:
-                    expanded.add(key)
-                    yield from replay_matrix_fields(self, base)
-
-        for candidate in with_matrix_fields():
+        for candidate in construct():
             if self.deadline is not None:
                 check_deadline(self.deadline)
             spec, families = candidate

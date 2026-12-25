@@ -4,8 +4,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-import json
-import tempfile
 
 from .compiler import LoweredVariant
 from .recording import write_record
@@ -48,21 +46,6 @@ def terminal_report(path):
     finally:
         if record:
             write_record(path, record)
-
-
-def publish_benchmark(prepared, result, *, repeat):
-    bundle = prepared.bundle
-    path = bundle.report_path
-    if repeat:
-        with tempfile.NamedTemporaryFile(prefix='rebenchmark-', suffix='.json', dir=path.parent,
-                                         delete=False) as log:
-            path = Path(log.name)
-        report = {'search_report': str(bundle.report_path)}
-    else:
-        report = json.loads(path.read_text())
-    record_benchmark(report, bundle, result)
-    write_record(path, report)
-    prepared.benchmark_report_path = path
 
 
 def record_benchmark(report, bundle, result):

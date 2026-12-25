@@ -443,7 +443,7 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def _ttgir_prefix(mod, options):
+    def make_ttgir(mod, metadata, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse node transfers before inserting the implicit runtime arguments,
@@ -479,22 +479,16 @@ class HIPBackend(BaseBackend):
         # end flagtree tle
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                  options.mmac_layout_force)
-        return pm
-
-    @staticmethod
-    def _ttgir_suffix(pm, options, *, planned):
-        # A materialized plan already fixes the store and compute layouts.
-        if not planned:
-            passes.ttgpuir.add_remove_layout_conversions(pm)
-            if options.optimize_epilogue:
-                hcu.passes.ttgpuir.add_optimize_epilogue(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        if options.optimize_epilogue:
+            hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
-        if planned:
-            passes.common.add_canonicalizer(pm)
-        else:
-            passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+
         hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
+
         passes.ttgpuir.add_fuse_nested_loops(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttir.add_triton_licm(pm)
@@ -527,8 +521,7 @@ class HIPBackend(BaseBackend):
         if options.schedule_hint.lower() != "none":
             for hint in options.schedule_hint.split(","):
                 hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
-        if not planned:
-            passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
@@ -563,13 +556,16 @@ class HIPBackend(BaseBackend):
 
         hcu.passes.ttgpuir.add_fold_true_cmpi(pm)
         passes.common.add_canonicalizer(pm)
-        if planned:
-            hcu.layout.add_cse_with_origins(pm)
-        else:
-            passes.common.add_cse(pm)
+        passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+        pm.run(mod, 'make_ttgir')
+        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+        return mod
+
+
 
     @staticmethod
     def _ttgir_metadata(mod, metadata):
@@ -578,43 +574,11 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_ttgir(mod, metadata, options):
-        pm = HIPBackend._ttgir_prefix(mod, options)
-        HIPBackend._ttgir_suffix(pm, options, planned=False)
-        pm.run(mod, 'make_ttgir')
-        return HIPBackend._ttgir_metadata(mod, metadata)
-
-    @staticmethod
     def validate_layout_search_options(options):
         if (options.arch != 'gfx936' or options.warp_size != 64 or options.num_ctas != 1
                 or options.wasp_enabled or options.wdra_enabled or is_in_thread_transpose_enabled(options.arch)
                 or COMMON_IR_ENABLED or DistributedRtContext().is_lite_mode):
             raise ValueError("Unsupported HCU layout search configuration")
-
-    @staticmethod
-    def make_layout_planning_ttgir(mod, metadata, options, *, candidate_mode=False):
-        HIPBackend.validate_layout_search_options(options)
-        # Both planning modes use the official prefix. Keep the keyword for existing callers.
-        pm = HIPBackend._ttgir_prefix(mod, options)
-        passes.common.add_canonicalizer(pm)
-        pm.run(mod, "hcu_layout_planning_snapshot")
-        planned = hcu.layout.prepare(mod)
-        planned.context = mod.context
-        return HIPBackend._ttgir_metadata(planned, metadata)
-
-    @staticmethod
-    def make_layout_suffix(mod, metadata, options):
-        HIPBackend.validate_layout_search_options(options)
-        hcu.layout.prepare_in_place(mod)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        HIPBackend._ttgir_suffix(pm, options, planned=True)
-        trace = hcu.layout.trace_frozen(pm) if os.getenv("HCU_LAYOUT_TRACE_PASSES") == "1" else None
-        pm.run(mod, "hcu_layout_selected_suffix")
-        if trace is not None and trace():
-            raise ValueError(trace())
-        hcu.layout.cse_in_place(mod)
-        return HIPBackend._ttgir_metadata(mod, metadata)
 
     @staticmethod
     def gluon_to_ttgir(src, metadata, options):

@@ -16,7 +16,7 @@ def entry_source_identity(function, source):
 
 
 @contextmanager
-def observe_host_effects(*,ignore=lambda:False):
+def observe_host_effects(*, ignore=lambda: False, fixture=None):
     """Observe payload reads and device work outside ordinary JIT launches."""
     import torch
     from torch.utils._python_dispatch import TorchDispatchMode
@@ -29,9 +29,13 @@ def observe_host_effects(*,ignore=lambda:False):
             for child in value:yield from tensors(child)
     class Observe(TorchDispatchMode):
         def __torch_dispatch__(self,func,types,args=(),kwargs=None):
+            if fixture is not None and not ignore():
+                fixture.before_host_op(func, args, kwargs)
             result=func(*args,**(kwargs or {}))
             if ignore():return result
             schema=func._schema;name=schema.name
+            if fixture is not None and name.startswith('aten::empty'):
+                fixture.allocated(result)
             device_work=any(value.device.type=='cuda' for value in tensors((args,kwargs,result)))
             alias_view=not schema.is_mutable and schema.returns and all(r.alias_info is not None for r in schema.returns)
             if name=='aten::_local_scalar_dense' or (device_work and not alias_view and not name.startswith('aten::empty')):
@@ -41,7 +45,9 @@ def observe_host_effects(*,ignore=lambda:False):
 
 
 class JITHostExtractor:
-    def __init__(self, directory, *, exporter=None, deadline=None):
+    def __init__(self, directory, *, exporter=None, deadline=None, fixture=None):
+        self.fixture = fixture
+        self.launch_count = 0
         self.directory = Path(directory)
         self.exporter = partial(export_jit_specialization, _specializations={}) if exporter is None else exporter
         self.registry = TensorRegistry()
@@ -60,6 +66,16 @@ class JITHostExtractor:
             check_deadline(self.deadline)
 
     def run_jit(self, function, args, grid, warmup, kwargs):
+        from triton.runtime._layout_region import require_marker, LayoutTuneError, operator_boundary
+        if operator_boundary.get() is not None:
+            if warmup:
+                raise LayoutTuneError("Warmup inside a tuning boundary is unsupported")
+            require_marker(function, self.launch_count + 1)
+            if function.pre_run_hooks:
+                raise LayoutTuneError("Cannot isolate JIT launch hooks")
+        if self.fixture is not None:
+            self.fixture.before_launch(args, kwargs)
+        self.launch_count += 1
         self.inside_jit=True
         try:return self._capture_jit(function,args,grid,warmup,kwargs)
         finally:self.inside_jit=False
@@ -67,6 +83,8 @@ class JITHostExtractor:
     def _capture_jit(self, function, args, grid, warmup, kwargs):
         import torch
         stream = (torch.cuda.current_device(), torch.cuda.current_stream().cuda_stream)
+        if self.fixture is not None and stream != self.fixture.stream:
+            raise UnsupportedScope('Cross-stream HCU operator cannot be isolated')
         self.devices.add(stream[0])
         if self.stream is None: self.stream = stream
         if stream != self.stream or warmup:
@@ -79,6 +97,8 @@ class JITHostExtractor:
         # Official execution errors propagate. Export errors only disable layout
         # optimization; they must not abort the rest of an otherwise valid host.
         kernel = run_official_jit(function,args,capture_grid,kwargs,warmup=warmup)
+        if self.fixture is not None:
+            self.fixture.launches.append((function, args, actual_grid[0], dict(kwargs)))
         if self.optimization_error is not None: return kernel
         try:
             names = function.signature.parameters
@@ -116,8 +136,8 @@ class JITHostExtractor:
         try:
             host_returned = False
             try:
-                with observe_host_effects(ignore=lambda:self.inside_jit) as host_effects:
-                    function(**bound.arguments)
+                with observe_host_effects(ignore=lambda: self.inside_jit, fixture=self.fixture) as host_effects:
+                    self.result = function(*bound.args, **bound.kwargs)
                 host_returned = True
             finally:
                 # Drain the original device work before success, fallback, or
@@ -127,6 +147,9 @@ class JITHostExtractor:
                 for device in sorted(self.devices):
                     torch.cuda.synchronize(device)
             self.original_completed = True
+            if not self.launch_count:
+                from triton.runtime._layout_region import LayoutTuneError
+                raise LayoutTuneError(f'{function.__qualname__}: operator boundary contains no Triton launch')
             if self.optimization_error is not None:
                 raise UnsupportedScope('Ordinary host retained: '+str(self.optimization_error)) from self.optimization_error
             self._check_deadline()
@@ -144,7 +167,8 @@ class JITHostExtractor:
             guards.append(('jit-source', kernel, None, kernel.src))
         calls = tuple(export.call for export in self.exports)
         controls = tuple(control for export in self.exports for control in export.controls)
+        result_spec = self.registry.convert(self.result)
         graph = OperatorGraph(entry_source_identity(function, source),
             calls, (), tuple(call.id for call in calls), tuple(self.registry.tensors.values()), controls)
         return HostExtraction(graph, {export.call.id: export.source for export in self.exports},
-            tuple(self.exports), None, tuple(guards), tuple(self.functions),tuple(sorted(host_effects)))
+            tuple(self.exports), result_spec, tuple(guards), tuple(self.functions),tuple(sorted(host_effects)))

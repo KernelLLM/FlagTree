@@ -11,7 +11,6 @@ from threading import Lock
 
 from .benchmark_state import AdapterError, NumericalError, StorageSnapshot, require_disjoint_storages, tensors
 from .contracts import ContractError
-from .outcome import publish_benchmark
 
 
 @dataclass(frozen=True)
@@ -117,34 +116,6 @@ def replay_graph(invoke, snapshot, stream, *, keepalive=()):
     snapshot.restore()
     stream.synchronize()
     return capture_graph(invoke, stream=stream, keepalive=keepalive)
-
-
-def measure_graphs(graphs, restore, config):
-    """Legacy timing for offline evaluation; not used for automatic layout selection."""
-    import torch
-    sides = tuple(graphs)
-    for i in range(config.warmup_runs):
-        for side in (sides if i % 2 == 0 else reversed(sides)):
-            restore()
-            graphs[side].replay()
-    torch.cuda.current_stream().synchronize()
-    samples = {side: [] for side in sides}
-    begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-    guard = getattr(torch.cuda, '_sleep', None)
-    for i in range(config.sample_runs):
-        for side in (sides if i % 2 == 0 else reversed(sides)):
-            restore()
-            # As in evaluate_operator, leave time to enqueue the full event /
-            # replay / event sequence before GPU timing begins (short kernels).
-            if guard is not None:
-                guard(2_000_000)
-            begin.record()
-            graphs[side].replay()
-            end.record()
-            end.synchronize()
-            samples[side].append(begin.elapsed_time(end) * 1000)
-    return samples
-
 
 
 def _external_event_recorder():
@@ -302,15 +273,21 @@ class BenchmarkSession:
         self.contender._load(fallback=False)
         self.graphs = {}
         stamp = _external_event_recorder()
+        if hasattr(self.snapshot, 'launches'):
+            self.reference._load(fallback=False)
+            self.contender._load(fallback=False)
         for name, prepared in (('main', self.reference), ('model', self.contender)):
-            graph = _TimedGraph(lambda: prepared(**self.snapshot.inputs), self.snapshot, self.stream, stamp)
+            from .automatic_fixture import replay
+            invoke = (lambda: replay(prepared, self.snapshot)) if hasattr(self.snapshot, 'launches') else (
+                lambda: prepared(**self.snapshot.inputs))
+            graph = _TimedGraph(invoke, self.snapshot, self.stream, stamp)
             self.graphs[name] = graph
             self.snapshot.restore()
             if name == 'model': result['model_replay_attempted'] = True
             graph.replay()
             self.stream.synchronize()
             try:
-                if name == 'main':
+                if name == 'main' and not hasattr(self.snapshot, 'launches'):
                     self.snapshot.reference()
                 else:
                     self.snapshot.compare(tolerances=self.tolerances)
@@ -347,11 +324,6 @@ class BenchmarkSession:
                     self.snapshot.restore()
                 finally:
                     self.stream.synchronize()
-
-    def select(self, config, *, repeat=False):
-        prepared, result = self.measure(config)
-        publish_benchmark(prepared, result, repeat=repeat)
-        return prepared
 
     def measure(self, config):
         if not isinstance(config, BenchmarkConfig):
@@ -392,8 +364,5 @@ class BenchmarkSession:
             if result['winner'] == 'model':
                 prepared._loaded.update(chosen._loaded)
                 prepared._argument_binders = chosen._argument_binders
-            if result['status'] == 'measured':
-                prepared._benchmark_session = self
-            else:
-                self._close_locked()
+            self._close_locked()
             return prepared, result

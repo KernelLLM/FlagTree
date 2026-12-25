@@ -4,13 +4,17 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/Support/Error.h"
 #include <string>
+#include <vector>
 #include <functional>
 #include <memory>
-#include <optional>
 
 namespace mlir { class PassManager; }
 
 namespace mlir::triton::gpu {
+llvm::Expected<std::vector<unsigned>> writtenHcuArguments(ModuleOp module);
+void freezeHcuLayoutPorts(Operation *op);
+llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
+llvm::Error finishHcuLayoutCandidate(ModuleOp module);
 std::shared_ptr<std::string> observeHcuSharedLayouts(PassManager &pm, std::vector<std::string> origins);
 std::string hcuLayoutModuleFingerprint(ModuleOp module);
 // Actual public ABI/source-name export, also available before GPU layout conversion.
@@ -19,7 +23,7 @@ llvm::Expected<std::string> exportHcuKernelArguments(ModuleOp module);
 // Read-only structural catalog. Candidate encodings still require whole-op
 // constraint solving and materialization; this function does not pick a winner.
 // maxCandidates=0 selects the constrained anchor catalog: natural encodings,
-// two reduction granularities, a balanced MMA partition / reduction
+// two reduction granularities, one original MMA-heuristic tie / reduction
 // alternative, and proven integer-address-load coalescing. No factor sweep or
 // disconnected rank-only injection. Positive caps retain the legacy diagnostic API.
 llvm::Expected<std::string> analyzeHcuLayoutModule(ModuleOp module, unsigned maxCandidates = 64,
@@ -47,8 +51,6 @@ llvm::Expected<ModuleOp> cseHcuLayoutModule(ModuleOp module);
 // Internal fused materialization continuation. Its private input has already
 // passed complete-plan verification; the cleaned result is verified again.
 llvm::Error cseHcuLayoutModuleInPlace(ModuleOp module);
-// Run the official CSE with live SSA probes around its actual replacements.
-void addHcuLayoutCSE(PassManager &pm);
 // Infer a complete local configuration (and linked SCF constraints) from one
 // concrete port. This is type/layout inference, never a performance decision.
 llvm::Expected<std::string> inferHcuLayoutConfig(
@@ -88,15 +90,6 @@ bool supportsHcuAtomicLayout(Operation *op);
 llvm::Error checkHcuLayoutConfig(Operation *op, ArrayRef<Attribute> operands,
                                ArrayRef<Attribute> results);
 llvm::Error checkHcuLayoutCapabilities(ModuleOp module);
-// These checks apply only to private clones. Discard all temporary contracts
-// before publishing the verified TTGIR.
-void freezeHcuLayoutPorts(Operation *op);
-// On an already materialized private graph, expose direct, single-use dot
-// supplies. The ordinary RDD pass remains responsible for all other edges.
-unsigned projectHcuDotSupplies(ModuleOp module,
-                              std::optional<ArrayRef<unsigned>> selected = std::nullopt);
-llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
-std::shared_ptr<std::string> traceFrozenHcuLayouts(PassManager &pm);
 // After LLVM dialect conversion, remove only ABI round trips whose intervening
 // tensor layout cast preserves every ordered physical resource slot.
 unsigned reconcileHcuLayoutCasts(ModuleOp module);

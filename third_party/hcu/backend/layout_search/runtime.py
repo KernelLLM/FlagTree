@@ -12,7 +12,9 @@ def load_selected_variant(directory):
     from triton._C.libtriton import ir
     from triton.backends.compiler import GPUTarget
     from triton.backends.hcu.compiler import HIPBackend
+    from .compiler import check_lds_capacity
     lowered = read_verified_variant(directory)
+    check_lds_capacity(lowered.metadata)
     binary = finalize_selected_binary(directory)
     context = ir.context()
     backend = HIPBackend(GPUTarget('hip', 'gfx936', 64))
@@ -65,7 +67,9 @@ def bind_exported_arguments(abi, values, *, expansions=None):
 
 def exported_variant_abi(directory):
     """Return the verified kernel ABI; reading old artifacts does not rewrite them."""
+    from .compiler import check_lds_capacity
     lowered = read_verified_variant(directory)
+    check_lds_capacity(lowered.metadata)
     stored = lowered.directory / 'kernel-abi.json'
     manifest = json.loads((lowered.directory / 'manifest.json').read_text())
     if stored.is_file() and 'kernel-abi.json' in manifest['files']:

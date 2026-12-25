@@ -16,7 +16,7 @@ import tempfile
 import time
 from .contracts import ContractError
 
-SCHEMA = 'hcu-layout-stage-cache.v1'
+SCHEMA = 'hcu-layout-stage-cache.layout-static.v13'
 
 
 def sha(data): return hashlib.sha256(data).hexdigest()
@@ -47,7 +47,7 @@ class StageCache:
         if root is None:
             root = os.environ.get('HCU_LAYOUT_CACHE_DIR')
             if root is None:
-                root = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'flagtree/hcu-layout-v1'
+                root = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'flagtree/hcu-layout-v13'
         self.root = None if str(root).lower() in ('off', 'none', 'disabled') else Path(root).expanduser().absolute()
         self.events = []
 

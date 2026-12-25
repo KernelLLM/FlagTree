@@ -1,4 +1,4 @@
-"""Complete structural candidates -> cost-model winner or exhaustive artifacts."""
+"""Score final TTGIR and compile the selected whole-operator mapping."""
 from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -35,6 +35,8 @@ def verify_scored_files(request, selected, graph, mapping):
     if len(calls) != len(kernels) or len(calls) != len(graph.calls):
         raise ContractError('Scored kernel count differs from the complete operator')
     checked = {}
+    if [op['callsite'] for op in calls] != [call.id for call in graph.calls]:
+        raise ContractError('Scored invocation order changed')
     for call, kernel in zip(calls, kernels):
         name = call['callsite']
         artifact = mapping.get(name)
@@ -192,6 +194,10 @@ class OperatorSearch:
                     else read_verified_variant(path,deadline=deadline))
             if captured_model and not official_artifacts:
                 raise ContractError('Captured search requires the complete ordinary JIT product before candidate construction')
+            if getattr(model, 'input_facts', None) is not None:
+                from .model_inputs import resolve_input_facts
+                model.input_facts = resolve_input_facts(graph, directory, source=model.input_facts, deadline=work_deadline)
+                report['input_facts'] = {'sha256': model.input_facts.digest}
             preflight = getattr(model, 'baseline_preflight', None)
             if official_artifacts and (captured_model or callable(preflight)):
                 # A timed-out gate must leave time to compile and measure ordinary variants.
@@ -225,6 +231,9 @@ class OperatorSearch:
             report['candidate_pool']={'plans':[asdict(p)|{'id':p.id} for p in plans],
                 'enumeration_exhausted':collection.report.get('enumeration_exhausted',False),'discovery_complete':collection.report.get('discovery_complete',False),
                 'complete':complete,'truncated':not complete,'policy_complete':complete,
+                'search_domain':collection.report.get('search_domain', {}),
+                'raw_operator_proposals':collection.report.get('raw_operator_proposals'),
+                'local_variants':len(collection.variants),
                 'structure_admission':collection.report.get('structure_admission',{}),
                 'operator_admission':collection.report.get('operator_admission',{}),'candidate_collection':str(collection.directory)}
             attribution = getattr(collection, 'operator_rule_attribution', None)
@@ -258,7 +267,10 @@ class OperatorSearch:
                         artifact=official.get(variant.source.id)
                         if artifact is not None:
                             return {'status':'accepted','artifact_directory':str(artifact.directory),'artifact_stage':'isa'}
-                    result=getattr(collection,method)(variant.plan)
+                    if method == 'continue_selected':
+                        result = collection.continue_selected(variant.plan, selection)
+                    else:
+                        result = collection.lower_ttgir_for_model(variant.plan)
                     check_deadline(deadline)
                     return result
                 except Exception as error:
@@ -349,11 +361,12 @@ class OperatorSearch:
                 'failures':failures,'rejected_complete_plans':[{'plan':p.id,'invalid_variants':[v for _,v in p.assignments if v not in lowered]} for p in eligible if p.id not in plan_by_id],
                 'executable_aliases':aliases,'model_candidate_count':len(candidates),
                 'complete_plan_stages':{p.id:{'pooled':True,'lowered':p.id in plan_by_id,'model_representative':aliases.get(p.id,p.id) if p.id in plan_by_id else None,'model_evaluated':False} for p in plans}})
+            selection = None
             def ensure_isa(values):
                 pending=[key for key in values if key in lowered and lowered[key].stage!='isa' and key not in failures]
                 if pending:
                     with stage_timing(timings, 'selected_codegen'):
-                        run_keys(pending, 'lower_executable', 'selected-codegen', stage_deadline=deadline)
+                        run_keys(pending, 'continue_selected', 'selected-codegen', stage_deadline=deadline)
                 if any(key not in lowered or lowered[key].stage!='isa' for key in values):
                     raise ContractError('Selected ISA unavailable within its compilation budget')
                 return pending
@@ -378,6 +391,10 @@ class OperatorSearch:
                     with stage_timing(timings, 'model_service'):
                         prediction=bounded(request,deadline=work_deadline,progress=directory/'model/progress.json')
                     if not captured_model:check_deadline(deadline)
+                    adapter = prediction.get('compiler_scoring_adapter', {})
+                    report['scoring_batches'] = adapter.get('batches', [])
+                    if adapter.get('unfinished_scores') or adapter.get('budget_exhausted'):
+                        raise ContractError('Incomplete model batches')
                     _write_json(directory/'prediction.json',prediction)
                 except Exception as error:
                     check_deadline(deadline)
@@ -389,7 +406,7 @@ class OperatorSearch:
                     choice=select_prediction(tuple(candidates),prediction)
                 except ContractError as error:
                     diagnostics.append({'stage':'model-result','error_type':type(error).__name__,'reason':str(error)})
-                    choice=select_prediction(tuple(candidates),None)
+                    choice = Choice(None, 'fallback_incomplete', str(error))
                 if prediction is not None and choice.status == 'selected':
                     scores = prediction.get('candidate_scores', {})
                     domain = report['baseline_preflight']['comparability_key']
@@ -461,6 +478,9 @@ class OperatorSearch:
                 if choice.status == 'selected' and isinstance(request, dict) and request.get('schema') == 'ttgir-request.v1':
                     report['scored_ttgir_sha256'] = verify_scored_files(
                         request, choice.plan_id, graph, candidates[choice.plan_id])
+                    selection = {'plan_id': choice.plan_id, 'calls': [
+                        {'call': name, 'variant': artifact.id, 'sha256': report['scored_ttgir_sha256'][name]}
+                        for name, artifact in candidates[choice.plan_id].items()]}
                 report['isa_materialization']['materialized_for_selection'] = ensure_isa(
                     tuple(dict.fromkeys(v for _, v in selected_plan.assignments)))
                 for call, key in selected_plan.assignments:
@@ -482,7 +502,7 @@ class OperatorSearch:
                         for artifact in {a.id: a for a in artifacts}.values():
                             check_deadline(deadline)
                             yield artifact.id, finalize_selected_binary(
-                                artifact.directory, deadline=deadline, workers=workers)
+                                artifact.directory, deadline=deadline, workers=workers, selection=selection)
 
                     try:
                         binaries = dict(finalize_binaries(selected.values()))

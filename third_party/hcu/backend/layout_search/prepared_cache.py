@@ -1,10 +1,4 @@
-"""Explicit immutable prepared-operator reload, guarded by ordinary JIT.
-
-This is a local trusted-artifact cache, not a signature/authentication mechanism.
-A changed source closure, input contract, compiler, environment, ABI, certificate
-or binary is an error before selected replay. Reload validates the specialization
-by running the official operator, optionally on isolated validation inputs.
-"""
+"""Verified, private-input reload of a whole-operator deployment."""
 from __future__ import annotations
 from dataclasses import asdict
 import inspect
@@ -28,7 +22,8 @@ def deployment_identity():
     from triton.runtime.cache import triton_key
     from triton._C.libtriton import get_cache_invalidating_env_vars
     from .compiler import pipeline_identity
-    return identity({'triton': triton_key(), 'pipeline': pipeline_identity(),
+    from .resources import model_identity
+    return identity({'model': model_identity(), 'validation': 'isolated-storage.v13', 'triton': triton_key(), 'pipeline': pipeline_identity(),
         'environment': dict(get_cache_invalidating_env_vars())})
 
 
@@ -134,7 +129,8 @@ def save_prepared_operator(prepared):
         for name in json.loads((directory / 'manifest.json').read_text())['files']:
             include(directory / name)
         artifacts[call] = directory.relative_to(root).as_posix()
-    record = {'schema': 'hcu-prepared-operator.v2', 'graph_id': prepared.extraction.graph.id,
+    from .candidates import CANDIDATE_POLICY
+    record = {'schema': 'hcu-prepared-operator.v13', 'policy': CANDIDATE_POLICY, 'graph_id': prepared.extraction.graph.id,
         'input_identity': identity(prepared.input_specs), 'deployment_identity': deployment_identity(),
         'selection': asdict(prepared.bundle.choice), 'deployment': dispatch_mode(prepared.bundle.choice), 'artifacts': artifacts, 'files': files,
         'candidate_gpu_execution': False}
@@ -145,31 +141,19 @@ def save_prepared_operator(prepared):
     return destination
 
 
-def load_prepared_operator(function, input_specs, directory):
-    """Revalidate with one official execution on real inputs, then reload the winner."""
+def load_prepared_operator_isolated(function, input_specs, directory, *, fixture):
+    """Validate the actual call graph exclusively on private storage."""
+    from .candidates import CANDIDATE_POLICY
     _require_enabled()
-    return _load(function, input_specs, directory)
-
-
-def load_prepared_operator_isolated(function, input_specs, directory, *, validation_inputs):
-    """Revalidate on disposable arguments with matching metadata and disjoint storage.
-
-    The host must use only its explicit arguments (and private temporaries) for
-    device data, and must not mutate external state via globals, closures, hooks
-    or RNG. Only validation_inputs may be executed or modified, including when
-    validation fails. Production arguments are inspected for metadata only.
-    """
-    _require_enabled()
-    return _load(function, input_specs, directory, validation_inputs=validation_inputs, isolated=True)
-
-
-def _load(function, input_specs, directory, *, validation_inputs=None, isolated=False):
-    from .operator import PreparedOperator, StorageBindings, check_source_guards, validate_metadata
+    from .operator import PreparedOperator, check_source_guards
     from .artifacts import read_verified_variant
     root = Path(directory).resolve()
     record = json.loads((root / 'prepared.json').read_text())
     claimed = record.pop('manifest_identity', None)
-    if record.get('schema') != 'hcu-prepared-operator.v2' or claimed != identity(record):
+    if (record.get('schema') != 'hcu-prepared-operator.v13' or record.get('policy') != CANDIDATE_POLICY
+            or set(record) != {'schema', 'policy', 'graph_id', 'input_identity', 'deployment_identity',
+                               'selection', 'deployment', 'artifacts', 'files', 'candidate_gpu_execution'}
+            or claimed != identity(record)):
         raise ContractError('Invalid prepared deployment manifest')
     signature = inspect.signature(function)
     bound = signature.bind(**input_specs); bound.apply_defaults()
@@ -209,25 +193,17 @@ def _load(function, input_specs, directory, *, validation_inputs=None, isolated=
 
     if record.get('deployment', dispatch_mode(bundle.choice)) != dispatch_mode(bundle.choice):
         raise ContractError('Saved dispatch mode disagrees with selected artifacts')
-    actual = production
-    if isolated:
-        from .benchmark_state import AdapterError, require_disjoint_storages
-        from triton.runtime.driver import driver
-        validation = signature.bind(**validation_inputs); validation.apply_defaults()
-        actual = dict(validation.arguments)
-        validation_registry = TensorRegistry()
-        if identity(validation_registry.convert(actual)) != record['input_identity']:
-            raise ContractError('Isolated validation input contract changed')
-        device = driver.active.get_current_device()
-        validate_metadata(specs, production, StorageBindings(), expected_device=device)
-        validate_metadata(specs, actual, StorageBindings(), expected_device=device)
-        try:
-            require_disjoint_storages(validation_registry.objects, production_registry.objects,
-                                      purpose='Isolated validation inputs')
-        except AdapterError as error:
-            raise ContractError(str(error)) from error
-
-    extractor = JITHostExtractor(root / 'frontend', exporter=CachedFrontendExporter(root / 'frontend'))
+    from .benchmark_state import AdapterError, require_disjoint_storages, tensors
+    actual = fixture.inputs
+    try:
+        require_disjoint_storages((v for _, v in tensors(actual)), (v for _, v in tensors(production)),
+                                  purpose='Isolated validation inputs')
+    except AdapterError as error:
+        raise ContractError(str(error)) from error
+    if identity(TensorRegistry().convert(actual)) != record['input_identity']:
+        raise ContractError('Isolated validation input contract changed')
+    extractor = JITHostExtractor(root / 'frontend', exporter=CachedFrontendExporter(root / 'frontend'),
+                                 fixture=fixture)
     extraction = extractor.extract(function, actual)
     if getattr(extraction, 'unmodeled_host_ops', ()):
         raise ContractError('Prepared host now executes effects outside its layout graph')
