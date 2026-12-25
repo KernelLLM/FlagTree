@@ -19,7 +19,6 @@ from .candidate_workspace import CandidateWorkspace, storage_full
 from .recording import write_record as _write_json, ProgressWriter
 
 SearchLimits=CandidateLimits
-COMPILE_MODES=('cost-model','all-candidates')
 
 def verify_scored_files(request, selected, graph, mapping):
     """Bind each scheduled occurrence to the precise TTGIR read by the model."""
@@ -64,11 +63,8 @@ def executable_key(artifact):
 
 
 class OperatorSearch:
-    def __init__(self,*,limits=None,model=None,collection_factory=None,lowering_jobs=2,
-                 compile_mode='cost-model'):
+    def __init__(self,*,limits=None,model=None,collection_factory=None,lowering_jobs=2):
         if type(lowering_jobs) is not int or lowering_jobs not in (1,2):raise ContractError('Lowering concurrency must be 1 or 2')
-        if compile_mode not in COMPILE_MODES:raise ContractError('Unknown compile mode: '+str(compile_mode))
-        self.compile_mode=compile_mode
         self.lowering_jobs=lowering_jobs
         self.limits=limits or CandidateLimits();self.model=model
         self.collection_factory=collection_factory or CandidateCollection
@@ -156,12 +152,7 @@ class OperatorSearch:
         start=time.monotonic()
         deadline=start+self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(deadline)
-        # Exhaustive mode has no model export/selection phase.  Let candidate
-        # lowering use the full search budget and spend whatever remains on
-        # finalizing every executable; the winner mode keeps its finalization
-        # reserve for the selected plan.
-        finalization_reserve=0 if self.compile_mode == 'all-candidates' else \
-            min(self.limits.finalization_seconds,remaining(deadline)/4)
+        finalization_reserve = min(self.limits.finalization_seconds,remaining(deadline)/4)
         work_deadline=deadline-finalization_reserve
         from .artifacts import read_verified_variant,finalize_selected_binary,official_bundle
         from .contracts import OperatorPlan
@@ -174,21 +165,18 @@ class OperatorSearch:
         directory.mkdir(parents=True,exist_ok=True);diagnostics=[];timings={};collection=None
         progress=ProgressWriter(directory/'progress.json')
         report.update({'schema':'hcu-operator-search.v3','graph_id':graph.id,'origin':origin,'limits':asdict(self.limits),
-            'compile_mode':self.compile_mode,
             'candidate_policy':CANDIDATE_POLICY,'candidate_gpu_execution':False,'operator_timings_used':False,
             'status':'preparing','diagnostics':diagnostics,'timings_seconds':timings,'lowering_jobs':self.lowering_jobs,'unselected_binary_linking':False,
-            'candidate_validity':('final TTGIR and ISA verified for all complete candidates' if self.compile_mode == 'all-candidates'
-                                  else 'final TTGIR verified for all; executable lowered after selection')})
+            'candidate_validity': 'verified TTGIR, selected executable only'})
         _write_json(directory/'input.json',{'graph':asdict(graph),'sources':{k:{'ttir':str(v.ttir.resolve()),'options':v.options} for k,v in sources.items()},
-            'prefix_certificate':prefix_certificate,'compile_mode':self.compile_mode})
-        model=self.model if self.compile_mode == 'cost-model' else None
-        if self.compile_mode == 'cost-model' and model is None:
+            'prefix_certificate':prefix_certificate})
+        model=self.model
+        if model is None:
             from .model_adapter import OperatorModelAdapter
             from .resources import model_runtime_options
             model=OperatorModelAdapter(**model_runtime_options())
         # The metadata-only AOT diagnostic has no guaranteed main JIT product.
-        # Keep its existing fallback contract (and that of the exhaustive mode).
-        captured_model=origin=='compiler_region' and self.compile_mode=='cost-model'
+        captured_model=origin=='compiler_region'
         baseline_ineligible=False
         official_artifacts={}
         begin_search=getattr(model,'begin_search',None)
@@ -257,9 +245,8 @@ class OperatorSearch:
             mandatory=set(v for _,v in baseline_plan.assignments) if baseline_plan is not None else set()
             official={sources[call.id].id:artifact for call in graph.calls
                 if (artifact:=official_artifacts.get(call.id)) is not None}
-            ttgir_first = self.compile_mode == 'cost-model'
-            report['isa_materialization'] = {'policy': 'ttgir-first' if ttgir_first else 'exhaustive',
-                'equivalence': ('exact-TTGIR-ABI-metadata-before-ISA' if ttgir_first else 'exact-ASM-ABI-metadata'),
+            report['isa_materialization'] = {'policy': 'ttgir-first',
+                'equivalence': 'exact-TTGIR-ABI-metadata-before-ISA',
                 'materialized_for_selection': [], 'candidate_amdgcn_clang_calls': 0}
             def lower_one(key,method):
                 check_deadline(deadline)
@@ -294,7 +281,7 @@ class OperatorSearch:
                         else read_verified_variant(result['artifact_directory'],stage=stage,deadline=deadline))
                     lowered[key]=artifact
                     compiled_variants[key] = dict(artifact_id=artifact.id, directory=str(artifact.directory), stage=artifact.stage)
-                    keys[key] = ttgir_key(artifact) if ttgir_first else executable_key(artifact)
+                    keys[key] = ttgir_key(artifact)
                 else:
                     failures[key]=result
                     if phase != 'selected-codegen':
@@ -336,13 +323,11 @@ class OperatorSearch:
                     path=official_paths.get(collection.variants[key].source.id) if hasattr(collection.variants[key],'source') else None
                     if path is not None and (path/'manifest.json').is_file():
                         accept(key,{'status':'accepted','artifact_directory':str(path),'artifact_stage':'isa'},'baseline-official')
-                    elif ttgir_first:accept(key,lower_one(key,'lower_ttgir_for_model'),'baseline-ttgir')
-                    else:accept(key,lower_one(key,'lower_executable'),'baseline-isa')
-            discretionary=[key for key in referenced if key not in mandatory]
-            initial_method='lower_ttgir_for_model' if ttgir_first else 'lower_executable'
-            if ttgir_first:
-                for key in discretionary: accept(key,lower_one(key,initial_method),'ttgir')
-            else: run_keys(discretionary,initial_method,'isa')
+                    else:
+                        accept(key, lower_one(key, 'lower_ttgir_for_model'), 'baseline-ttgir')
+            for key in referenced:
+                if key not in mandatory:
+                    accept(key, lower_one(key, 'lower_ttgir_for_model'), 'ttgir')
             timings['candidate_lowering']=time.monotonic()-t
             legal=[p for p in eligible if all(v in lowered for _,v in p.assignments)]
             def artifact_at(call,key):
@@ -382,7 +367,7 @@ class OperatorSearch:
                 report['candidate_pool'].update(complete=False, truncated=True)
             request=None
             prediction=None;t=time.monotonic()
-            if self.compile_mode == 'cost-model' and complete and (distinct if captured_model else len(candidates) > 1) and not baseline_ineligible:
+            if complete and (distinct if captured_model else len(candidates) > 1) and not baseline_ineligible:
                 try:
                     check_deadline(work_deadline)
                     bounded=getattr(model,'predict_bounded',None)
@@ -399,21 +384,7 @@ class OperatorSearch:
                     diagnostics.append({'stage':'model','error_type':type(error).__name__,'reason':str(error)});prediction=None
             timings['model_export_initialization_selection']=time.monotonic()-t
             if not captured_model:check_deadline(deadline)
-            if self.compile_mode == 'all-candidates':
-                # This mode is deliberately model-free: every complete plan is
-                # compiled to ISA and finalized below so callers can benchmark
-                # each plan independently.  The baseline remains the
-                # compatibility/default invocation in PreparedOperator.
-                if not complete:
-                    choice=Choice(baseline_plan.id,'fallback_incomplete',
-                        'Candidate discovery/enumeration incomplete; exhaustive output is unavailable')
-                elif len(legal) != len(eligible):
-                    choice=Choice(baseline_plan.id,'fallback_exhaustive_incomplete',
-                        'At least one complete candidate failed ISA lowering')
-                else:
-                    choice=Choice(baseline_plan.id,'all_candidates',
-                        'All complete candidate plans were lowered independently')
-            elif captured_model:
+            if captured_model:
                 try:
                     choice=select_prediction(tuple(candidates),prediction)
                 except ContractError as error:
@@ -503,32 +474,18 @@ class OperatorSearch:
                 choice=Choice(baseline_plan.id,'fallback_preflight','Winner ISA unavailable before execution');selected_plan=plan_by_id[baseline_plan.id]
                 ensure_isa(tuple(dict.fromkeys(v for _, v in selected_plan.assignments)))
             selected={call:artifact_at(call,v) for call,v in selected_plan.assignments};binaries={};t=time.monotonic()
-            candidate_artifacts={p.id:{call:artifact_at(call,v) for call,v in p.assignments} for p in legal}
-            candidate_binaries={}
-            binary_failures={}
             if finalize:
                 # Do not launch multiple clangs at once; a single lazy worker
                 # uses the search deadline and stays alive across unique binaries.
                 with CandidateWorkers(deadline, directory / 'binary-finalization', worker_count=1) as workers:
-                    if self.compile_mode == 'all-candidates':
-                        targets=(a for mapping in candidate_artifacts.values() for a in mapping.values())
-                    else:
-                        targets=selected.values()
-
                     def finalize_binaries(artifacts):
-                        for a in {a.id: a for a in artifacts}.values():
+                        for artifact in {a.id: a for a in artifacts}.values():
                             check_deadline(deadline)
-                            try:
-                                yield a.id, finalize_selected_binary(a.directory, deadline=deadline, workers=workers)
-                            except Exception as error:
-                                check_deadline(deadline)
-                                if self.compile_mode != 'all-candidates':
-                                    raise
-                                binary_failures[a.id] = {'directory': str(a.directory),
-                                    'error_type': type(error).__name__, 'reason': str(error)}
+                            yield artifact.id, finalize_selected_binary(
+                                artifact.directory, deadline=deadline, workers=workers)
 
                     try:
-                        binaries = dict(finalize_binaries(targets))
+                        binaries = dict(finalize_binaries(selected.values()))
                     except Exception as error:
                         check_deadline(deadline)
                         diagnostics.append({'stage':'selected-binary-preflight',
@@ -538,29 +495,12 @@ class OperatorSearch:
                         ensure_isa(tuple(dict.fromkeys(v for _, v in baseline_plan.assignments)))
                         selected={call:artifact_at(call,v) for call,v in baseline_plan.assignments}
                         binaries = dict(finalize_binaries(selected.values()))
-            if self.compile_mode == 'all-candidates' and finalize:
-                candidate_binaries={pid:{call:binaries[a.id] for call,a in mapping.items()}
-                    for pid,mapping in candidate_artifacts.items() if all(a.id in binaries for a in mapping.values())}
-                if any(a.id not in binaries for a in selected.values()):
-                    selected={}
-                    choice=Choice(None,'fallback_exhaustive_incomplete','The ordinary plan failed binary finalization')
-                report['lowering']['binary_failures'] = binary_failures
-                report['lowering']['rejected_binary_plans'] = {
-                    pid: {call: binary_failures[a.id] for call,a in mapping.items() if a.id in binary_failures}
-                    for pid,mapping in candidate_artifacts.items() if pid not in candidate_binaries}
             timings['selected_binary_finalization']=time.monotonic()-t
             for pid,stage in report['lowering']['complete_plan_stages'].items():
                 stage['isa_materialized']=pid in plan_by_id and all(v in lowered and lowered[v].stage=='isa' for _,v in plan_by_id[pid].assignments)
                 if pid in plan_by_id and any(v not in lowered for _,v in plan_by_id[pid].assignments):
                     stage['lowered']=False;stage['model_evaluated']=False
             report['lowering']['rejected_complete_plans']=[{'plan':p.id,'invalid_variants':[v for _,v in p.assignments if v not in lowered]} for p in eligible if any(v not in lowered for _,v in p.assignments)]
-            report['lowering']['candidate_artifacts']={pid:{call:str(a.directory) for call,a in mapping.items()}
-                for pid,mapping in candidate_artifacts.items()}
-            report['lowering']['candidate_binaries']={pid:{call:str(path) for call,path in mapping.items()}
-                for pid,mapping in candidate_binaries.items()}
-            report['lowering']['all_candidates_lowered']=self.compile_mode == 'all-candidates' and len(legal) == len(eligible)
-            report['lowering']['all_candidates_finalized']=self.compile_mode == 'all-candidates' and \
-                len(candidate_binaries) == len(legal)
             check_deadline(deadline)
             report.update(elapsed_seconds=time.monotonic()-start,
                 model_selected_nonbaseline=(report['model_selected_nonbaseline'] if captured_model else
@@ -568,8 +508,7 @@ class OperatorSearch:
                 progress={**report.get('progress',{}),'phase':'committed'})
             progress(report['progress'],final=True)
             check_deadline(deadline)
-            return WinnerBundle(graph.id,choice,selected,directory/'report.json',binaries,
-                candidate_artifacts,candidate_binaries)
+            return WinnerBundle(graph.id,choice,selected,directory/'report.json',binaries)
         except Exception as error:
             # Original JIT has already run successfully. Search cancellation or
             # unsupported optimization must not make that operator unusable.

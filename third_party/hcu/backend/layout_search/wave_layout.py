@@ -4,7 +4,7 @@ from dataclasses import replace
 from math import prod
 
 from .coordinates import integer_attribute
-from .exploration.canonical_grid import _bounded_factors
+
 from .layout_encodings import blocked_encoding, parse_blocked
 from .structural_graph import TensorDataflow
 
@@ -215,3 +215,29 @@ def matches_wave_layout(catalog, graph, proposal):
         expected = proposal['axis'] if role == 'reduce-input' else (proposal['axis'], tuple(proposal['varying_axes']))
         matches = axis == expected and _blocked(port['encoding'], len(shape), catalog['num_warps']) is not None
     return matches
+
+
+def _bounded_factors(total, lower, upper):
+    """Yield feasible power-of-two vectors in the old repr ordering.
+
+    Prefix bounds prune impossible suffixes before constructing a vector.
+    Only the few vectors requested by a bucket are visited.
+    """
+    rank = len(lower)
+    low_suffix, high_suffix = [0] * (rank + 1), [0] * (rank + 1)
+    for axis in range(rank - 1, -1, -1):
+        low_suffix[axis] = low_suffix[axis + 1] + lower[axis]
+        high_suffix[axis] = high_suffix[axis + 1] + upper[axis]
+    if any(lo > hi for lo, hi in zip(lower, upper)) or not low_suffix[0] <= total <= high_suffix[0]:
+        return
+
+    def visit(axis, remaining, prefix):
+        if axis == rank:
+            yield prefix
+            return
+        lo = max(lower[axis], remaining - high_suffix[axis + 1])
+        hi = min(upper[axis], remaining - low_suffix[axis + 1])
+        for exponent in sorted(range(lo, hi + 1), key=lambda n: str(1 << n) + ','):
+            yield from visit(axis + 1, remaining - exponent, (*prefix, 1 << exponent))
+
+    yield from visit(0, total, ())

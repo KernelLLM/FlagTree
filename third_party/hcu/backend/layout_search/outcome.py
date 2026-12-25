@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
 import tempfile
@@ -19,11 +19,6 @@ class WinnerBundle:
     artifacts: dict[str,LoweredVariant]
     report_path: Path
     binaries: dict[str,Path]
-    # In ``all-candidates`` mode these contain one independent executable plan
-    # per key.  The selected fields above remain the compatibility view used by
-    # PreparedOperator and by the ordinary cost-model mode.
-    candidate_artifacts: dict[str,dict[str,LoweredVariant]] = field(default_factory=dict)
-    candidate_binaries: dict[str,dict[str,Path]] = field(default_factory=dict)
 
 
 def dispatch_mode(choice):

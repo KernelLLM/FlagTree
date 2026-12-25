@@ -182,33 +182,6 @@ def run(request, *, compiler_factory=None, continuation_session=None):
                 on_result=lambda rows: write_record(request['partial_path'],
                     {'schema':'hcu-candidate-worker.v1','verification':rows}))
             result['verification_timings'] = compiler.verification_timings
-    elif phase in ('materialize', 'lower', 'lower-isa', 'lower-ttgir'):
-        spec = request['specification']
-        if asdict(_typed_plan(compiler, spec)) != _normalize_plan(request['plan']):
-            raise ContractError('Candidate plan does not reproduce its source/options/catalog')
-        if phase == 'materialize':
-            module = compiler.materialize(spec)
-            destination = Path(request['artifact_root']) / request['plan_id'] if 'plan_id' in request else \
-                          Path(request['artifact_root']) / _typed_plan(compiler, spec).id
-            destination.mkdir(parents=True, exist_ok=True)
-            if getattr(compiler, 'structural_proof', None) is not None:
-                compiler.write_structural_evidence(destination)
-            (destination / 'verified-materialized.ttgir').write_text(module.str())
-            result['materialized_ttgir'] = str(destination / 'verified-materialized.ttgir')
-            result['materialized_sha256'] = _file_identity(result['materialized_ttgir'])
-        else:
-            cache_start = len(getattr(getattr(compiler, 'stage_cache', None), 'events', ()))
-            with checkpoint(phase):
-                kwargs={}
-                if request.get('prepared_verification') is not None:
-                    kwargs['prepared_verification']=request['prepared_verification']
-                artifact = compiler.lower(spec,request['artifact_root'],
-                    stage='ttgir' if phase=='lower-ttgir' else 'isa',**kwargs)
-            result.update(artifact_directory=str(artifact.directory), artifact_id=artifact.id, artifact_stage=getattr(artifact,'stage','ttgir' if phase=='lower-ttgir' else 'isa'),
-                          certificate=artifact.certificate, artifact_cache_hit=getattr(artifact,'cache_hit',False),
-                          lowering_cache_events=list(getattr(getattr(compiler,'stage_cache',None),'events',()))[cache_start:])
-            if phase == 'lower':
-                result['hsaco'] = str(compiler.finalize_binary(artifact))
     else:
         raise ContractError('Unknown candidate worker phase')
     if _file_identity(request['source']) != request['source_sha256']:
@@ -217,12 +190,6 @@ def run(request, *, compiler_factory=None, continuation_session=None):
     progress(phase, 'complete')
     if deadline is not None:check_deadline(deadline)
     return result
-
-
-def _normalize_plan(raw):
-    # JSON arrays vs immutable contract tuples are representation, not identity.
-    from .serde import kernel_plan_from_dict
-    return asdict(kernel_plan_from_dict(raw))
 
 
 class CompilerSession:

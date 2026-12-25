@@ -11,7 +11,7 @@ from .contracts import ContractError, ControlBinding, TensorSpec, UnsupportedSco
 from .frontend import DescriptorSpec, official_specialization, resolve_official_kernel
 from .host import binding_snapshot, dtype_name
 from .jit_capture import JITHostExtractor
-from .search import COMPILE_MODES, OperatorSearch, WinnerBundle
+from .search import OperatorSearch, WinnerBundle
 from .selection import Choice
 from .budget import check_deadline
 from .outcome import record_selection, record_benchmark, terminal_report
@@ -234,7 +234,6 @@ class PreparedOperator:
         self._argument_binders = None
         self._benchmark_session = None
         self.benchmark_report_path = None
-        self._allow_load_fallback = True
         from triton._C.libtriton import get_cache_invalidating_env_vars
         self._environment = dict(get_cache_invalidating_env_vars())
 
@@ -289,39 +288,11 @@ class PreparedOperator:
                     for call,function in zip(self.extraction.graph.calls,self.extraction.jit_functions)}
         return self._loaded[device]
 
-    def rebenchmark(self, benchmark):
-        """Remeasure this in-memory pair without compiling or running the model again."""
-        _require_enabled()
-        session = self._benchmark_session
-        if session is None:
-            raise ContractError('No in-memory benchmark pair is available')
-        return session.select(benchmark, repeat=True)
-
     def release_benchmark(self):
-        """Release the private fixture and graphs without invalidating deployment.
-
-        Idempotent. All wrappers derived from the same benchmark pair lose
-        rebenchmark support, but keep their own previously selected winner.
-        A release waits for any concurrent rebenchmark of that pair to finish.
-        """
         session = self._benchmark_session
         if session is not None:
             session.close()
             self._benchmark_session = None
-
-    def candidate(self, plan_id):
-        """Build a callable for an all-candidates plan; never select or launch it here."""
-        _require_enabled()
-        if plan_id not in self.bundle.candidate_binaries:
-            raise ContractError('No finalized all-candidates plan: ' + str(plan_id))
-        artifacts = self.bundle.candidate_artifacts[plan_id]
-        binaries = {artifact.id: self.bundle.candidate_binaries[plan_id][call]
-                    for call, artifact in artifacts.items()}
-        choice = Choice(plan_id, 'test_candidate', 'Explicit exhaustive test plan')
-        bundle = WinnerBundle(self.bundle.graph_id, choice, artifacts, self.bundle.report_path, binaries)
-        candidate = PreparedOperator(self.function, self.input_specs, self.extraction, bundle)
-        candidate._allow_load_fallback = False
-        return candidate
 
     def __call__(self, *args, **kwargs):
         _require_enabled()
@@ -347,7 +318,7 @@ class PreparedOperator:
         storages = StorageBindings()
         for name, expected in self.input_specs.items():
             validate_metadata(expected, binding.arguments[name], storages, path='entry:' + name, expected_device=device)
-        kernels, abis = (self._load() if self._allow_load_fallback else self._load(fallback=False))
+        kernels, abis = self._load()
         invocation = PreparedInvocation(self, kernels, abis, storages, device=device)
         token = active_layout_region.set(invocation)
         try:
@@ -360,31 +331,25 @@ class PreparedOperator:
 
 
 def prepare_operator(function, input_specs, directory, *, limits=None, model=None,
-                     prefix_certificate=None, compile_mode='cost-model', benchmark=None,
+                     prefix_certificate=None, benchmark=None,
                      benchmark_fixture=None):
     """Prepare a whole operator without trial launches on production inputs.
 
-    The default cost-model mode needs an explicit BenchmarkConfig and isolated
-    BenchmarkFixture. Without both it retains the unexecuted ordinary host. The
-    old exhaustive compilation path still captures its caller-provided inputs
-    once and exports every executable plan for independent testing.
     """
     with terminal_report(Path(directory) / 'search/report.json') as report:
         return _prepare_operator(function, input_specs, directory, report, limits=limits, model=model,
-                                 prefix_certificate=prefix_certificate, compile_mode=compile_mode,
+                                 prefix_certificate=prefix_certificate,
                                  benchmark=benchmark, benchmark_fixture=benchmark_fixture)
 
 
 def _prepare_operator(function, input_specs, directory, report, *, limits, model, prefix_certificate,
-                      compile_mode, benchmark, benchmark_fixture):
+                      benchmark, benchmark_fixture):
     _require_enabled()
     from .candidates import CandidateLimits
     from .artifacts import official_bundle
     from .benchmark import BenchmarkConfig, BenchmarkFixture, BenchmarkSession, NumericalError, fixture_snapshot
     from .benchmark_state import AdapterError
 
-    if compile_mode not in COMPILE_MODES: raise ContractError('Unknown compile mode: '+str(compile_mode))
-    benchmark_mode = compile_mode == 'cost-model'
     if benchmark is not None and not isinstance(benchmark, BenchmarkConfig):
         raise TypeError('benchmark must be a BenchmarkConfig')
     if benchmark_fixture is not None and not isinstance(benchmark_fixture, BenchmarkFixture):
@@ -400,24 +365,22 @@ def _prepare_operator(function, input_specs, directory, report, *, limits, model
     actual = dict(bound.arguments)
 
     def skip(bundle, reason):
-        if benchmark_mode:
-            report['benchmark'] = {'status':'skipped','reason':str(reason),'winner':'main',
-                                   'validation':'not_run','config':asdict(benchmark) if benchmark else None}
+        report['benchmark'] = {'status':'skipped','reason':str(reason),'winner':'main',
+                               'validation':'not_run','config':asdict(benchmark) if benchmark else None}
         return bundle
 
     def retain_host(error):
         bundle = ordinary_host_bundle(directory/'search/report.json', error, report)
         return PreparedOperator(function,{},None,skip(bundle,error))
 
-    if benchmark_mode:
-        if benchmark is None or benchmark_fixture is None:
-            return retain_host(UnsupportedScope('Cost-model trials require explicit benchmark counts and an isolated fixture'))
-        fixture_bound = signature.bind(**benchmark_fixture.inputs); fixture_bound.apply_defaults()
-        actual = dict(fixture_bound.arguments)
-        try:
-            snapshot = fixture_snapshot(benchmark_fixture, actual, dict(bound.arguments))
-        except (AdapterError, ContractError) as error:
-            return retain_host(error)
+    if benchmark is None or benchmark_fixture is None:
+        return retain_host(UnsupportedScope('Cost-model trials require explicit benchmark counts and an isolated fixture'))
+    fixture_bound = signature.bind(**benchmark_fixture.inputs); fixture_bound.apply_defaults()
+    actual = dict(fixture_bound.arguments)
+    try:
+        snapshot = fixture_snapshot(benchmark_fixture, actual, dict(bound.arguments))
+    except (AdapterError, ContractError) as error:
+        return retain_host(error)
 
     extractor = JITHostExtractor(directory / 'frontend', deadline=deadline)
     capture_error = None
@@ -440,14 +403,10 @@ def _prepare_operator(function, input_specs, directory, report, *, limits, model
     if snapshot is not None and any(value.untyped_storage()._cdata not in snapshot.storages
                                     for value in extractor.registry.objects):
         return retain_host(UnsupportedScope('Declare every captured device allocation in the isolated fixture'))
-    if not benchmark_mode: check_deadline(deadline)
-    elif time.monotonic() >= deadline:
+    if time.monotonic() >= deadline:
         return retain_host(TimeoutError('Search budget expired after ordinary JIT capture'))
     bundle = _search_captured_operator(extraction,directory/'search',report,limits=limits,model=model,
-        prefix_certificate=prefix_certificate,compile_mode=compile_mode,deadline=deadline)
-    if not benchmark_mode:
-        check_deadline(deadline)
-        return PreparedOperator(function, extractor.input_specs, extraction, bundle)
+        prefix_certificate=prefix_certificate,deadline=deadline)
     if bundle.choice.status in ('fallback_baseline_unjudged', 'fallback_baseline_incomplete'):
         from .warp_trials import measure_ordinary_warps
         reference = PreparedOperator(function, extractor.input_specs, extraction, bundle)
@@ -481,27 +440,27 @@ def ordinary_host_bundle(path, error, report):
 
 
 def search_captured_operator(extraction,directory,*,limits=None,model=None,prefix_certificate=None,
-                            compile_mode='cost-model',deadline=None):
+                            deadline=None):
     """Standalone captured-host search used by numerical evaluation."""
     with terminal_report(Path(directory) / 'report.json') as report:
         return _search_captured_operator(extraction, directory, report, limits=limits, model=model,
-                                         prefix_certificate=prefix_certificate, compile_mode=compile_mode,
+                                         prefix_certificate=prefix_certificate,
                                          deadline=deadline)
 
 
 def _search_captured_operator(extraction, directory, report, *, limits, model, prefix_certificate,
-                              compile_mode, deadline):
+                              deadline):
     _require_enabled()
     directory=Path(directory)
     if getattr(extraction,'unmodeled_host_ops',()):
         from .artifacts import official_bundle
         bundle=official_bundle(extraction.graph,extraction.sources,directory/'report.json',
             status='fallback_host_scope',reason='Ordinary host retained for '+', '.join(extraction.unmodeled_host_ops),
-            deadline=deadline,existing_binary=compile_mode=='cost-model')
+            deadline=deadline,existing_binary=True)
         if bundle is None:raise ContractError('The successful official capture has no retained product')
         report['graph_id'] = bundle.graph_id
     else:
-        bundle = OperatorSearch(limits=limits,model=model,compile_mode=compile_mode).compile(
+        bundle = OperatorSearch(limits=limits,model=model).compile(
             extraction.graph, extraction.sources, directory, report, origin='compiler_region',
             prefix_certificate=prefix_certificate, deadline=deadline)
     return record_selection(report, bundle)
