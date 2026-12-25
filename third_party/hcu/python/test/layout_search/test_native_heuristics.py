@@ -108,6 +108,32 @@ NARROW = COPY.replace('@copy', '@narrow').replace(
 
 @unittest.skipUnless(os.environ.get('HCU_LAYOUT_NATIVE_TESTS') == '1', 'Native compiler test is opt-in')
 class NativeHeuristicTests(unittest.TestCase):
+    def test_wave_balance_and_final_matrix_contract(self):
+        from triton.backends.hcu.layout_search.compiler import KernelCompiler
+        from triton.backends.hcu.layout_search.native import baseline_materialization
+
+        narrow = MATMUL.replace('16384', '2048').replace('128x128xf32', '128x16xf32')
+        narrow = narrow.replace('16x128xf16', '16x16xf16')
+        narrow = narrow.replace('    %bp =', '    %j = tt.make_range {start = 0 : i32, end = 256 : i32} : tensor<256xi32>\n    %bp =')
+        lines = narrow.splitlines()
+        for index, line in enumerate(lines):
+            if line.strip().startswith(('%bp =', '%bb =', '%bv =', '%rhs =')):
+                lines[index] = line.replace('2048', '256').replace('%k', '%j')
+        narrow = '\n'.join(lines)
+        for ir, waves, expected in ((narrow, 4, [4, 1]), (MATMUL, 4, [2, 2]), (MATMUL, 2, [2, 1])):
+            with self.subTest(partition=expected), TemporaryDirectory() as path:
+                source = Path(path) / 'mm.ttir'
+                source.write_text(ir)
+                compiler = KernelCompiler(source, dict(num_warps=waves, matrix_instr_nonkdim=16),
+                                          candidate_mode=True, candidate_cap=0)
+                dot, = (op for op in compiler.catalog['operations'] if op['name'] == 'tt.dot')
+                self.assertEqual(dot['results'][0]['matrix_geometry']['warps_per_cta'], expected)
+                self.assertTrue(all(port.get('instruction_operand') for port in dot['operands'][:2]))
+                result = compiler.prepare_selected_ir(baseline_materialization(compiler.catalog))
+                self.assertTrue(result['certificate']['passed'])
+                self.assertNotIn('hcu.layout.original_mma', result['final_ir'])
+                self.assertNotIn('hcu.layout.frozen', result['final_ir'])
+
     def test_rules_use_the_common_verified_path(self):
         from triton.backends.hcu.layout_search.candidates import CandidateCollection, CandidateLimits
         from triton.backends.hcu.layout_search.compiler import file_sha256

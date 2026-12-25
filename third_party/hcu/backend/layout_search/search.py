@@ -1,6 +1,7 @@
 """Score final TTGIR and compile the selected whole-operator mapping."""
 from __future__ import annotations
 from contextlib import contextmanager
+from collections import Counter
 from dataclasses import asdict
 from .outcome import WinnerBundle, record_selection, terminal_report
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -234,6 +235,8 @@ class OperatorSearch:
                 'search_domain':collection.report.get('search_domain', {}),
                 'raw_operator_proposals':collection.report.get('raw_operator_proposals'),
                 'local_variants':len(collection.variants),
+                'rejection_counts':dict(Counter(row.get('error_type', 'rejected')
+                                                for row in collection.report.get('native_rejected_candidates', ()))),
                 'structure_admission':collection.report.get('structure_admission',{}),
                 'operator_admission':collection.report.get('operator_admission',{}),'candidate_collection':str(collection.directory)}
             attribution = getattr(collection, 'operator_rule_attribution', None)

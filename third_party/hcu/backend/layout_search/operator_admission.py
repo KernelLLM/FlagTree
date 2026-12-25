@@ -220,7 +220,7 @@ def shared_trials(pending, aliases, snapshot, controls, check_budget):
         yield reason, required, optional
 
 
-def deferred_singletons(variants, original, aliases, intents, check_budget, *, reduce_dense_handoffs,
+def deferred_singletons(variants, original, aliases, intents, check_budget, *,
                         shared_snapshots=None):
     """Return canonical kernel IDs to omit only when used as a single edit.
 
@@ -248,7 +248,7 @@ def deferred_singletons(variants, original, aliases, intents, check_budget, *, r
                 if verified:
                     pairs[plan.id] = variant, recipes, snapshots.get((waves, mode))
 
-        if reduce_dense_handoffs and family == 'handoff:producer-consumer':
+        if family == 'handoff:producer-consumer':
             endpoint = _handoff_edge(intents.get(plan.id, ()))
             if endpoint is not None:
                 encoding, edge = endpoint

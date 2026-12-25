@@ -320,6 +320,14 @@ Object semanticRoles(Operation *op) {
   } else if (auto atomic = dyn_cast<triton::AtomicRMWOp>(op)) {
     append("atomic-value", atomic.getVal()); append("address", atomic.getPtr());
     append("mask", atomic.getMask()); append("atomic-result", atomic.getResult());
+  } else if (auto atomic = dyn_cast<triton::hcugpu::BufferAtomicRMWOp>(op)) {
+    // Buffer lowering splits the old tensor of pointers into a uniform
+    // base and distributed offsets. Value/return remain the logical anchors.
+    append("atomic-value", atomic.getValue());
+    append("atomic-result", atomic.getResult());
+    append("address", atomic.getPtr());
+    append("offsets", atomic.getOffsets());
+    append("mask", atomic.getMask());
   } else if (auto allocation = dyn_cast<LocalAllocOp>(op)) {
     if (allocation.getSrc()) {
       append("store-value", allocation.getSrc());
@@ -369,7 +377,8 @@ Object semanticRoles(Operation *op) {
 }
 
 std::string anchorKind(Operation *op) {
-  if (isa<triton::AtomicRMWOp, triton::AtomicCASOp>(op))
+  if (isa<triton::AtomicRMWOp, triton::AtomicCASOp,
+          triton::hcugpu::BufferAtomicRMWOp>(op))
     return "hard-atomic";
   if (isa<triton::ReduceOp>(op))
     return "reduction-input";

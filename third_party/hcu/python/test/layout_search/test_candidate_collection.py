@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 from _support import PACKAGE_NAME, load_package
 load_package()
-products = importlib.import_module(PACKAGE_NAME + '.diagnostics.products')
 c = importlib.import_module(PACKAGE_NAME + '.contracts')
 p = importlib.import_module(PACKAGE_NAME + '.propagation')
 n = importlib.import_module(PACKAGE_NAME + '.native')
@@ -135,20 +134,6 @@ class CandidateSpaceTests(unittest.TestCase):
         with self.assertRaisesRegex(c.ContractError, 'linked SCF'):
             s.LocalCandidateSpace(catalog, closure)
 
-    def test_fair_root_schedule_does_not_drain_one_geometry_family(self):
-        from unittest.mock import patch
-        domains = importlib.import_module(PACKAGE_NAME + '.diagnostics.domains')
-        catalog, _, closure = fixture(4)
-        values = {}
-        for op in catalog['operations']:
-            values[(op['id'], 'result', 0)] = {
-                **{'#many%d' % i: 'anchor-exchange' for i in range(100)},
-                '#canonical': 'blocked-vectorization'}
-        closure = p.LayoutClosure(values, closure.local_configurations, False, 0, 0)
-        with patch.object(domains, 'geometry_family', side_effect=lambda port, enc, family: family + ':' + enc):
-            prefix = list(itertools.islice(domains.root_requests(catalog, closure, fair=True), 12))
-        self.assertTrue(any(root[0] == 'op3' and root[3] == '#canonical' for root, _ in prefix))
-        self.assertEqual(len({root for root, _ in domains.root_requests(catalog, closure, fair=True)}), 408)
 
     def test_disconnected_padding_and_compute_sinks_exchange_typed_ownership(self):
         catalog,_,_=fixture(2)
@@ -317,7 +302,7 @@ class CandidateSpaceTests(unittest.TestCase):
 
 
 class CandidateCollectionTests(unittest.TestCase):
-    def make(self, root, *, calls=1, truncated=False, page_size=3, **limits):
+    def make(self, root, *, calls=1, truncated=False, **limits):
         catalog, memo, closure = fixture()
         source = Path(root) / 'source.ttir'; source.write_text('test TTIR for fake native provider')
         tensor = c.TensorSpec('x', (64,), 'f32', (1,), 'storage')
@@ -333,8 +318,8 @@ class CandidateCollectionTests(unittest.TestCase):
                                 'requests': closure.requests, 'unsupported_boundaries': 0}}
         sources = {call.id: a.KernelSource(source, {'num_warps': 4}) for call in graph.calls}
         with patch.object(a.CandidateWorkers, 'run', return_value=response) as discover:
-            result = a.generate_layout_candidates(graph, sources, Path(root) / 'collection',
-                a.CandidateLimits(topologies=(4,), page_size=page_size, **limits))
+            result = a.CandidateCollection(graph, sources, Path(root) / 'collection',
+                a.CandidateLimits(topologies=(4,), **limits))
             discover.assert_not_called()
             result.discover()
         return result
@@ -360,46 +345,12 @@ class CandidateCollectionTests(unittest.TestCase):
                                    'truncated':False,'requests':raw.requests,'unsupported_boundaries':0}}
                 return response
             with patch.object(a.CandidateWorkers,'run',side_effect=run):
-                collection=a.generate_layout_candidates(original.graph,original.sources,original.directory,
+                collection=a.CandidateCollection(original.graph,original.sources,original.directory,
                     a.CandidateLimits(topologies=(1,4)))
                 collection.discover()
             self.assertEqual(len(collection.spaces[source.id]),1)
             self.assertTrue(any(row.get('status')=='unsupported_topology' for row in collection.report['diagnostics']))
 
-    def test_entire_source_is_sealed_before_first_suffix(self):
-        with tempfile.TemporaryDirectory() as root:
-            with self.make(root) as collection:
-                source, = collection.sources.values()
-                space, context, options = collection.spaces[source.id][0]
-                second = copy.copy(context)
-                second.compilation_identity = 'other-structure'
-                collection.spaces[source.id].append((space, second, options))
-                events = []
-                construct = collection._build_variants
-                verify = collection._verify_pending
-
-                def build(*args, **kwargs):
-                    events.append('build')
-                    return construct(*args, **kwargs)
-
-                def check(*args):
-                    events.append('verify')
-                    self.assertTrue((collection.directory / 'sealed-plans.json').is_file())
-                    yield from verify(*args)
-
-                with patch.object(collection, '_build_variants', side_effect=build), \
-                     patch.object(collection, '_verify_pending', side_effect=check):
-                    list(collection.iter_kernel_plans())
-                self.assertEqual(events, ['build', 'build', 'verify', 'verify'])
-                self.assertEqual(collection.report['sealed_candidates'], 10)
-
-    def test_pages_are_not_total_budget(self):
-        with tempfile.TemporaryDirectory() as root:
-            collection = self.make(root)
-            pages = list(collection.pages())
-            self.assertEqual(sum(map(len, pages)), 5)
-            self.assertTrue(all(len(page) <= 3 for page in pages))
-            self.assertEqual(len(collection.variants), 5)
 
     def test_tensorless_kernel_retains_only_original_topology(self):
         with tempfile.TemporaryDirectory() as root:
@@ -419,25 +370,12 @@ class CandidateCollectionTests(unittest.TestCase):
                         'closure': {'port_domains': [], 'local_configurations': [], 'truncated': False,
                                     'requests': 0, 'unsupported_boundaries': 0}}
             with patch.object(a.CandidateWorkers, 'run', side_effect=run):
-                with a.generate_layout_candidates(original.graph, original.sources, Path(root) / 'scalar',
+                with a.CandidateCollection(original.graph, original.sources, Path(root) / 'scalar',
                         a.CandidateLimits(topologies=(1, 2, 4, 8, 16))) as collection:
                     collection.discover()
                     self.assertEqual(calls, [4])
                     self.assertEqual(len(list(collection.iter_kernel_plans())), 1)
 
-    def test_cohort_recipes_cover_two_gemms_without_a_full_product(self):
-        from types import SimpleNamespace
-        graph = SimpleNamespace(calls=tuple(SimpleNamespace(id=str(i)) for i in range(8)))
-        domains = {str(i): [SimpleNamespace(id=str(i) + '-base'), SimpleNamespace(id=str(i) + '-edit')]
-                   for i in range(8)}
-        roles = {str(i): {'coupled-compute'} for i in (2, 5)}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_key=lambda plan: plan.id.rsplit('-', 1)[-1]))
-        self.assertEqual(len(plans), 8)
-        desired = next(i for i, plan in enumerate(plans) if plan['2'].id.endswith('-edit') and
-                       plan['5'].id.endswith('-edit') and all(plan[str(j)].id.endswith('-base') for j in (0,1,3,4,6,7)))
-        self.assertLess(desired, 12)
-        self.assertFalse(any(all(value.id.endswith('-edit') for value in plan.values()) for plan in plans))
 
     def test_repeated_sources_have_both_single_and_coordinated_assignments(self):
         with tempfile.TemporaryDirectory() as root:
@@ -451,342 +389,119 @@ class CandidateCollectionTests(unittest.TestCase):
                 self.assertEqual(len(plan.assignments), 2)
             self.assertTrue(any(len({variant for _, variant in plan.assignments}) == 2 for plan in plans))
 
-    def test_singleton_admission_preserves_joint_edits_and_precedes_explicit_limit(self):
-        with tempfile.TemporaryDirectory() as root, self.make(root, calls=2, operator_plan_limit=11) as collection:
+    def test_deferred_handoff_retries_when_a_cover_witness_fails(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted), tempfile.TemporaryDirectory() as root, self.make(root) as collection:
+                source = collection.sources['call0']
+                _, context, _ = collection.spaces[source.id][0]
+                context.normalization_supported = True
+                verified = []
+                witnesses = set()
+
+                def trials(pending, *args):
+                    keys = list(pending)
+                    witnesses.add(keys[1])
+                    return [(witnesses, set(keys[2:]))]
+
+                def verify(source, context, options, pending):
+                    for key, variant in pending.items():
+                        verified.append(key)
+                        ok = accepted or key not in witnesses
+                        yield replace(variant, native_verification={'final_layout_verified': ok}), ok
+
+                with patch.object(a, 'handoff_trials', side_effect=trials), \
+                        patch.object(collection, '_verify_pending', side_effect=verify), \
+                        patch.object(a.MaterializationIndex, 'find_or_add', return_value=None):
+                    plans = list(collection.iter_kernel_plans())
+                self.assertEqual(len(verified), 2 if accepted else 5)
+                self.assertEqual(len(set(verified)), len(verified))
+                self.assertEqual(len(plans), 2 if accepted else 4)
+                self.assertEqual(collection.structure_stats['handoff:dense-pairing:avoided'], 3 if accepted else 0)
+
+    def test_recheck_deferred_trials_after_alias_or_missing_receipt(self):
+        for failure in ('alias', 'missing-proof', 'timeout', 'verified'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root, self.make(root) as pool:
+                source = pool.sources['call0']
+                space, context, options = pool.spaces[source.id][0]
+                context.normalization_supported = True
+                batches = []
+
+                def trials(pending, *_):
+                    keys = list(pending)
+                    yield 'region:register-footprint', {keys[1]}, set(keys[2:])
+
+                def verify(source, context, options, pending):
+                    if pending:
+                        batches.append(list(pending))
+                    if failure == 'timeout' and len(batches) == 2:
+                        raise a.CandidateBudgetExceeded('retry deadline')
+                    for key, variant in pending.items():
+                        pool.canonical_plan_ids[key] = 'merged' if failure == 'alias' else key
+                        proof = {'final_layout_verified': failure == 'verified'}
+                        pool.variants[key] = replace(variant, native_verification=proof)
+                        yield pool.variants[key], True
+
+                with patch.object(pool, '_verification_trials', side_effect=trials), \
+                        patch.object(pool, '_verify_pending', side_effect=verify):
+                    stream = pool._context_variants(source, space, context, options)
+                    if failure == 'timeout':
+                        with self.assertRaises(a.CandidateBudgetExceeded):
+                            list(stream)
+                    else:
+                        list(stream)
+                self.assertEqual([len(b) for b in batches], [2] if failure == 'verified' else [2, 3])
+                self.assertEqual(len(set().union(*batches)), sum(map(len, batches)))
+                outcome = 'avoided' if failure == 'verified' else 'fallback'
+                self.assertEqual(pool.structure_stats['region:register-footprint:' + outcome], 3)
+
+    def test_origin_label_preserves_single_and_joint_edits(self):
+        with tempfile.TemporaryDirectory() as root, self.make(root, calls=2) as collection:
             kernels = list(collection.iter_kernel_plans())
-            sealed = (collection.directory / 'sealed-plans.json').read_bytes()
             key = kernels[-1].id
             family = 'propagated:coherent:input:structured:compute-io-direction'
             collection.variants[key] = replace(collection.variants[key], family=family)
             collection.recipe_aliases[key] = {family}
             plans = list(collection.iter_operator_plans())
-            self.assertEqual(len(plans), 11)
-            self.assertEqual([p.assignments for p in plans if key in dict(p.assignments).values()],
-                             [(('call0', key), ('call1', key))])
+            self.assertEqual(len(plans), 13)
+            edits = [p.assignments for p in plans if key in dict(p.assignments).values()]
+            self.assertEqual(len(edits), 3)
+            self.assertIn((('call0', key), ('call1', key)), edits)
             self.assertEqual(collection.report['operator_admission'], dict(
-                before=13, deferred=2, eligible=11, by_reason={'compute-io-direction': 2}))
+                before=13, deferred=0, eligible=13, by_reason={}))
             self.assertTrue(collection.report['policy_complete'])
             self.assertEqual(set(collection.operator_aliases), {p.id for p in plans})
             self.assertEqual(list(collection.iter_operator_plans()), plans)
-            self.assertEqual(len(collection.report['operator_source_policy_omissions']), 2)
-            self.assertEqual((collection.directory / 'sealed-plans.json').read_bytes(), sealed)
-
-    def test_operator_limit_cannot_publish_a_partial_pool(self):
-        with tempfile.TemporaryDirectory() as root:
-            with self.make(root, calls=2, operator_plan_limit=5) as collection:
-                plans = []
-                with self.assertRaises(a.CandidateBudgetExceeded):
-                    plans.extend(collection.iter_operator_plans())
-                self.assertEqual(len(plans), 1)
-                self.assertTrue(collection.report['discovery_complete'])
-                self.assertFalse(collection.report['policy_complete'])
-                self.assertFalse(collection.report['enumeration_exhausted'])
-                self.assertEqual(collection.report['operator_candidate_budget']['eligible'], 13)
-                self.assertFalse(collection.report['operator_candidate_budget']['all_verified_plans_included'])
-
-    def test_operator_recipes_match_semantics_not_candidate_positions(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'), S(id='b')))
-        def plan(name, recipe): return S(id=name, recipe=recipe)
-        domains = {'a': [plan('a0', 'base'), plan('ar', 'reduction'), plan('av', 'vector')],
-                   'b': [plan('b0', 'base'), plan('bv', 'vector'), plan('br', 'reduction')]}
-        plans = list(products.complete_operator_products(graph, domains, {key:{'coupled-compute'} for key in domains}, proposal_key=lambda p: p.recipe))
-        pairs = {(p['a'].id, p['b'].id) for p in plans}
-        self.assertIn(('ar', 'br'), pairs)
-        self.assertIn(('av', 'bv'), pairs)
-        self.assertNotIn(('ar', 'bv'), pairs)
-        self.assertEqual(len(plans), 3)
-
-    def test_matching_names_do_not_cochange_unrelated_memory_kernels(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'), S(id='b')))
-        domains = {key: [S(id=key+'0'), S(id=key+'1')] for key in ('a', 'b')}
-        roles = {key: {'soft-memory'} for key in domains}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_key=lambda p: 'natural-anchor:soft-memory:0:result:0:cross-anchor'))
-        self.assertEqual(len(plans), 3)
-        self.assertFalse(any(p['a'].id == 'a1' and p['b'].id == 'b1' for p in plans))
-
-    def test_matrix_operator_keeps_pure_io_auxiliaries_and_tunes_real_compute(self):
-        from types import SimpleNamespace as S
-        names = ('gemm', 'copy', 'sum', 'state')
-        graph = S(calls=tuple(S(id=name) for name in names))
-        domains = {name: [S(id=name+'0'), S(id=name+'1')] for name in names}
-        roles = {'gemm': {'coupled-compute', 'matrix-instruction'}, 'copy': {'soft-memory'},
-                 'sum': {'reduction-input'}, 'state': {'loop-state', 'soft-memory'}}
-        plans = list(products.complete_operator_products(graph, domains, roles))
-        self.assertTrue(all(plan['copy'].id == 'copy0' for plan in plans))
-        self.assertTrue(any(plan['gemm'].id == 'gemm1' for plan in plans))
-        self.assertTrue(all(plan['sum'].id == 'sum0' for plan in plans))
-        self.assertTrue(all(plan['state'].id == 'state0' for plan in plans))
-
-    def test_unlabeled_kernel_alternatives_are_not_zipped_by_ordinal(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'), S(id='b')))
-        domains = {key: [S(id=key+'0'), S(id=key+'1')] for key in ('a', 'b')}
-        plans = list(products.complete_operator_products(graph, domains))
-        self.assertEqual(len(plans), 3)
-        self.assertFalse(any(p['a'].id == 'a1' and p['b'].id == 'b1' for p in plans))
-
-    def test_duplicate_recipe_variants_are_not_silently_overwritten(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'), S(id='b')))
-        domains = {key: [S(id=key+'0'), S(id=key+'1'), S(id=key+'2')] for key in ('a', 'b')}
-        plans = list(products.complete_operator_products(graph, domains, {key:{'reduction-input'} for key in domains}, proposal_key=lambda p: 'same-recipe'))
-        pairs = {(p['a'].id, p['b'].id) for p in plans}
-        self.assertIn(('a1', 'b1'), pairs)
-        self.assertIn(('a2', 'b2'), pairs)
-        self.assertEqual(len(plans), 3)
-
-    def test_same_recipe_waves_are_co_planned_only_for_interacting_reductions(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='dx', buffers=('x',)), S(id='dw', buffers=('x',))))
-        domains = {'dx': [S(id='dx-base', waves=4), S(id='dx8', waves=8)],
-                   'dw': [S(id='dw-base', waves=4), S(id='dw2', waves=2)]}
-        roles = {'dx': {'reduction-input'}, 'dw': {'reduction-input'}}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda p: ['row-or-column-reduction:128-bit'], topology_key=lambda p: p.waves))
-        self.assertEqual(len(plans), 3)
-        self.assertFalse(any(p['dx'].id == 'dx8' and p['dw'].id == 'dw2' for p in plans))
-        graph.calls[1].buffers = ('unrelated',)
-        independent = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda p: ['row-or-column-reduction:128-bit'], topology_key=lambda p: p.waves))
-        self.assertEqual(len(independent), 3)
-
-    def test_storage_components_preserve_ordered_plan_ids_and_budget_cuts(self):
-        from types import SimpleNamespace as S
-
-        def previous_components(graph, _):
-            groups = [{i} for i in range(len(graph.calls))]
-            storage = {tensor.name: tensor.storage for tensor in graph.tensors}
-            for i, left in enumerate(graph.calls):
-                for j, right in enumerate(graph.calls[i + 1:], i + 1):
-                    if not hasattr(left, 'buffers') or not hasattr(right, 'buffers') or (
-                            {storage.get(x, x) for x in left.buffers} & {storage.get(x, x) for x in right.buffers}):
-                        merged = groups[i] | groups[j]
-                        for member in merged:
-                            groups[member] = merged
-            return {call.id: min(groups[i]) for i, call in enumerate(graph.calls)}
-
-        for buffers in ((('x',), ('view_x', 'x'), ('x',), ('view_x',)),
-                        (('x',), ('y',), ('z',), ()),
-                        (('x',), ('y', 'z'), ('view_x', 'y'), ('z',)),
-                        (('x',), (), None, ('z',))):
-            with self.subTest(buffers=buffers):
-                calls = tuple(S(id=name, **({'buffers': refs} if refs is not None else {}))
-                              for name, refs in zip(('d', 'b', 'c', 'a'), buffers))
-                graph = S(calls=calls, tensors=(S(name='x', storage='shared'), S(name='view_x', storage='shared')))
-                domains = {call.id: [S(id=call.id + str(i), recipe=i) for i in range(3)] for call in calls}
-                roles = {key: {'reduction-input'} for key in domains}
-                self.assertEqual(products._storage_components(graph, lambda: None), previous_components(graph, None))
-
-                def plan_ids(budget):
-                    stream = products.complete_operator_products(graph, domains, roles, budget=budget)
-                    return [c.OperatorPlan('graph', tuple((call.id, plan[call.id].id) for call in calls)).id
-                            for plan in stream]
-
-                for budget in (0, 2, 4, 7):
-                    current = plan_ids(budget)
-                    with patch.object(products, '_storage_components', side_effect=previous_components):
-                        self.assertEqual(current, plan_ids(budget))
-
-    def test_mma_pairs_do_not_enumerate_cross_wave_products(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',))))
-        domains = {name: [S(id=name+'-base', waves=4)] +
-                         [S(id=name+str(w), waves=w) for w in (1,2,4,8,16)] for name in ('a','b')}
-        roles = {name: {'coupled-compute'} for name in domains}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda p: ['same-matrix-recipe'], topology_key=lambda p: p.waves))
-        self.assertEqual(len(plans), 1 + 5)
-        self.assertTrue(any(p['a'].id == 'a1' and p['b'].id == 'b1' for p in plans))
-        self.assertFalse(any(p['a'].id == 'a1' and p['b'].id == 'b8' for p in plans))
-
-    def test_internal_metadata_reductions_do_not_reclassify_matrix_calls(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',)),
-                         S(id='sum', buffers=('x',))))
-        domains = {name: [S(id=name+'-base', waves=4)] +
-                         [S(id=name+str(w), waves=w) for w in (1, 4, 8)]
-                   for name in ('a', 'b', 'sum')}
-        roles = {'a': {'matrix-instruction', 'coupled-compute', 'reduction-input'},
-                 'b': {'matrix-instruction', 'coupled-compute', 'reduction-input'},
-                 'sum': {'reduction-input'}}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda choice: ['same-interface'], topology_key=lambda choice: choice.waves))
-        pairs = {(point['a'].id, point['b'].id, point['sum'].id) for point in plans}
-        self.assertIn(('a4', 'b4', 'sum-base'), pairs)
-        self.assertTrue(all(point[2] == 'sum-base' for point in pairs))
-        self.assertIn(('a1', 'b1', 'sum-base'), pairs)
-        self.assertNotIn(('a1', 'b8', 'sum-base'), pairs)
-        self.assertNotIn(('a1', 'b-base', 'sum8'), pairs)
-
-    def test_exact_recipe_reductions_cover_each_topology_without_cross_product(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',))))
-        domains = {name: [S(id=name+'-base', waves=4)] +
-                         [S(id=name+str(w), waves=w) for w in (1,2,4,8,16)] for name in ('a','b')}
-        roles = {name: {'reduction-input'} for name in domains}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda p: ['same-reduction-recipe'], topology_key=lambda p: p.waves))
-        self.assertEqual(len(plans), 1 + 5)
-        self.assertEqual({(point['a'].id, point['b'].id) for point in plans},
-                         {('a-base', 'b-base')} | {('a'+str(w), 'b'+str(w)) for w in (1, 2, 4, 8, 16)})
-
-    def test_mixed_widths_and_waves_do_not_multiply_two_independent_choices(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='dx', buffers=('x',)), S(id='dw', buffers=('x',))))
-        domains = {'dx': [S(id='dx0', waves=4, recipes=[]), S(id='dx8', waves=8,
-                           recipes=['propagated:reduction-register-vector-256:reduction-input:0:operand:0:cross-anchor'])],
-                   'dw': [S(id='dw0', waves=4, recipes=[]), S(id='dw2', waves=2,
-                           recipes=['propagated:reduction-register-vector-64:reduction-input:0:operand:0:cross-anchor'])]}
-        roles = {'dx': {'reduction-input'}, 'dw': {'reduction-input'}}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda p: p.recipes, topology_key=lambda p: p.waves))
-        self.assertEqual(len(plans), 3)
-        self.assertFalse(any(p['dx'].id == 'dx8' and p['dw'].id == 'dw2' for p in plans))
-
-    def test_row_and_column_reductions_can_choose_different_native_widths(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='dx', buffers=('x',)), S(id='dw', buffers=('x',))))
-        domains = {'dx': [S(id='dx0', waves=4, recipes=[]), S(id='dx8', waves=1,
-                           recipes=['propagated:reduction-register-vector-256:reduction-input:0:operand:0:cross-anchor'])],
-                   'dw': [S(id='dw0', waves=4, recipes=[]), S(id='dw2', waves=4,
-                           recipes=['propagated:reduction-register-vector-64:reduction-input:0:operand:0:cross-anchor'])]}
-        roles = {'dx': {'reduction-input'}, 'dw': {'reduction-input'}}
-        plans = list(products.complete_operator_products(graph, domains, roles,
-            proposal_keys=lambda p: p.recipes, topology_key=lambda p: p.waves))
-        self.assertEqual(len(plans), 2)
-        self.assertTrue(any(p['dx'].id == 'dx8' and p['dw'].id == 'dw2' for p in plans))
-
-    def test_equivalent_derivation_aliases_are_available_for_joint_planning(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'), S(id='b')))
-        domains = {'a': [S(id='a0'), S(id='a1', recipes=['early-a', 'common-frontier'])],
-                   'b': [S(id='b0'), S(id='b1', recipes=['early-b', 'common-frontier'])]}
-        plans = list(products.complete_operator_products(graph, domains, {key:{'coupled-compute'} for key in domains}, proposal_keys=lambda p: p.recipes))
-        self.assertEqual(len(plans), 2)
-        self.assertTrue(any(p['a'].id == 'a1' and p['b'].id == 'b1' for p in plans))
-        catalog, memo, closure = fixture(1)
-        space = s.LocalCandidateSpace(catalog, closure, memo)
-        list(space.iter_specifications())
-        self.assertGreater(len(space.recipe_aliases[c.identity(space.baseline)]), 1)
-
-    def test_closed_cohort_omissions_keep_every_explicit_source_assignment(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',))))
-        domains = {name: [S(id=name+'0'), S(id=name+'1')] for name in ('a', 'b')}
-        omissions = []
-        plans = list(products.complete_operator_products(graph, domains,
-            {name: {'reduction-input'} for name in domains}, proposal_key=lambda p: 'same-interface',
-            composition_audit=omissions.append))
-        self.assertEqual(len(plans), 2)
-        self.assertEqual(len(omissions), 2)
-        for row in omissions:
-            omitted, retained = dict(row['omitted']), dict(row['retained'])
-            changed = {name for name in domains if omitted[name] != name+'0'}
-            self.assertTrue(changed)
-            self.assertTrue(all(retained[name] == omitted[name] for name in changed))
-            self.assertNotEqual(omitted, retained)  # Policy pruning, never physical aliasing.
-
-    def test_same_recipe_does_not_close_unrelated_storage_components(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('y',))))
-        domains = {name: [S(id=name+'0'), S(id=name+'1')] for name in ('a', 'b')}
-        plans = list(products.complete_operator_products(graph, domains,
-            {name: {'reduction-input'} for name in domains}, proposal_key=lambda p: 'same-interface'))
-        self.assertEqual(len(plans), 3)
-        self.assertFalse(any(point['a'].id == 'a1' and point['b'].id == 'b1' for point in plans))
-
-    def test_budget_constructs_only_representative_complete_assignments(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'), S(id='b')))
-        domains = {call: [S(id=call+'0')] + [S(id=call+str(i)) for i in range(1, 1001)]
-                   for call in ('a', 'b')}
-        stats = {}
-        # Count full baseline copies: the former output selector allocated
-        # every one of the 2001 complete dictionaries before keeping seven.
-        with patch.object(a, 'dict', wraps=dict, create=True) as dictionaries:
-            plans = list(products.complete_operator_products(graph, domains, budget=7,
-                feature_of=lambda plan: 'exploration:grid', composition_stats=stats))
-        self.assertEqual(len(plans), 7)
-        self.assertLessEqual(dictionaries.call_count, 2 * len(plans))
-        self.assertTrue(any(plan['a'].id == 'a1000' for plan in plans))
-        self.assertTrue(any(plan['b'].id == 'b1000' for plan in plans))
-        self.assertEqual(stats['stream'], 2001)
-        self.assertTrue(stats['truncated'])
+            self.assertEqual(len(collection.report['operator_source_policy_omissions']), 0)
 
 
-    def test_width_boundary_product_is_indexed_before_materialization(self):
-        from types import SimpleNamespace as S
-        intents = importlib.import_module(PACKAGE_NAME + '.candidate_intents')
-        count = 80
-        variants = [intents.VariantKey(intents.TemplateKind.COLLECTIVE, 'width-test',
-            sources=(intents.adapt_family('reduction-register-vector-' + str(width)),))
-            for width in range(1, count + 1)]
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',))))
-        domains = {call: [S(id=call+'0', variant=None)] +
-            [S(id=call+str(index + 1), variant=variant) for index, variant in enumerate(variants)]
-            for call in ('a', 'b')}
-        stats = {}
-        with patch.object(a, 'dict', wraps=dict, create=True) as dictionaries:
-            plans = list(products.complete_operator_products(graph, domains,
-                {call: {'reduction-input'} for call in domains},
-                semantic_keys=lambda plan: (plan.variant,), topology_key=lambda plan: 4,
-                budget=9, feature_of=lambda plan: 'exploration:grid', composition_stats=stats))
-        self.assertEqual(len(plans), 9)
-        self.assertLessEqual(dictionaries.call_count, 18)
-        self.assertEqual(stats['stream'], 1 + count + count * (count - 1) + 2 * count)
-        self.assertTrue(any(plan['a'].id == 'a80' and plan['b'].id == 'b79' for plan in plans))
-
-    def test_width_aliases_survive_without_collapsing_their_semantic_relations(self):
-        from types import SimpleNamespace as S
-        intents = importlib.import_module(PACKAGE_NAME + '.candidate_intents')
-        small, large = (intents.VariantKey(intents.TemplateKind.COLLECTIVE, 'width-alias',
-            sources=(intents.adapt_family('reduction-register-vector-' + str(width)),))
-            for width in (128, 256))
-        graph = S(calls=tuple(S(id=call, buffers=('x',)) for call in ('a', 'b', 'c')))
-        domains = {call: [S(id=call+'0', keys=()),
-            S(id=call+'1', keys=(small, large) if call == 'a' else (large,))]
-            for call in ('a', 'b', 'c')}
-        plans = list(products.complete_operator_products(graph, domains,
-            {call: {'reduction-input'} for call in domains},
-            semantic_keys=lambda plan: plan.keys, topology_key=lambda plan: 4))
-        self.assertEqual({tuple(plan[call].id for call in ('a', 'b', 'c')) for plan in plans},
-            {('a0', 'b0', 'c0'), ('a1', 'b1', 'c1'), ('a1', 'b1', 'c0'), ('a1', 'b0', 'c1')})
-
-    def test_source_witnesses_do_not_expand_the_width_pair_product(self):
-        from types import SimpleNamespace as S
-        intents = importlib.import_module(PACKAGE_NAME + '.candidate_intents')
-        variants = [intents.VariantKey(intents.TemplateKind.COLLECTIVE, 'width-witness',
-            sources=(intents.adapt_family('reduction-register-vector-' + str(width)),))
-            for width in range(1, 81)]
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',))))
-        domains = {call: [S(id=call+'0', variant=None)] +
-            [S(id=call+str(index+1), variant=variant) for index, variant in enumerate(variants)]
-            for call in ('a', 'b')}
-        with patch.object(a, 'dict', wraps=dict, create=True) as dictionaries:
-            plans = list(products.complete_operator_products(graph, domains,
-                {call: {'reduction-input'} for call in domains},
-                semantic_keys=lambda plan: (plan.variant,), topology_key=lambda plan: 4,
-                source_witnesses={'a1', 'a40', 'b80'}))
-        self.assertLessEqual(len(plans), 3)
-        self.assertLessEqual(dictionaries.call_count, 6)
-        self.assertTrue({'a1', 'a40', 'b80'} <= {plan.id for row in plans for plan in row.values()})
-
-
-    def test_composition_checks_shared_deadline_during_domain_work(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a'),))
-        def expired(): raise a.CandidateBudgetExceeded('deadline')
-        with self.assertRaises(a.CandidateBudgetExceeded):
-            list(products.complete_operator_products(graph, {'a': [S(id='a0')]}, check_budget=expired))
-
-
-
-
-
-
+    def test_global_empty_proof_only_elides_matching_factory_and_keeps_slots(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root, self.make(root) as pool:
+            source = next(iter(pool.sources.values()))
+            space, ctx, options = pool.spaces[source.id][0]
+            ctx.verification_supported = ctx.late_pipeline = True
+            ctx.shared = SimpleNamespace(empty_factories={})
+            ctx.structural_mode = 'shared-interfaces'
+            spec = space.baseline
+            plan = a._typed_plan(ctx, spec)
+            base = a.CandidateVariant(plan, spec, source, options, 'planning-baseline')
+            proof = dict(plan_id=plan.id, status='rejected', execution_status='completed',
+                         empty_shared_factory='materialized-fingerprint')
+            with patch.object(pool.workers, 'run', return_value={'verification': [proof]}):
+                self.assertEqual(list(pool._verify_pending(source, ctx, options, {plan.id: base})), [(base, False)])
+            target = replace(base, plan=replace(plan, compilation_identity='target'))
+            other = replace(target, plan=replace(target.plan, block_argument_encodings=(('arg', '#other'),)))
+            pending = {v.plan.id: v for v in (target, other)}
+            def check(source, context, options, batch):
+                return [(v, True) for v in batch.values()]
+            with patch.object(pool, '_verify_native_batch', side_effect=check):
+                ctx.structural_mode = 'shared-interfaces@op1'
+                self.assertEqual(list(pool._verify_pending(source, ctx, options, pending)),
+                                 [(target, False), (other, True)])
+                ctx.structural_mode = 'shared-padded@op1'
+                self.assertEqual(list(pool._verify_pending(source, ctx, options, pending)),
+                                 [(target, True), (other, True)])
+            self.assertEqual(pool.structure_stats['shared:empty-factory:avoided'], 1)
 
     def test_native_verification_yields_batches_after_collecting_late_aliases(self):
         with tempfile.TemporaryDirectory() as root:
@@ -828,20 +543,6 @@ class CandidateCollectionTests(unittest.TestCase):
             self.assertFalse(collection.report['native_verification_complete'])
             self.assertEqual(collection.report['native_accepted_candidates'], 7)
 
-
-    def test_pending_source_bundles_coordinate_kernels_without_spending_legacy_slots(self):
-        from types import SimpleNamespace as S
-        graph = S(calls=(S(id='a', buffers=('x',)), S(id='b', buffers=('x',))))
-        domains = {call: [S(id=call+'0', recipe='baseline', feature='legacy')] +
-            [S(id=call+str(index), recipe=str(index), feature='exploration:grid')
-             for index in range(1, 1001)] for call in ('a', 'b')}
-        bundles = list(products.complete_operator_products(graph, domains,
-            {call: {'reduction-input'} for call in domains}, proposal_key=lambda plan: plan.recipe,
-            feature_of=lambda plan: plan.feature, budget=7, exploration_only=True))
-        self.assertEqual(len(bundles), 7)
-        self.assertTrue(any(bundle['a'].id == 'a1' and bundle['b'].id == 'b1' for bundle in bundles))
-        self.assertTrue(any(bundle['a'].id == 'a1000' and bundle['b'].id == 'b1000' for bundle in bundles))
-        self.assertTrue(any(bundle['a'].id == 'a0' and bundle['b'].id != 'b0' for bundle in bundles))
 
     def test_late_descriptor_aliases_reuse_native_and_preserve_typed_occurrences(self):
         intents = importlib.import_module(PACKAGE_NAME + '.candidate_intents')
@@ -902,12 +603,6 @@ class CandidateCollectionTests(unittest.TestCase):
             self.assertEqual([plan.id for plan in collection._source_plans(source, original_only=True)],
                              [expected])
 
-    def test_native_failure_does_not_abort_later_candidate(self):
-        with tempfile.TemporaryDirectory() as root:
-            collection = self.make(root); plans = list(collection.iter_kernel_plans())
-            with patch.object(collection.workers, 'run', side_effect=[RuntimeError('native failed'), {'schema': 'hcu-candidate-worker.v1'}]):
-                self.assertEqual(collection.materialize(plans[0])['status'], 'unfinished')
-                self.assertEqual(collection.materialize(plans[1])['status'], 'accepted')
 
     def test_no_model_import_during_collection_or_enumeration(self):
         import builtins

@@ -14,20 +14,21 @@ contracts=importlib.import_module(PACKAGE_NAME+'.contracts')
 
 def fake_modules():
     modules={name:ModuleType(name) for name in ('triton','triton.runtime','triton.runtime.cache','triton.runtime._layout_region','triton._C','triton._C.libtriton')}
-    modules['triton'].knobs = SimpleNamespace(hcu=SimpleNamespace(), _HCU_LAYOUT_SEARCH_ENABLED=True)
+    modules['triton'].knobs = SimpleNamespace(hcu=SimpleNamespace(), enable_layout_tuning=True)
     modules['triton.runtime.cache'].triton_key=lambda:'compiler'
     modules['triton._C.libtriton'].get_cache_invalidating_env_vars=lambda:{}
     modules['triton.runtime._layout_region'].active_layout_region=SimpleNamespace(get=lambda:None)
+    from contextlib import nullcontext
+    modules['triton.runtime._layout_region'].outside_layout_region = nullcontext
     return modules
 
 
 class ModelRuntimeIdentityTests(unittest.TestCase):
-    def test_controls_are_canonical_and_invalid_values_are_rejected(self):
+    def test_production_output_is_fixed(self):
         with patch.dict(os.environ,{},clear=True):self.assertEqual(resources.model_runtime_options(),{'output_mode':'fast'})
-        with patch.dict(os.environ,{'HCU_LAYOUT_OUTPUT_MODE':'evidence'}):
-            self.assertEqual(resources.model_runtime_options(),{'output_mode':'evidence'})
-        with patch.dict(os.environ,{'HCU_LAYOUT_OUTPUT_MODE':'invalid'}):
-            with self.assertRaises(ValueError):resources.model_runtime_options()
+        with patch.dict(os.environ, {'HCU_LAYOUT_OUTPUT_MODE': 'evidence'}):
+            self.assertEqual(resources.model_runtime_options(), {'output_mode': 'fast'})
+
     def test_prepared_identity_does_not_bind_search_output_policy(self):
         with patch.dict(sys.modules,fake_modules()),patch.object(pc,'identity',side_effect=lambda x:x),patch.object(resources,'model_identity',return_value='model'):
             with patch.dict(os.environ,{'HCU_LAYOUT_OUTPUT_MODE':'fast'}):a=pc.deployment_identity()

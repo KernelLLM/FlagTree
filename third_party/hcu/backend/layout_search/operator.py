@@ -235,7 +235,6 @@ class PreparedOperator:
         self._signature_state = self._current_signature_state()
         self._source_guard_cache = {}
         self._argument_binders = None
-        self.benchmark_report_path = None
         from triton._C.libtriton import get_cache_invalidating_env_vars
         self._environment = dict(get_cache_invalidating_env_vars())
 
@@ -245,45 +244,28 @@ class PreparedOperator:
                 binding_snapshot(getattr(self.function, '__kwdefaults__', None)),
                 getattr(self.function, '__signature__', None))
 
-    def _load(self, *, fallback=True):
+    def _load(self):
         from triton.runtime.driver import driver
         from .runtime import load_selected_variant, exported_variant_abi
-        from triton.runtime.autotuner import OutOfResources
         target = driver.active.get_current_target()
         if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
             raise UnsupportedScope('Prepared layout operator supports gfx936/Wave64 only')
         device = driver.active.get_current_device()
         with self._lock:
             if device not in self._loaded:
-                def load():
-                    unique={};kernels={};abis={}
-                    exports={call.id:export for call,export in zip(self.extraction.graph.calls,self.extraction.exports)}
-                    for call,artifact in self.bundle.artifacts.items():
-                        official=self.extraction.sources[call].ttir.parent/'official'
-                        if artifact.directory.resolve()==official.resolve():
-                            # The original JIT owns its launcher, including constexprs
-                            # and descriptor codecs. Never rebuild it from an IR ABI.
-                            kernels[call]=None;abis[call]=exports[call].public_abi
-                            continue
-                        if artifact.id not in unique:
-                            unique[artifact.id]=load_selected_variant(artifact.directory)
-                        kernels[call]=unique[artifact.id]
-                        abis[call]=exported_variant_abi(artifact.directory)
-                    return kernels,abis
-                try:kernels,abis=load()
-                except (RuntimeError,OutOfResources) as error:
-                    if not fallback or self.bundle.choice.status.startswith('fallback'):raise
-                    from .artifacts import official_bundle
-                    fallback=official_bundle(self.extraction.graph,self.extraction.sources,self.bundle.report_path,
-                        status='fallback_load',reason='Selected product cannot load before execution: '+str(error))
-                    if fallback is None:raise
-                    import json
-                    from .recording import write_record
-                    report = json.loads(fallback.report_path.read_text())
-                    record_selection(report, fallback)
-                    write_record(fallback.report_path, report)
-                    self.bundle=fallback
-                    kernels,abis=load()
+                unique={};kernels={};abis={}
+                exports={call.id:export for call,export in zip(self.extraction.graph.calls,self.extraction.exports)}
+                for call,artifact in self.bundle.artifacts.items():
+                    official=self.extraction.sources[call].ttir.parent/'official'
+                    if artifact.directory.resolve()==official.resolve():
+                        # The original JIT owns its launcher, including constexprs
+                        # and descriptor codecs. Never rebuild it from an IR ABI.
+                        kernels[call]=None;abis[call]=exports[call].public_abi
+                        continue
+                    if artifact.id not in unique:
+                        unique[artifact.id]=load_selected_variant(artifact.directory)
+                    kernels[call]=unique[artifact.id]
+                    abis[call]=exported_variant_abi(artifact.directory)
                 self._loaded[device] = kernels, abis
                 from .runtime import ArgumentBinder
                 self._argument_binders = {call.id:ArgumentBinder(abis[call.id], function.signature.parameters)
@@ -372,7 +354,6 @@ def _measure(function, extractor, extraction, bundle, snapshot, benchmark_fixtur
         prepared, result = measure_ordinary_warps(reference, extractor.compiled_kernels, snapshot,
                                                   benchmark_fixture, benchmark, deadline)
         record_benchmark(report, prepared.bundle, result)
-        prepared.benchmark_report_path = prepared.bundle.report_path
         return prepared
     if bundle.choice.status != 'selected':
         report['benchmark'] = dict(status='skipped', reason=bundle.choice.reason, winner='main',
@@ -393,7 +374,6 @@ def _measure(function, extractor, extraction, bundle, snapshot, benchmark_fixtur
     finally:
         session.close()
     record_benchmark(report, prepared.bundle, result)
-    prepared.benchmark_report_path = prepared.bundle.report_path
     return prepared
 
 

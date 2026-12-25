@@ -528,7 +528,7 @@ class CandidateCollection:
             for space, ctx, opts in spaces:
                 space.scope = ActionScope(space, originals.get((ctx.late_pipeline, ctx.structural_mode)),
                                           shared_calls=shared_calls, has_shared=src in shared_sources)
-                self.trial_policy.scope(space, True, self._budget)
+                self.trial_policy.scope(space, self._budget)
         self._save()
         self._discovered = True
 
@@ -1054,7 +1054,6 @@ class CandidateCollection:
                      if getattr(context, 'shared', None) is not None}
         return deferred_singletons(variants, source.options.get('num_warps', 4),
                                    self.recipe_aliases, self.typed_intents, self._budget,
-                                   reduce_dense_handoffs=True,
                                    shared_snapshots=snapshots)
 
     def iter_operator_plans(self):
@@ -1092,7 +1091,7 @@ class CandidateCollection:
             deferred, omitted = {}, {}
             origins = defaultdict(list)
             edits = self.trial_policy.edits
-            domain = SearchDomain(edits, self._budget, compact=True)
+            domain = SearchDomain(edits, self._budget)
             available = defaultdict(dict)
             for pins in assignments_stream(self.graph, domains, catalogs, source_ids, self.interface_changes,
                                            self.typed_intents, self.canonical_plan_ids, self._budget):

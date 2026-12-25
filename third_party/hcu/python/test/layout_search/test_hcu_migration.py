@@ -25,15 +25,14 @@ class Recorder:
             return args[0]
 
 
-def registrations(path, flags, *, planned=False, candidate_mode=True):
+def registrations(path, flags, *, planned=False):
     buffer, asynchronous, epilogue, pingpong, transpose, lite = flags
     trace = []
     module = ast.parse(Path(path).read_text())
     backend = next(c for c in module.body if isinstance(c, ast.ClassDef) and c.name == 'HIPBackend')
     backend.bases.clear()
     backend.body = [fn for fn in backend.body if isinstance(fn, ast.FunctionDef)
-                    and fn.name in ('make_ttgir', '_ttgir_prefix', '_ttgir_suffix', '_ttgir_metadata',
-                                    'validate_layout_search_options', 'make_layout_planning_ttgir', 'make_layout_suffix')]
+                    and fn.name in ('make_ttgir', '_ttgir_metadata', 'validate_layout_search_options')]
     cfg = SimpleNamespace(use_async_copy=asynchronous, use_buffer_ops=buffer, use_buffer_atomics=True,
                           buffer_ops_analyze_small_tensor_range=False)
     env = {key: Recorder(trace, key) for key in ('ir', 'tle', 'passes', 'hcu')}
@@ -49,8 +48,11 @@ def registrations(path, flags, *, planned=False, candidate_mode=True):
                           get_tensordesc_metadata=lambda: [])
     cls = env['HIPBackend']
     if planned:
-        snapshot = cls.make_layout_planning_ttgir(mod, {}, options, candidate_mode=candidate_mode)
-        cls.make_layout_suffix(snapshot, {}, options)
+        path = path.parent / 'layout_search/pipeline.py'
+        functions = [f for f in ast.parse(path.read_text()).body if isinstance(f, ast.FunctionDef)]
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), 'exec'), env)
+        snapshot = env['make_layout_planning_ttgir'](mod, {}, options)
+        env['make_layout_suffix'](snapshot, {}, options)
     else:
         cls.make_ttgir(mod, {}, options)
     return trace
@@ -62,21 +64,15 @@ BACKEND = Path(__file__).resolve().parents[3] / 'backend/compiler_hcu.py'
 class PipelineTests(unittest.TestCase):
     def test_planning_snapshot_follows_mma_and_precedes_dot_optimizations(self):
         flags = (True, False, True, False, False, False)
-        for mode in (True, False):
-            with self.subTest(candidate_mode=mode):
-                trace = registrations(BACKEND, flags, planned=True, candidate_mode=mode)
-                names = [entry[0].split('.')[-1] for entry in trace]
-                point = trace.index(('pm.run', 'hcu_layout_planning_snapshot'))
-                self.assertEqual(names[point - 2:point], ['add_accelerate_matmul', 'add_canonicalizer'])
-                official = registrations(BACKEND, flags)
-                self.assertEqual(trace[:point - 1], official[:point - 1])
-                self.assertEqual(names[point + 1:point + 3], ['prepare', 'prepare_in_place'])
-                start = names.index('add_optimize_dot_operands')
-                self.assertGreater(start, point)
-                self.assertEqual(names[start:start + 5], [
-                    'add_optimize_dot_operands', 'add_mls_encoding_insertion', 'add_canonicalizer',
-                    'add_hoist_layout_conversions', 'add_fuse_nested_loops'])
-                self.assertLess(names.index('add_cse_with_origins'), names.index('add_update_async_wait_count'))
+        trace = registrations(BACKEND, flags, planned=True)
+        names = [entry[0].split('.')[-1] for entry in trace]
+        point = trace.index(('pm.run', 'hcu_layout_planning_snapshot'))
+        self.assertEqual(names[point - 2:point], ['add_accelerate_matmul_candidates', 'add_canonicalizer'])
+        self.assertEqual(names[point + 1:point + 3], ['prepare', 'prepare_in_place'])
+        self.assertNotIn('add_accelerate_matmul', names)
+        self.assertNotIn('add_hoist_layout_conversions', names)
+        self.assertGreater(names.index('add_optimize_dot_operands'), point)
+        self.assertGreater(names.index('cse_in_place'), names.index('add_update_async_wait_count'))
 
     def test_registration_matrix(self):
         for flags in product((False, True), repeat=6):
@@ -99,14 +95,13 @@ class PipelineTests(unittest.TestCase):
                 selected = [entry[0].split('.')[-1] for entry in candidate]
                 self.assertNotIn('add_optimize_epilogue', selected)
                 self.assertNotIn('add_cse', selected)
-                self.assertEqual(selected.count('add_canonicalizer'), names.count('add_canonicalizer') + 2)
-                for name in ('add_accelerate_matmul', 'add_remove_layout_conversions',
-                             'add_optimize_dot_operands', 'add_mls_encoding_insertion', 'add_hoist_layout_conversions',
-                             'add_schedule_loops', 'add_mls_lowering_pass', 'add_cse_with_origins'):
+                self.assertEqual(selected.count('add_canonicalizer'), names.count('add_canonicalizer') + 3)
+                for name in ('add_accelerate_matmul_candidates', 'add_remove_layout_conversions',
+                             'add_optimize_dot_operands', 'add_mls_encoding_insertion',
+                             'add_schedule_loops', 'add_mls_lowering_pass', 'cse_in_place'):
                     self.assertEqual(selected.count(name), 1, name)
-                self.assertEqual(selected.index('add_remove_layout_conversions'), selected.index('add_f32_dot_tc') + 1)
-                end = selected.index('add_accelerate_matmul') + 1
-                self.assertEqual(candidate[:end], trace[:end])
+                self.assertNotIn('add_hoist_layout_conversions', selected)
+                self.assertEqual(selected.index('add_remove_layout_conversions'), selected.index('add_f32_dot_tc') + 2)
 
 
 class ContinuationTests(unittest.TestCase):
@@ -126,7 +121,7 @@ class ContinuationTests(unittest.TestCase):
             contract = {str(path): search.file_sha256(path) for path in [final, upper]}
             request = {'read_contract': contract, 'candidates': [
                 {'id': 'selected', 'ttgir': {'upper_ir': str(upper), 'kernels': [{'ttgir': str(final)}]}}]}
-            graph = SimpleNamespace(calls=('k0',))
+            graph = SimpleNamespace(calls=(SimpleNamespace(id='k0'),))
             mapping = {'k0': SimpleNamespace(directory=directory)}
             self.assertEqual(search.verify_scored_files(request, 'selected', graph, mapping),
                              {'k0': contract[str(final)]})

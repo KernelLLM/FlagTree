@@ -56,8 +56,9 @@ class StructuralModeTests(unittest.TestCase):
             certificate = {'passed': True}
             (artifact / 'final.ttgir').write_text('module {}\n')
             (artifact / 'lowered-certificate.json').write_text(json.dumps(certificate))
-            obj._seal_variant(artifact, 'variant', {'arch': 'gfx936', 'warp_size': 64, 'hash': 'variant'},
-                              certificate, {}, 'ttgir')
+            compiler.seal_variant_artifact(artifact, 'variant', {'arch': 'gfx936', 'warp_size': 64, 'hash': 'variant'},
+                              certificate, {}, 'ttgir', compilation_identity=obj.compilation_identity,
+                              source_identity=obj.source_identity, structural_mode=obj.structural_mode)
             manifest = json.loads((artifact / 'manifest.json').read_text())
             self.assertEqual(manifest['structural_mode'], 'inputs')
             self.assertTrue({'structural-source.ttir', 'structural-transformed.ttir', 'structural-proof.json'}

@@ -10,7 +10,16 @@ from .contracts import ContractError, UnsupportedScope
 
 PRIMARY_ROLES = ('load-value', 'store-value', 'reduce-input', 'reduce-result',
                  'mma-lhs', 'mma-rhs', 'mma-accumulator', 'mma-result',
-                 'atomic-value', 'atomic-result')
+                 'atomic-value', 'atomic-result', 'gather-source', 'gather-index',
+                 'gather-result', 'scan-input', 'scan-result')
+
+
+def _shared_access(op, role):
+    if role not in ('load-value', 'store-value'):
+        return False
+    roles = op.get('semantic_roles', {})
+    return ('shared-source' in roles or 'shared-destination' in roles or
+            any(p.get('pointer_address_space') == 3 for p in op.get('operands', ())))
 
 
 def role_signatures(op, role):
@@ -24,8 +33,26 @@ def role_signatures(op, role):
         output.append({'shape': port['shape'],
                        'element_type': reference.get('logical_dtype', port['element_type']),
                        'physical': port['physical'],
+                       **({'shared_access': True} if _shared_access(op, role) else {}),
                        **({'instruction_operand': port['instruction_operand']} if port.get('instruction_operand') else {}),
                        **({'matrix_encoding': port['encoding']} if port.get('matrix_geometry') else {})})
+        if role in ('atomic-value', 'atomic-result'):
+            # A buffer atomic has a scalar base instead of a tensor of
+            # pointers. Compare the address space and memory contract, not
+            # the two different operand indices. MLIR verifies offset/mask
+            # shapes and their encoding against the value.
+            attrs = op.get('attributes', {})
+            fields = ('atomic_rmw_op', 'sem', 'scope')
+            addresses = op['semantic_roles'].get('address', ())
+            if len(addresses) != 1 or any(k not in attrs for k in fields):
+                raise ContractError('Missing atomic address or memory semantics')
+            address, = addresses
+            pointer = op['operands'][address['index']]
+            if 'pointer_address_space' not in pointer:
+                raise ContractError('Missing atomic pointer address space')
+            output[-1]['atomic'] = dict(
+                address_space=pointer['pointer_address_space'],
+                **{key: attrs[key] for key in fields})
     return output
 
 
@@ -50,13 +77,16 @@ def capture_expectations(source_catalog, specification, materialized_catalog, *,
     for op in materialized_catalog['operations']:
         for origin in op.get('origin_ids', []): by_origin.setdefault(origin, []).append(op)
     expected = {}
+    originals = {op['id']: op for op in source_catalog['operations']}
     for origin, primary in edited.items():
         # NameLocs are debug/source wrappers, not exclusive semantic IDs. A
         # convert of an integer data leaf can inherit the defining load's loc;
         # that pure transfer is not a second memory decision. Multiple real
         # anchors with this origin still reject atomically.
         actual = [op for op in by_origin.get(origin, [])
-                  if primary & set(op.get('semantic_roles', {}))]
+                  if any(_shared_access(op, role) ==
+                         _shared_access(originals.get(origin, {}), role)
+                         for role in primary.intersection(op.get('semantic_roles', {})))]
         if len(actual) != 1:
             raise UnsupportedScope('Missing/ambiguous materialized decision origin: ' + origin)
         if not actual[0].get('semantic_roles'):
@@ -86,7 +116,11 @@ def audit_lowered_anchors(expected, lowered_catalog):
             failures.append({'origin': origin, 'reason': 'origin_lost_without_equivalence_proof'})
             continue
         for role, signatures in roles.items():
-            relevant = [(op, role_signatures(op, role)) for op in observed if role in op.get('semantic_roles', {})]
+            # RDD can inherit a global read's NameLoc on its new LDS read.
+            # Require all clones in the requested space, including async replacements.
+            shared = any(s.get('shared_access') for s in signatures)
+            relevant = [(op, role_signatures(op, role)) for op in observed
+                        if role in op.get('semantic_roles', {}) and _shared_access(op, role) == shared]
             if not relevant:
                 failures.append({'origin': origin, 'role': role, 'reason': 'decision_port_lost'})
                 continue

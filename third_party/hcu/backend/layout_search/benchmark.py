@@ -1,7 +1,6 @@
-"""Explicit HCU graph trials, independent of candidate construction and scoring."""
+"""Isolated whole-operator HIP graph trials for the selected mapping."""
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
-from itertools import chain
 import json
 import logging
 import math
@@ -9,7 +8,7 @@ import os
 from statistics import median, quantiles
 from threading import Lock
 
-from .benchmark_state import AdapterError, NumericalError, StorageSnapshot, require_disjoint_storages, tensors
+from .benchmark_state import NumericalError
 from .contracts import ContractError
 
 
@@ -23,38 +22,6 @@ class BenchmarkConfig:
         for name, count in asdict(self).items():
             if type(count) is not int or count <= 0:
                 raise ValueError(f'{name} must be a positive integer')
-
-
-@dataclass(frozen=True)
-class BenchmarkFixture:
-    """Caller-owned, isolated arguments, output views and writable scratch.
-
-    The host may only mutate the declared fixture storage, not closure, global,
-    RNG or external state. Views may alias inside the fixture, but must not
-    share storage with production arguments.
-    """
-    inputs: dict
-    outputs: dict
-    writable: dict | None = None
-    tolerances: dict | None = None
-
-
-def fixture_snapshot(fixture, bound_fixture, production):
-    from .frontend import TensorRegistry
-    from .operator import StorageBindings, validate_metadata
-    from triton.runtime.driver import driver
-
-    # Require the same specialization facts, and no overlap with live buffers.
-    device = driver.active.get_current_device()
-    private_registry, live_registry = TensorRegistry(), TensorRegistry()
-    validate_metadata(private_registry.convert(bound_fixture), production, StorageBindings(), expected_device=device)
-    # The existing guard accepts stronger alignment. The benchmark needs the
-    # same alignment-based JIT specialization, so check the reverse as well.
-    validate_metadata(live_registry.convert(production), bound_fixture, StorageBindings(), expected_device=device)
-    extra = (tensor for _, tensor in tensors((fixture.outputs, fixture.writable)))
-    require_disjoint_storages(chain(private_registry.objects, extra), live_registry.objects,
-                              purpose='Benchmark fixture')
-    return StorageSnapshot(bound_fixture, fixture.outputs, fixture.writable, compact=True)
 
 
 def same_executables(graph, baseline, contender):
@@ -269,13 +236,13 @@ class BenchmarkSession:
         self.reference = self.contender = None
 
     def _capture(self, result):
-        self.reference._load(fallback=False)
-        self.contender._load(fallback=False)
+        self.reference._load()
+        self.contender._load()
         self.graphs = {}
         stamp = _external_event_recorder()
         if hasattr(self.snapshot, 'launches'):
-            self.reference._load(fallback=False)
-            self.contender._load(fallback=False)
+            self.reference._load()
+            self.contender._load()
         for name, prepared in (('main', self.reference), ('model', self.contender)):
             from .automatic_fixture import replay
             invoke = (lambda: replay(prepared, self.snapshot)) if hasattr(self.snapshot, 'launches') else (

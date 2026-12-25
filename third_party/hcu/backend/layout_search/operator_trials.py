@@ -115,8 +115,7 @@ def _partition(groups, facet, check):
 class SearchDomain:
     """Whole-axis refinement of disjoint local, edge and connected domains."""
 
-    def __init__(self, edits, check, *, compact=True):
-        self.compact = compact
+    def __init__(self, edits, check):
         self.edits = edits
         self.check = check
         self.groups = {a: defaultdict(list) for a in (1, 2, 3)}
@@ -150,7 +149,7 @@ class SearchDomain:
 
         def compress(row):
             edit = row.edit
-            if not self.compact or not (edit.geometry.memory or edit.geometry.matrices or edit.geometry.reductions):
+            if not (edit.geometry.memory or edit.geometry.matrices or edit.geometry.reductions):
                 return False
             if not row.peers and edit.packet_local:
                 return False
@@ -204,7 +203,7 @@ class SearchDomain:
             return row.sparse if all(x in self.references for x in row.sparse) else None
 
         def packet(row):
-            if self.compact and not row.peers and row.edit.packet_local:
+            if not row.peers and row.edit.packet_local:
                 return row.axis.call, row.edit.regions, row.edit.packets, row.edit.owners
             return None
 
@@ -218,7 +217,7 @@ class SearchDomain:
                   ('publication', publication), ('reference', references)]
         # Explore packet handoffs at secondary launches without multiplying
         # the fixed peers of a multi-call sweep.
-        if self.compact and len(order) == 1:
+        if len(order) == 1:
             facets.append(('packet-handoff', handoff))
         facets.extend((name, lambda row, i=i: None if compress(row) else row.facets[i])
                       for i, name in enumerate(axes))

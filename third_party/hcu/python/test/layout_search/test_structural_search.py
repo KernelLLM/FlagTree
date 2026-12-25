@@ -24,6 +24,26 @@ def test_shared_reuse_preserves_distinct_representation_and_rejects_stale():
         reuse.expand(dict(response, shared_snapshot_key='B'), 'shared-linear')
 
 
+def test_line_probe_requires_real_replication_in_a_repeating_tile():
+    from types import SimpleNamespace
+    from test_heuristics import h, p
+    load = memory('a', 'tt.load', port('x', shape=(32, 128)))
+    node = load['results'][0]
+    data = catalog(load)
+    graph = p.GraphIndex(data)
+    scope = policy.ActionScope(SimpleNamespace(graph=graph, heuristic_proposals=[], packing={}), None,
+                              shared_calls=False, has_shared=False)
+    probe = BLOCKED.replace('[8, 8]', '[32, 2]')
+    action = h.Proposal((('a', 'result', 0, probe),), 'memory', 'contiguous-span-boundary', isolate=True)
+    assert not scope.allows(action)
+    assert scope.allows(h.Proposal(action.roots, 'memory', 'thread-grain', isolate=True))
+    node['shape'] = [32, 16]
+    assert scope.allows(action)
+    node['shape'] = [32, 128]
+    load['memory_access']['contiguity'] = [1, 4]
+    assert scope.allows(action)
+
+
 def test_paired_segments_require_same_argument_and_real_mask_boundary():
     full = memory('a', 'tt.load', port('x'))
     tail = memory('b', 'tt.load', port('y'))
@@ -103,6 +123,49 @@ def test_shared_dispatch_uses_actual_endpoint_changes_and_always_keeps_controls(
         assert len(rows) == 2 and rows[0][0] == space.baseline
         assert rows[1][0]['operations'][i]['results'] == ['#new']
     assert stats['independent_pairs_avoided'] == 2
+
+
+def test_adjacent_launch_requires_a_single_preloaded_value_reused_by_two_dots():
+    from collections import Counter
+    from types import SimpleNamespace
+    from test_heuristics import p
+    desc = dict(tensor=False, memdesc=True, value_id='desc')
+    alloc = op('alloc', 'ttg.local_alloc', [port('x')], [desc])
+    read = op('read', 'ttg.local_load', [desc], [port('a')])
+    dots = [op(name, 'tt.dot', [port('a')], [port(name)], kind='coupled-compute',
+               mma_lhs=('operand', 0), mma_result=('result', 0)) for name in ('first', 'second')]
+    nodes = catalog(alloc, read, *dots)
+    ownership = dict(matrix_roots=['first', 'second'], owned_reductions=['reduce'])
+    space = SimpleNamespace(graph=p.GraphIndex(nodes), catalog=nodes, original_wave=8, ownership=ownership)
+    expected = {'first': {'alloc'}, 'second': {'alloc'}}
+    assert policy.SharedVariants(space, Counter()).matrix_pins == expected
+    dots[1]['operands'][0] = port('other')
+    assert not policy.SharedVariants(space, Counter()).matrix_pins
+    dots[1]['operands'][0] = port('a')
+    space.original_wave = 16
+    assert not policy.SharedVariants(space, Counter()).matrix_pins
+
+
+def test_matrix_reduction_requires_consistent_survivors_and_coordinate_evidence():
+    from types import SimpleNamespace
+    from test_heuristics import h, p
+    geometry = dict(instruction_shape=[16, 16], tiles_per_warp=[1, 1])
+    result = port('score', shape=(32, 128), matrix_geometry=geometry)
+    other = port('out', shape=(32, 256), matrix_geometry=geometry)
+    first = op('a', 'tt.dot', [], [result], kind='coupled-compute', mma_result=('result', 0))
+    second = op('b', 'tt.dot', [], [other], kind='coupled-compute', mma_result=('result', 0))
+    reduce = op('r', 'tt.reduce', [result], [], axis=1, kind='reduction-input', reduce_input=('operand', 0))
+    graph = p.GraphIndex(catalog(first, second, reduce))
+    space = SimpleNamespace(graph=graph, dataflow=h.TensorDataflow(graph), original_wave=2,
+                           ownership=dict(matrix_roots=['a', 'b'], owned_reductions=['r']))
+    assert h.matrix_reduction_expansion(space) == ('matrix-reduction', 4)
+    space.original_wave = 8
+    assert h.matrix_reduction_expansion(space) == ('matrix-reduction', 8)
+    other['shape'] = [64, 256]
+    assert h.matrix_reduction_expansion(space) is None
+    other['shape'] = [32, 256]
+    reduce['operands'] = [port('unrelated', shape=(32, 128))]
+    assert h.matrix_reduction_expansion(space) is None
 
 
 def test_replay_cache_does_not_cross_pin_order_boundary_or_base():

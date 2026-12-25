@@ -72,7 +72,7 @@ def measure_ordinary_warps(reference, compiled, snapshot, fixture, config, deadl
                                            'hsaco_sha256': observed['variants'][key]['hsaco_sha256']}
                                     for call, key in observed['calls'].items()}
                     contender = PreparedOperator(reference.function, reference.input_specs, reference.extraction, bundle)
-                    contender._load(fallback=False)
+                    contender._load()
                     from .automatic_fixture import replay
                     graph = _TimedGraph(lambda: replay(contender, snapshot), snapshot, stream, stamp)
                     graphs[w] = graph

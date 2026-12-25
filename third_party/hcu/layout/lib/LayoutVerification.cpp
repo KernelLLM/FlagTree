@@ -165,6 +165,17 @@ llvm::Error checkHcuLayoutConfig(Operation *op, ArrayRef<Attribute> operands,
         "HCU layout capability: %s: %s", op->getName().getStringRef().str().c_str(),
         reason.str().c_str());
   };
+  // MLS reads dispatch to a dedicated instruction. Keep the already
+  // specialized result and allow another encoding on an external use.
+  if (auto read = dyn_cast<LocalLoadOp>(op)) {
+    if (isa<HCUMlsSharedEncodingAttr>(read.getSrc().getType().getEncoding())) {
+      auto encoding = read.getType().getEncoding();
+      auto dot = dyn_cast_or_null<DotOperandEncodingAttr>(encoding);
+      if (!dot || !isa<AMDMfmaEncodingAttr>(dot.getParent()) ||
+          results.size() != 1 || results.front() != encoding)
+        return unsupported("MLS local_load requires its specialized MFMA dot operand");
+    }
+  }
   // Analysis/Utility.cpp: ScanLoweringHelper::isSupported tests the nominal
   // encoding, not its LinearLayout. All Blocked geometries remain admissible.
   if (isa<ScanOp>(op)) {

@@ -77,13 +77,13 @@ class AuditTests(unittest.TestCase):
         read = dict(id='op1', name='tt.load', kind='soft-memory', operands=[], results=[tensor()],
                     origin_ids=['op1'], semantic_roles={'load-value': [{'side': 'result', 'index': 0}]})
         local = copy.deepcopy(read)
-        local.update(id='op2', name='ttg.local_load', origin_ids=['op1', 'supply0'])
+        local.update(id='op2', name='ttg.local_load', origin_ids=['op1', 'op2'])
         local['semantic_roles']['shared-source'] = [{'side': 'operand', 'index': 0}]
         local['results'][0]['physical']['lane'][0] = [2]
-        source = {'operations': [read]}
+        source = {'operations': [read, copy.deepcopy(local)]}
         both = {'operations': [read, local]}
         expected = a.capture_expectations(source, {}, both,
-                                          edited={'op1': {'load-value'}, 'supply0': {'load-value'}})
+                                          edited={'op1': {'load-value'}, 'op2': {'load-value'}})
         self.assertTrue(a.audit_lowered_anchors(expected, both).passed)
         for remaining in (read, local):
             self.assertFalse(a.audit_lowered_anchors(expected, {'operations': [remaining]}).passed)

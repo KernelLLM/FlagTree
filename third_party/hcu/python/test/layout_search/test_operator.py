@@ -44,31 +44,6 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'Global variable ENUM has changed'):
             o.check_source_guards(extraction)
 
-    def test_official_capture_and_search_share_the_entry_deadline(self):
-        limits = importlib.import_module(PACKAGE_NAME + '.candidates').CandidateLimits(wall_time_seconds=10)
-        extraction = SimpleNamespace(graph=object(), sources={})
-        with tempfile.TemporaryDirectory() as root, \
-                patch.object(o.time, 'monotonic', return_value=100), \
-                patch.object(o, 'JITHostExtractor') as extractor, \
-                patch.object(o, 'OperatorSearch') as search, \
-                patch.object(o, 'PreparedOperator') as prepared:
-            extractor.return_value.extract.return_value = extraction
-            search.return_value.compile.return_value = o.WinnerBundle(
-                None, o.Choice('baseline', 'all_candidates', 'exhaustive'), {}, Path(root) / 'report.json', {})
-            result = o.prepare_operator(lambda: None, {}, root, limits=limits, compile_mode='all-candidates')
-            self.assertEqual(extractor.call_args.kwargs['deadline'], 110)
-            self.assertEqual(search.return_value.compile.call_args.kwargs['deadline'], 110)
-            self.assertIs(result, prepared.return_value)
-
-    def test_capture_exhaustion_cannot_start_a_fresh_search_budget(self):
-        limits = importlib.import_module(PACKAGE_NAME + '.candidates').CandidateLimits(wall_time_seconds=10)
-        with tempfile.TemporaryDirectory() as root, \
-                patch.object(o.time, 'monotonic', side_effect=[100, 111]), \
-                patch.object(o, 'JITHostExtractor'), \
-                patch.object(o, 'OperatorSearch') as search:
-            with self.assertRaises(TimeoutError):
-                o.prepare_operator(lambda: None, {}, root, limits=limits, compile_mode='all-candidates')
-            search.assert_not_called()
 
     def test_tensor_guards_check_metadata_and_alias_without_payloads(self):
         spec = c.TensorSpec('x', (256,), 'bf16', (1,), 's0')

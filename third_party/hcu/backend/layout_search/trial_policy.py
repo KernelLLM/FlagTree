@@ -7,8 +7,7 @@ from .trial_geometry import Geometry, Snapshot
 
 
 class TrialPolicy:
-    def __init__(self, *, compact=True):
-        self.compact = compact
+    def __init__(self):
         self.snapshots = {}
         self.edits = {}
         self.omissions = Counter()
@@ -21,8 +20,8 @@ class TrialPolicy:
             self.snapshots[key] = (catalog, Snapshot(catalog, physical))
         return self.snapshots[key][1]
 
-    def scope(self, space, reduce_dense, check_budget):
-        if not self.compact or not reduce_dense or not hasattr(space, 'heuristic_proposals'):
+    def scope(self, space, check_budget):
+        if not hasattr(space, 'heuristic_proposals'):
             return
         proposals = space.heuristic_proposals
         dense = dense_direct_proposals(proposals, check_budget)
@@ -40,8 +39,6 @@ class TrialPolicy:
                         catalog.get('heuristic_original_topology', variant.plan.topology.num_warps),
                         variant.specification == baseline)
         self.edits[variant.plan.id] = edit
-        if not self.compact:
-            return True
         feedback = self.feedback.get(id(variant.source))
         reason = local_reason(edit, snapshot.natural)
         if feedback and not edit.late and geometry.feedback_sums and geometry.feedback_sums != feedback:

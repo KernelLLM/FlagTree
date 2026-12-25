@@ -1,11 +1,9 @@
 import json
-import weakref
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from triton.backends.hcu.layout_search import BenchmarkConfig, prepare_operator
+from triton.backends.hcu.layout_search.benchmark import BenchmarkConfig
 from triton.backends.hcu.layout_search import benchmark as b
 from triton.backends.hcu.layout_search import operator
 from triton.backends.hcu.layout_search.contracts import ContractError
@@ -31,6 +29,11 @@ def test_strict_median_threshold(main, model, winner):
 def test_invalid_samples_do_not_select(bad):
     with pytest.raises(ValueError, match='positive'):
         b.decide([1.], bad)
+
+
+@pytest.mark.parametrize('value,adopt', [(9.79, True), (9.80, False), (9.81, False)])
+def test_strict_two_percent_device_gate(value, adopt):
+    assert b.decide([10.0] * 100, [value] * 100)[0] == adopt
 
 
 def test_fast_identity_requires_launch_contract_without_reading_payloads(tmp_path):
@@ -69,63 +72,22 @@ def paired_session(tmp_path, *, identical=False):
 def test_output_mismatch_warns_and_keeps_model_record(tmp_path, caplog):
     session, report = paired_session(tmp_path)
     with patch.object(session, '_trial', side_effect=b.NumericalError('named out: differs')):
-        prepared = session.select(BenchmarkConfig(1, 2))
+        prepared, result = session.measure(BenchmarkConfig(1, 2))
     assert 'named out: differs' in caplog.text
     assert prepared.bundle.choice.plan_id == 'main'
-    record = json.loads(report.read_text())
-    assert record['model_selection']['plan_id'] == 'layout'
-    assert record['benchmark']['status'] == 'output_mismatch'
-    assert record['benchmark']['validation'] == 'failed'
-    assert not record['operator_timings_used']
-    assert session.closed and prepared._benchmark_session is None
+    assert result['status'] == 'output_mismatch'
+    assert result['validation'] == 'failed'
+    assert session.closed
 
 
 def test_identical_bypasses_graphs_and_retains_no_benchmark_pair(tmp_path):
     session, report = paired_session(tmp_path, identical=True)
     with patch.object(session, '_trial') as trial:
-        one = session.select(BenchmarkConfig(4, 8))
-        before = report.read_bytes()
-        with pytest.raises(ContractError, match='No in-memory benchmark pair'):
-            one.rebenchmark(BenchmarkConfig(1, 2))
+        one, result = session.measure(BenchmarkConfig(4, 8))
         trial.assert_not_called()
     assert one.bundle.choice.plan_id == 'main'
-    assert session.closed and one._benchmark_session is None
-    assert before == report.read_bytes()
-
-
-def test_missing_isolated_fixture_never_enters_jit_or_changes_inputs(tmp_path):
-    host = Mock(side_effect=AssertionError('must not execute'))
-    with patch.object(operator, 'JITHostExtractor') as extractor:
-        result = prepare_operator(host, {}, tmp_path, benchmark=BenchmarkConfig(1, 2))
-    extractor.assert_not_called()
-    host.assert_not_called()
-    record = json.loads(result.bundle.report_path.read_text())
-    assert record['benchmark']['status'] == 'skipped'
-    assert 'isolated fixture' in record['benchmark']['reason']
-
-
-def test_replay_counts_and_alternating_order_reset_outside_events():
-    import torch
-
-    trace = []
-    class Event:
-        def __init__(self, *, enable_timing):
-            self.label = 'begin' if not trace.count('new') else 'end'
-            trace.append('new')
-        def record(self):
-            trace.append(self.label)
-        def synchronize(self):
-            trace.append('sync')
-        def elapsed_time(self, end):
-            return .01
-
-    cuda = SimpleNamespace(Event=Event, current_stream=lambda: SimpleNamespace(synchronize=lambda: None))
-    graphs = {name: SimpleNamespace(replay=lambda name=name: trace.append(name)) for name in ('main', 'model')}
-    with patch.object(torch, 'cuda', cuda):
-        samples = b.measure_graphs(graphs, lambda: trace.append('reset'), BenchmarkConfig(1, 2))
-    assert samples == {'main': [10., 10.], 'model': [10., 10.]}
-    assert trace[:4] == ['reset', 'main', 'reset', 'model']
-    assert trace[6:] == sum((['reset', 'begin', side, 'end', 'sync'] for side in ('main','model','model','main')), [])
+    assert result['status'] == 'skipped'
+    assert session.closed
 
 
 def test_device_replay_copies_share_one_budget_and_fall_back_after_oom():
@@ -152,82 +114,3 @@ def test_device_replay_copies_share_one_budget_and_fall_back_after_oom():
          patch.object(torch, 'empty', side_effect=torch.cuda.OutOfMemoryError('device budget raced')):
         fallback = benchmark_state._stage_replay_copies(copies)
     assert all(initial is original for (_, initial), original in zip(fallback, originals))
-
-
-@pytest.mark.parametrize('valid_timing', [True, False], ids=['p50_wins', 'invalid_keeps_main'])
-def test_rebenchmark_uses_p50_without_mutating_previous_preparation(tmp_path, valid_timing):
-    import torch
-
-    session, report = paired_session(tmp_path)
-    session.snapshot = Mock()
-    session.stream = Mock(device='hcu-test')
-    session.graphs = {'main': Mock(), 'model': Mock()}
-    session.graphs['main'].sample.side_effect = [100., 100., 100.]
-    session.graphs['model'].sample.side_effect = [98., 92., 99. if valid_timing else float('nan')]
-    cuda = SimpleNamespace(current_stream=lambda: session.stream, stream=nullcontext)
-    with patch.object(torch, 'cuda', cuda), patch.object(operator, 'check_source_guards'):
-        first = session.select(BenchmarkConfig(1, 1))
-        original_report = report.read_bytes()
-        second = first.rebenchmark(BenchmarkConfig(1, 2))
-    assert first.bundle.choice.plan_id == 'main'
-    assert report.read_bytes() == original_report
-    assert json.loads(original_report)['benchmark']['decision_policy'] == 'p50_only'
-    repeat = json.loads(second.benchmark_report_path.read_text())
-    assert repeat['benchmark']['decision_policy'] == 'p50_only'
-    expected_plan = 'layout' if valid_timing else 'main'
-    assert second.bundle.choice.plan_id == repeat['selection']['plan_id'] == expected_plan
-    if valid_timing:
-        assert repeat['benchmark']['status'] == 'measured'
-        assert repeat['benchmark']['median_us'] == {'main': 100., 'model': 95.5}
-        assert not repeat['benchmark']['stability']['all_block_pairs_clear_margin']
-    else:
-        assert repeat['benchmark']['status'] == 'unavailable'
-        assert not repeat['operator_timings_used']
-        assert session.closed and second._benchmark_session is None
-
-
-def test_release_is_shared_idempotent_and_keeps_each_deployed_winner(tmp_path):
-    class Resource:
-        pass
-
-    session, report = paired_session(tmp_path)
-    session.snapshot = Resource()
-    snapshot = weakref.ref(session.snapshot)
-    model_kernel = Resource()
-    session.contender._loaded[0] = dict(call0=model_kernel), {}
-    session.reference._loaded[0] = dict(call0=Resource()), {}
-    discarded_kernel = weakref.ref(session.reference._loaded[0][0]['call0'])
-    trace = []
-    session.stream = SimpleNamespace(synchronize=lambda: trace.append('sync'))
-    session.graphs = {side: SimpleNamespace(reset=lambda side=side: trace.append(side))
-                      for side in ('main', 'model')}
-
-    def trial(config, result):
-        result.update(status='measured', winner='model' if config.sample_runs == 2 else 'main', reason='test')
-
-    with patch.object(session, '_trial', side_effect=trial):
-        first = session.select(BenchmarkConfig(1, 1))
-        second = first.rebenchmark(BenchmarkConfig(1, 2))
-    second.release_benchmark()
-    first.release_benchmark()
-    assert trace == ['sync', 'main', 'model']
-    assert session.closed and snapshot() is None and discarded_kernel() is None
-    with pytest.raises(ContractError, match='No in-memory benchmark pair'):
-        first.rebenchmark(BenchmarkConfig(1, 1))
-    assert first() == 'ordinary winner'
-    assert second.bundle.choice.plan_id == 'layout'
-    assert second._loaded[0][0]['call0'] is model_kernel
-    assert report.is_file() and second.benchmark_report_path.is_file()
-
-
-def test_release_disables_rebenchmark_on_other_wrappers(tmp_path):
-    session, _ = paired_session(tmp_path)
-    def trial(config, result):
-        result.update(status='measured', winner='main', reason='test')
-    with patch.object(session, '_trial', side_effect=trial):
-        first = session.select(BenchmarkConfig(1, 1))
-        second = first.rebenchmark(BenchmarkConfig(1, 1))
-    second.release_benchmark()
-    with pytest.raises(ContractError, match='resources have been released'):
-        first.rebenchmark(BenchmarkConfig(1, 1))
-    assert first() == second() == 'ordinary winner'

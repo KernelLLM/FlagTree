@@ -1,6 +1,7 @@
 """Shared storage/alias restoration and output comparison for HCU evaluations."""
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import chain
 import hashlib
 from pathlib import Path
 import math
@@ -265,7 +266,8 @@ class StorageSnapshot:
     back. A violating private fixture must be discarded. Offline evidence uses
     a full snapshot instead and can recover even from an undeclared write.
     """
-    def __init__(self, inputs, outputs, writable=None, *, device_type='cuda', compact=False):
+    def __init__(self, inputs, outputs, writable=None, *, device_type='cuda', compact=False,
+                 explicit_writes=False):
         import torch
         if not outputs:
             raise AdapterError('A complete, named output set is required')
@@ -294,7 +296,10 @@ class StorageSnapshot:
             self._handles[path] = handle
             self.manifest[path] = self.metadata(value, self.storages[handle].name)
         regions = {}
-        for value, mask in (*self.outputs.values(), *self.writable.values()):
+        # A returned alias may span substantially more than the actual write
+        # target. The native ABI provides the narrower view for automatic trials.
+        write_regions = self.writable.values() if explicit_writes else chain(self.outputs.values(), self.writable.values())
+        for value, mask in write_regions:
             regions.setdefault(value.untyped_storage()._cdata, []).append((value, mask))
         for handle, entry in self.storages.items():
             entry.capture(regions.get(handle, ()), compact=compact)

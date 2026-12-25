@@ -114,45 +114,5 @@ class OfficialHostFallbackTests(unittest.TestCase):
                 self.assertEqual(record['specialization_callsite'], calls[0].id)
             torch.testing.assert_close(out, x)
 
-    def test_export_failure_keeps_complete_official_execution_without_retry(self):
-        import torch
-        from unittest.mock import patch
-        from triton.backends.hcu.layout_search import operator
-        from triton.backends.hcu.layout_search.jit_capture import JITHostExtractor
-        def fail(*args,**kwargs): raise ValueError('unsupported ABI export')
-        class BrokenExporter(JITHostExtractor):
-            def __init__(self,*args,**kwargs): super().__init__(*args,exporter=fail,**kwargs)
-        with tempfile.TemporaryDirectory() as directory:
-            x=torch.zeros(64,device='cuda')
-            with patch.object(operator,'JITHostExtractor',BrokenExporter):
-                prepared=operator.prepare_operator(_host_two_updates,dict(x=x),Path(directory)/'retained',compile_mode='all-candidates')
-            self.assertEqual(prepared.bundle.choice.status,'fallback_host_scope')
-            torch.testing.assert_close(x,torch.full_like(x,2))
-            x.zero_();prepared(x);torch.cuda.synchronize()
-            torch.testing.assert_close(x,torch.full_like(x,2))
-            x.zero_()
-            with self.assertRaisesRegex(RuntimeError,'original host failed'):
-                operator.prepare_operator(_host_failed_after_update,dict(x=x),Path(directory)/'failed',compile_mode='all-candidates')
-            torch.testing.assert_close(x,torch.ones_like(x))
-
-    def test_unmodeled_write_and_changed_data_branch_use_ordinary_jit(self):
-        import torch
-        from triton.backends.hcu.layout_search.operator import prepare_operator
-        from triton.backends.hcu.layout_search.prepared_cache import save_prepared_operator
-        from triton.backends.hcu.layout_search.contracts import UnsupportedScope
-        class NoModel:
-            def export_request(self,*args,**kwargs):raise AssertionError('host effects entered the model')
-        with tempfile.TemporaryDirectory() as directory:
-            x=torch.ones(64,device='cuda');out=torch.empty_like(x)
-            write=prepare_operator(_host_write,dict(x=x,out=out),Path(directory)/'write',model=NoModel(),compile_mode='all-candidates')
-            self.assertEqual(write.bundle.choice.status,'fallback_host_scope')
-            x.zero_();write(x,out);torch.cuda.synchronize()
-            torch.testing.assert_close(out,torch.ones_like(out))
-            branch=prepare_operator(_host_data_choice,dict(x=x,out=out),Path(directory)/'branch',model=NoModel(),compile_mode='all-candidates')
-            self.assertEqual(branch.bundle.choice.status,'fallback_host_scope')
-            x.fill_(-2);branch(x,out);torch.cuda.synchronize()
-            torch.testing.assert_close(out,torch.full_like(out,2))
-            with self.assertRaises(UnsupportedScope):save_prepared_operator(branch)
-
 
 if __name__=='__main__':unittest.main()

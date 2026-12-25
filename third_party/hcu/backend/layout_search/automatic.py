@@ -1,5 +1,6 @@
 """Synchronous first-call HCU operator preparation and atomic deployment."""
 import ast
+from dataclasses import replace
 import fcntl
 import inspect
 import json
@@ -47,7 +48,7 @@ def _operator_source(function):
         elif isinstance(value, ModuleType):
             dependencies[name] = value.__name__
         elif getattr(value, '_hcu_layout_operator', False):
-            raise LayoutTuneError(f"{function.__qualname__}: nested operator {name}")
+            dependencies[name] = value.__qualname__
         elif value is None or type(value) in (str, int, float, bool, tuple):
             dependencies[name] = value
         else:
@@ -78,6 +79,8 @@ def _operator_source(function):
             if isinstance(callee, ast.Subscript):
                 if not isinstance(callee.value, ast.Name) or not isinstance(bindings.get(callee.value.id), JITFunction):
                     raise LayoutTuneError(f"Unsupported indirect launch at line {node.lineno}")
+                continue
+            if isinstance(callee, ast.Name) and getattr(bindings.get(callee.id), '_hcu_layout_operator', False):
                 continue
             if isinstance(callee, ast.Name) and callee.id in _SAFE_CALLS and callee.id not in bindings:
                 continue
@@ -122,11 +125,17 @@ def _publish(prepared, temporary, destination):
         'batches': report.get('scoring_batches', ()),
         'continued': len(report.get('isa_materialization', {}).get('materialized_for_selection', ())),
         'benchmark': {k: v for k, v in report.get('benchmark', {}).items()
-                      if k in ('status', 'validation', 'winner', 'reason', 'median_us', 'trials')},
+                      if k in ('status', 'validation', 'winner', 'reason', 'median_us')},
+        'rejections': pool.get('rejection_counts', {}),
+        'input_facts': report.get('input_facts'),
         'choice': prepared.bundle.choice.status,
         'reason': prepared.bundle.choice.reason,
         'timings_seconds': report.get('timings_seconds', {}),
     }
+    if 'trials' in report.get('benchmark', {}):
+        summary['benchmark']['trials'] = [
+            {k: row[k] for k in ('num_warps', 'status', 'p50_us', 'reason') if k in row}
+            for row in report['benchmark']['trials']]
     _LOG.info("HCU layout %s", summary)
     write_record(report_path, summary)
     manifest = save_prepared_operator(prepared)
@@ -140,6 +149,21 @@ def _publish(prepared, temporary, destination):
         destination.rename(temporary / "stale")
     staging.rename(destination)
 
+    def published(path):
+        return destination / path.resolve().relative_to(manifest.parent)
+
+    artifacts = {call: replace(artifact, directory=destination / record['artifacts'][call])
+                 for call, artifact in prepared.bundle.artifacts.items()}
+    prepared.bundle = replace(prepared.bundle, report_path=destination / 'search/report.json',
+                              artifacts=artifacts, binaries={a.id: a.directory / 'kernel.hsaco'
+                                                             for a in artifacts.values()})
+    sources = {name: replace(source, ttir=published(source.ttir))
+               for name, source in prepared.extraction.sources.items()}
+    exports = tuple(replace(export, source=sources[export.call.id],
+                            occurrence_record=published(export.occurrence_record))
+                    for export in prepared.extraction.exports)
+    prepared.extraction = replace(prepared.extraction, sources=sources, exports=exports)
+
 
 def _prepare(function, arguments, root, key):
     destination = root / key
@@ -148,12 +172,12 @@ def _prepare(function, arguments, root, key):
             fixture = AutomaticFixture(arguments)
             prepared = load_prepared_operator_isolated(function, arguments, destination, fixture=fixture)
             if dispatch_mode(prepared.bundle.choice) == 'bound_calls':
-                prepared._load(fallback=False)
+                prepared._load()
             _LOG.info("HCU layout disk hit %s", key)
             return prepared
         except LayoutTuneError:
             raise
-        except (ValueError, OSError, KeyError, TypeError) as error:
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
             _LOG.info("HCU layout cache miss %s", error)
     with tempfile.TemporaryDirectory(prefix='prepare-', dir=root) as work:
         temporary = Path(work)
@@ -162,8 +186,11 @@ def _prepare(function, arguments, root, key):
             _LOG.info("HCU layout official fallback %s", prepared.bundle.choice.reason)
             return prepared
         if dispatch_mode(prepared.bundle.choice) == 'bound_calls':
-            prepared._load(fallback=False)
-        _publish(prepared, temporary, destination)
+            prepared._load()
+        try:
+            _publish(prepared, temporary, destination)
+        except (OSError, ContractError) as error:
+            _LOG.warning("HCU layout cache publication failed: %s", error)
         return prepared
 
 

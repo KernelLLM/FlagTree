@@ -87,6 +87,28 @@ def matrix_fixture(*, paired=False, transpose=False, byte_frontier=False, late=F
 
 
 class ComputeOwnershipTests(unittest.TestCase):
+    def test_ambiguous_transport_uses_each_sites_own_native_parent(self):
+        obj = matrix_fixture(late=True)
+        family = 'compute-axis-balanced-lanes'
+        ports = {}
+        suggestions = []
+        for name in ('wide', 'packed'):
+            key = (name, 'result', 0)
+            own = (*key, '#' + name)
+            other = (*key, '#other')
+            ports[key] = {own, other}
+            for root, parent in ((own, '#base'), (other, '#propagated')):
+                suggestions.append(dict(request=root, native_sources=[
+                    dict(family=family, parent_request=[*key, parent])]))
+        obj.catalog['experience_requests'] = suggestions
+        result = obj._native_transport_group('guided-' + family, ports)
+        self.assertEqual([root[3] for root in result], ['#wide', '#packed'])
+        suggestions[-1]['native_sources'][0]['parent_request'][-1] = '#base'
+        self.assertFalse(obj._native_transport_group('guided-' + family, ports))
+        suggestions.pop()
+        suggestions.pop()
+        self.assertFalse(obj._native_transport_group('guided-' + family, ports))
+
     def test_partial_sum_owns_actual_reshaped_payload_and_keeps_broadcast_scale_separate(self):
         payload = port('payload', (128,), dtype='i8', bits=8)
         converted = port('converted', (128,))
@@ -209,9 +231,7 @@ class ComputeOwnershipTests(unittest.TestCase):
         early.late_matrix_available = True
         plans = list(early.iter_specifications())
         self.assertEqual(plans[0][0], early.baseline)
-        # Even a discovered late dot is not proof that it covers the
-        # complete early choices of loads, accumulator and publication.
-        self.assertTrue(any(not recipe.startswith('planning-baseline') for _, recipe in plans))
+        self.assertTrue(all(recipe.startswith('planning-baseline') for _, recipe in plans))
         self.assertNotIn('index', early.facts.matrix_region)
         claims = early.facts.owners('index', 'source-domain')
         self.assertTrue(claims)

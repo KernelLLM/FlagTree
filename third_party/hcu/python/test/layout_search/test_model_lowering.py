@@ -12,19 +12,13 @@ search=importlib.import_module(PACKAGE_NAME+'.search')
 engine=importlib.import_module(PACKAGE_NAME+'.compiler')
 
 class ModelLoweringTests(unittest.TestCase):
-    def test_isa_only_lowering_does_not_link_unselected_binary(self):
-        for phase,links in (('lower-isa',0),('lower',1)):
-            with self.subTest(phase=phase),tempfile.TemporaryDirectory() as temp:
-                path=Path(temp)/'source.ttir';path.write_text('module {}')
-                plan=c.KernelPlan('source','catalog',c.Topology(4),(),())
-                artifact=SimpleNamespace(directory=Path(temp),id='variant',certificate={'passed':True})
-                compiler=SimpleNamespace(lower=Mock(return_value=artifact),finalize_binary=Mock(return_value=path))
-                request={'schema':'hcu-candidate-worker.v1','source':str(path),'source_sha256':engine.file_sha256(path),
-                    'phase':phase,'plan':asdict(plan),'specification':{},'artifact_root':temp}
-                with patch.object(worker,'make_compiler',return_value=compiler),patch.object(worker,'_typed_plan',return_value=plan):
-                    result=worker.run(request)
-                self.assertEqual(compiler.finalize_binary.call_count,links)
-                self.assertEqual('hsaco' in result,bool(links))
+    def test_research_requests_rejected_before_native_construction(self):
+        for phase in ('lower', 'lower-isa', 'lower-ttgir', 'plan-supplies'):
+            with self.subTest(phase=phase), self.assertRaisesRegex(c.ContractError, 'phase'):
+                worker.run({'schema': 'hcu-candidate-worker.v1', 'phase': phase})
+        with self.assertRaisesRegex(c.ContractError, 'selection'):
+            worker.run({'schema': 'hcu-candidate-worker.v1', 'phase': 'continue-isa',
+                        'artifact_directory': 'unselected'})
 
     def test_lowering_concurrency_is_bounded_before_native_work(self):
         for jobs in (0,3,True):

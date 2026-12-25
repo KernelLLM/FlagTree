@@ -1,15 +1,12 @@
 """Atomic records and bounded progress I/O for the compiler coordinator."""
 import json
-import os
 from pathlib import Path
 import time
 from .budget import check_deadline
 
 
-def write_record(path, record, *, compact=None, deadline=None):
+def write_record(path, record, *, compact=True, deadline=None):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
-    if compact is None:
-        compact = os.environ.get('HCU_LAYOUT_OUTPUT_MODE', 'fast') == 'fast'
     data = json.dumps(record, indent=None if compact else 2, sort_keys=True,
                       separators=(',', ':') if compact else None)
     if deadline is not None: check_deadline(deadline)

@@ -253,8 +253,8 @@ class StrongStageCacheTests(unittest.TestCase):
             def build(meta):meta['shared']=1024;return 'actual LLVM'
             first={'hash':'recipe1','layout_plan_id':'recipe1','name':'entry'}
             second={'hash':'recipe2','layout_plan_id':'recipe2','name':'entry'}
-            self.assertEqual(compiler._stage('llvm','same TTGIR',first,lambda:build(first)),'actual LLVM')
-            self.assertEqual(compiler._stage('llvm','same TTGIR',second,lambda:self.fail('duplicate codegen')),'actual LLVM')
+            self.assertEqual(engine.cached_codegen_stage(compiler.stage_cache, compiler.codegen_identity, 'llvm','same TTGIR',first,lambda:build(first)),'actual LLVM')
+            self.assertEqual(engine.cached_codegen_stage(compiler.stage_cache, compiler.codegen_identity, 'llvm','same TTGIR',second,lambda:self.fail('duplicate codegen')),'actual LLVM')
             self.assertEqual(second,{'hash':'recipe2','layout_plan_id':'recipe2','name':'entry','shared':1024})
 
 

@@ -91,7 +91,7 @@ class PreparedCacheTests(unittest.TestCase):
         return specs, prepared
 
     def load(self, specs, root, *, compiler='compiler-v1', function=region):
-        def extractor(directory, *, exporter):
+        def extractor(directory, *, exporter, fixture):
             # The host interpreter is a CPU-only stand-in for actual official
             # launches; production reload always uses JITHostExtractor.
             registry = SimpleNamespace(convert=lambda value: value)
@@ -106,7 +106,7 @@ class PreparedCacheTests(unittest.TestCase):
              patch.object(pc, 'official_specialization', return_value=({'compile_hash': 'official-v1'}, {})), \
              patch.object(o, 'PreparedOperator', side_effect=lambda function, inputs, extraction, bundle:
                  SimpleNamespace(function=function, input_specs=inputs, extraction=extraction, bundle=bundle)):
-            return pc.load_prepared_operator(function, specs, root)
+            return pc.load_prepared_operator_isolated(function, specs, root, fixture=SimpleNamespace(inputs=specs))
 
     def test_isolated_load_never_executes_live_arguments_on_success_or_late_failure(self):
         from triton.runtime.driver import driver
@@ -137,17 +137,17 @@ class PreparedCacheTests(unittest.TestCase):
                  patch.object(driver, '_active', SimpleNamespace(get_current_device=lambda: 0)), \
                  patch.object(o, 'PreparedOperator', return_value=object()):
                 load = pc.load_prepared_operator_isolated
-                load(in_place, production, root, validation_inputs=validation)
+                load(in_place, production, root, fixture=SimpleNamespace(inputs=validation))
                 with self.assertRaisesRegex(c.ContractError, 'effects outside'):
-                    load(in_place, production, root, validation_inputs=validation)
+                    load(in_place, production, root, fixture=SimpleNamespace(inputs=validation))
                 with self.assertRaisesRegex(c.ContractError, 'must not alias'):
-                    load(in_place, production, root, validation_inputs=dict(x=live[:], scale=256))
+                    load(in_place, production, root, fixture=SimpleNamespace(inputs=dict(x=live[:], scale=256)))
                 alias = torch.frombuffer(live.numpy(), dtype=live.dtype)
                 self.assertNotEqual(alias.untyped_storage()._cdata, live.untyped_storage()._cdata)
                 with self.assertRaisesRegex(c.ContractError, 'must not alias'):
-                    load(in_place, production, root, validation_inputs=dict(x=alias, scale=256))
+                    load(in_place, production, root, fixture=SimpleNamespace(inputs=dict(x=alias, scale=256)))
                 with self.assertRaisesRegex(c.ContractError, 'validation input contract'):
-                    load(in_place, production, root, validation_inputs=dict(validation, scale=257))
+                    load(in_place, production, root, fixture=SimpleNamespace(inputs=dict(validation, scale=257)))
                 # A safe manifest with incomplete coverage must be rejected even
                 # before a legacy reload invokes the ordinary host.
                 path = Path(root) / 'prepared.json'
@@ -157,7 +157,7 @@ class PreparedCacheTests(unittest.TestCase):
                 record['manifest_identity'] = c.identity(record)
                 path.write_text(json.dumps(record))
                 with self.assertRaisesRegex(c.ContractError, 'does not cover'):
-                    pc.load_prepared_operator(in_place, production, root)
+                    load(in_place, production, root, fixture=SimpleNamespace(inputs=validation))
             self.assertEqual(len(results), 2)
             self.assertTrue(all(value is disposable for value in results))
             self.assertTrue(torch.equal(live, torch.zeros_like(live)))
@@ -210,6 +210,21 @@ class PreparedCacheTests(unittest.TestCase):
                 specs, prepared = self.fixture(root)
                 (prepared.bundle.artifacts['call0'].directory / filename).write_text('changed')
                 with self.assertRaisesRegex(c.ContractError, 'content changed'):
+                    self.load(specs, root)
+
+    def test_policy_is_mandatory_even_when_manifest_hash_is_valid(self):
+        for policy in (None, 'layout-static.v12'):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root:
+                specs, _ = self.fixture(root)
+                path = Path(root) / 'prepared.json'
+                record = json.loads(path.read_text())
+                self.assertEqual(record.pop('policy'), 'layout-static.v13')
+                if policy is not None:
+                    record['policy'] = policy
+                record.pop('manifest_identity')
+                record['manifest_identity'] = c.identity(record)
+                path.write_text(json.dumps(record))
+                with self.assertRaisesRegex(c.ContractError, 'manifest'):
                     self.load(specs, root)
 
     def test_bundle_manifest_is_immutable(self):

@@ -8,7 +8,6 @@ from _support import PACKAGE_NAME, load_package
 from test_candidate_collection import fixture
 
 load_package()
-products = importlib.import_module(PACKAGE_NAME + '.diagnostics.products')
 i = importlib.import_module(PACKAGE_NAME + '.candidate_intents')
 r = importlib.import_module(PACKAGE_NAME + '.candidate_regions')
 s = importlib.import_module(PACKAGE_NAME + '.candidate_space')
@@ -186,35 +185,6 @@ class CandidateIntentTests(unittest.TestCase):
         self.assertFalse(early.late_atomic_available)
         self.assertTrue(any(event['category'] == 'unknown-evidence' for event in early.facts.events))
 
-    def products(self, left, right, keys, *, rejected=()):
-        graph = S(calls=(S(id='a'), S(id='b')))
-        audit = []
-        plans = list(products.complete_operator_products(graph, {'a': left, 'b': right},
-            {'a': {'reduction-input'}, 'b': {'reduction-input'}},
-            semantic_keys=lambda plan: keys.get(plan.id, ()), topology_key=lambda plan: 4,
-            eligible=lambda plan: plan.id not in rejected, composition_audit=audit.append))
-        return {tuple(p[k].id for k in ('a', 'b')) for p in plans}, audit
-
-    def test_semantic_pairing_survives_order_aliases_and_rejected_occurrence(self):
-        base_a, base_b = S(id='a0'), S(id='b0')
-        a1, a2, b1, b2 = (S(id=x) for x in ('a1', 'a2', 'b1', 'b2'))
-        one = i.VariantKey(i.TemplateKind.COLLECTIVE, 'one')
-        two = i.VariantKey(i.TemplateKind.COLLECTIVE, 'two')
-        keys = {'a1': (one,), 'a2': (two,), 'b1': (one,), 'b2': (two,)}
-        first, _ = self.products([base_a, a1, a2], [base_b, b2, b1], keys, rejected=('b1',))
-        second, _ = self.products([base_a, a2, a1], [base_b, b1, b2], keys, rejected=('b1',))
-        self.assertEqual(first, second)
-        self.assertIn(('a2', 'b2'), first)
-        self.assertNotIn(('a1', 'b2'), first)
-
-    def test_ambiguous_semantic_key_keeps_local_plans_with_diagnostic(self):
-        variant = i.VariantKey(i.TemplateKind.TRANSPORT, 'same')
-        plans, audit = self.products([S(id='a0'), S(id='a1'), S(id='a2')],
-            [S(id='b0'), S(id='b1')], {x: (variant,) for x in ('a1', 'a2', 'b1')})
-        self.assertIn(('a1', 'b0'), plans)
-        self.assertIn(('a2', 'b0'), plans)
-        self.assertFalse(any(a != 'a0' and b != 'b0' for a, b in plans))
-        self.assertTrue(any(event['reason'] == 'ambiguous-semantic-variant' for event in audit))
 
     def test_width_boundary_is_a_typed_relation_independent_of_labels(self):
         a = i.VariantKey(i.TemplateKind.COLLECTIVE, 'scalar', sources=(i.adapt_family('reduction-register-vector-128'),))

@@ -83,10 +83,9 @@ class AutomaticFixture:
                 raise UnsupportedScope("Kernel argument references storage outside the private operator")
 
     def snapshot(self, extractor):
-        objects = {spec.name: tensor for tensor in extractor.registry.objects
-                   for spec in (extractor.registry.tensors[id(tensor)],)}
+        objects = {extractor.registry.tensors[id(tensor)].name: tensor for tensor in extractor.registry.objects}
         outputs = dict(tensors(extractor.result, "return"))
-        scratch = {}
+        writes = {}
         for export in extractor.exports:
             by_index = {arg.index: arg.tensor for arg in export.call.arguments}
             for index in export.written_arguments:
@@ -94,10 +93,9 @@ class AutomaticFixture:
                 if name not in objects:
                     raise AdapterError("Unbound storage for a kernel write")
                 value = objects[name]
+                writes[name] = value
                 if value.untyped_storage()._cdata in self.external:
                     outputs[name] = value
-                else:
-                    scratch[name] = value
         if not outputs:
             raise AdapterError("No observable tensor output or proven in-place write")
         # The official capture already ran. Reconstruct pre-launch storage before
@@ -105,7 +103,7 @@ class AutomaticFixture:
         observed = [(raw, raw.clone()) for raw, _ in self.initial.values()]
         for raw, initial in self.initial.values():
             raw.copy_(initial)
-        snapshot = StorageSnapshot(self.inputs, outputs, scratch)
+        snapshot = StorageSnapshot(self.inputs, outputs, writes, explicit_writes=True)
         for raw, value in observed:
             raw.copy_(value)
         snapshot.reference()
@@ -120,7 +118,7 @@ def replay(prepared, snapshot):
     from .operator import PreparedInvocation, StorageBindings, validate_metadata
     from triton.runtime.driver import driver
 
-    kernels, abis = prepared._load(fallback=False)
+    kernels, abis = prepared._load()
     device = driver.active.get_current_device()
     storage = StorageBindings()
     validate_metadata(prepared.input_specs, snapshot.inputs, storage, expected_device=device)

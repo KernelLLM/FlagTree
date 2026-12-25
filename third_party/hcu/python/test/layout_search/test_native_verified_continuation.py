@@ -82,12 +82,15 @@ class VerifiedContinuationTests(unittest.TestCase):
             from triton.backends.hcu.layout_search.runtime import read_verified_variant
             artifact=read_verified_variant(receipt['artifact_directory'],stage='ttgir')
             original=(artifact.directory/'final.ttgir').read_bytes()
+            import hashlib
+            selection = {'plan_id': plan.id, 'calls': [{
+                'call': 'k0', 'variant': artifact.id, 'sha256': hashlib.sha256(original).hexdigest()}]}
             session = ContinuationSession()
             with patch.object(KernelCompiler,'__init__',side_effect=AssertionError('planning reconstructed')), \
                  patch.object(KernelCompiler,'prepare_selected_ir',side_effect=AssertionError('duplicate suffix')):
-                finished=continue_variant_isa(artifact.directory,root/'artifacts',session=session)
+                finished=continue_variant_isa(artifact.directory,root/'artifacts', session=session, selection=selection)
                 contexts = tuple(session.contexts.values())
-                repeated=continue_variant_isa(artifact.directory,root/'repeated',session=session)
+                repeated=continue_variant_isa(artifact.directory,root/'repeated', session=session, selection=selection)
                 self.assertEqual(len(session.contexts), 1)
                 self.assertIs(next(iter(session.contexts.values()))[2], contexts[0][2])
                 self.assertEqual((repeated.directory/'kernel.amdgcn').read_bytes(),
@@ -99,8 +102,8 @@ class VerifiedContinuationTests(unittest.TestCase):
             self.assertTrue((finished.directory/'kernel.amdgcn').stat().st_size)
             (artifact.directory/'final.ttgir').write_bytes(original+b'\n// changed')
             from triton.backends.hcu.layout_search.contracts import ContractError
-            with self.assertRaisesRegex(ContractError,'content changed'):
-                continue_variant_isa(artifact.directory,root/'other')
+            with self.assertRaisesRegex(ContractError,'changed'):
+                continue_variant_isa(artifact.directory, root/'other', selection=selection)
 
     def test_facts_keep_actual_physical_mapping_without_discovery(self):
         import json

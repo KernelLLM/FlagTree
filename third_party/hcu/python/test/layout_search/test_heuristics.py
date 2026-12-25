@@ -201,6 +201,111 @@ def test_stage_uses_semantic_rules_and_keeps_record_at_distant_topologies():
     assert candidates._snapshot_rules(active, True, 'identity') == ('collective', 'handoff', 'record')
 
 
+def test_loop_scope_requires_recurring_payloads_and_preserves_adjacent_reductions():
+    first = memory('a', 'tt.load', port('a', shape=(128,)))
+    other = memory('b', 'tt.load', port('b', shape=(128,)))
+    sink = memory('sink', 'tt.store', port('y', shape=(128,)))
+    loop = op('loop', 'scf.for', [], [])
+    data = dict(catalog(loop, first, other, sink), wave_size=64)
+    assert h.loop_expansion(data) == ('uniform-vector-loop', 4)
+    assert h.loop_expansion(dict(data, operations=[loop, first, sink])) is None
+    assert h.loop_expansion(dict(data, operations=[first, other, sink])) is None
+    rows = [op('r' + str(i), 'tt.reduce', [port('x', shape=shape)], [], axis=len(shape) - 1,
+               kind='reduction-input', reduce_input=('operand', 0))
+            for i, shape in enumerate(((128,), (128,), (16, 128), (16, 128)))]
+    data['operations'].extend(rows)
+    assert h.loop_expansion(dict(data, num_warps=1)) == ('recurrent-reduction', 4)
+    rows[-1]['attributes']['axis'] = 0
+    assert h.loop_expansion(data) is None
+    data['operations'].append(op('atomic', 'tt.atomic_rmw', [], [], kind='hard-atomic'))
+    assert h.loop_expansion(data) is None
+
+
+def test_compact_field_packing_needs_load_and_store_at_the_same_extent():
+    load = dict(kind='load', token_extent=128, field_count=8)
+    store = dict(kind='store', token_extent=128, field_count=8)
+    proof = dict(groups=[load, store])
+    assert [w for w in (1, 2, 4, 8, 16) if candidates._compact_field_launch(proof, w, 8, 64)] == [2, 4]
+    assert not candidates._compact_field_launch(proof, 2, 2, 64)
+    store['token_extent'] = 64
+    assert not candidates._compact_field_launch(proof, 2, 8, 64)
+    assert not candidates._compact_field_launch(None, 2, 8, 64)
+
+
+def test_record_snapshot_keeps_the_native_packing_grain_without_independent_sweeps():
+    packed = memory('src', 'tt.load', port('x'))
+    packed.update(packing_fields=8, packing_ids=['group0'])
+    packed['results'][0]['candidates'] = [dict(family='memory-register-group-8', encoding=OTHER)]
+    data = dict(catalog(packed), structural_mode='all', source_ownership={})
+    actions = list(discovery._sources(data, p.GraphIndex(data), None, ('record',), None))
+    assert [(a.rule, a.roots) for a in actions] == [('record', (('src', 'result', 0, OTHER),))]
+    packed['packing_fields'] = 0
+    assert not list(discovery._sources(data, p.GraphIndex(data), None, ('record',), None))
+
+
+def test_reduction_publication_joins_payload_and_projected_store_at_common_width():
+    value = port('input', shape=(32, 128))
+    load = memory('load', 'tt.load', value)
+    result = port('scale', '#slice', (32,))
+    reduce = op('reduce', 'tt.reduce', [value], [result], axis=1, kind='reduction-input',
+                reduce_input=('operand', 0), reduce_result=('result', 0))
+    scaled = port('scaled', shape=(32, 128))
+    broadcast = op('broadcast', 'tt.broadcast', [result], [port('factor', shape=(32, 128))])
+    apply = op('apply', 'arith.mulf', [value, broadcast['results'][0]], [scaled])
+    bulk = memory('bulk', 'tt.store', scaled)
+    convert = op('convert', 'ttg.convert_layout', [result], [port('out', shape=(32,))])
+    scale = memory('scale', 'tt.store', convert['results'][0])
+    nodes = catalog(load, reduce, broadcast, apply, bulk, convert, scale)
+
+    def probes():
+        graph = p.GraphIndex(nodes)
+        return list(h.reduction_publication(graph, h.TensorDataflow(graph), reduce, 1))
+
+    candidate, row_first = probes()
+    roots = {k: e for k, _, _, e in candidate.roots}
+    assert roots['load'] == roots['bulk'] == roots['reduce']
+    assert roots['scale'] == roots['convert'] == f"#ttg.slice<{{dim = 1, parent = {roots['load']}}}>"
+    parent = h.parse_blocked(roots['reduce'])
+    assert (parent.size_per_thread, parent.threads_per_warp, parent.warps_per_cta) == ((4, 4), (2, 32), (4, 1))
+    assert row_first.reason == 'row-first-publication'
+    assert 'lane = [[1, 0], [2, 0], [4, 0], [0, 2]' in row_first.roots[0][3]
+    bulk['memory_access']['mask_run'] = [1, 1]
+    assert not probes()
+    bulk['memory_access']['mask_run'] = [1, 8]
+    scale['operands'] = [port('unrelated', shape=(32,))]
+    assert not probes()
+
+
+def test_matrix_publication_preserves_the_whole_wave_and_vectorizes_inside_it():
+    encodings = importlib.import_module(PACKAGE_NAME + '.layout_encodings')
+    value = port('acc', MMA, (32, 64), matrix_geometry=dict(
+        warps_per_cta=[1, 4], instruction_shape=[16, 16], tiles_per_warp=[1, 1]))
+    value['physical'] = dict(register=[[0, 4], [0, 8], [0, 32]],
+        lane=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]], warp=[[0, 16], [16, 0]], block=[])
+    output = port('c', shape=(32, 64))
+    dot = op('dot', 'tt.dot', [], [value], kind='coupled-compute', mma_result=('result', 0))
+    convert = op('convert', 'ttg.convert_layout', [value], [output])
+    store = memory('store', 'tt.store', output)
+    nodes = catalog(dot, convert, store)
+
+    def probes():
+        return [q for q in proposed(nodes, 'matrix') if q.reason == 'wave-local-store']
+
+    request, = probes()
+    assert request.preserve == ('dot',)
+    assert request.roots[0][3] == request.roots[1][3]
+    layout = encodings.parse_linear(request.roots[0][3])
+    assert layout.warp == ((0, 16), (16, 0))
+    assert layout.register[:2] == ((0, 1), (0, 2))
+    assert sorted(layout.register + layout.lane) == sorted(map(tuple,
+        value['physical']['register'] + value['physical']['lane']))
+    store['memory_access']['alignment_elements'] = [1, 1]
+    assert not probes()
+    store['memory_access']['alignment_elements'] = [1, 8]
+    value['physical']['warp'][0] = [0, 0]
+    assert not probes()
+
+
 def test_handoff_combines_disjoint_wave_and_grain_edits_once():
     endpoint = memory('read', 'tt.load', port('x'))
     proposals = proposed(catalog(endpoint), 'wave', 'memory', 'handoff')
@@ -233,10 +338,8 @@ def test_anchor_ablation_and_request_limit():
     _, _, report = discovery.discover_closure(source, infer, 200000, rules=('memory',))
     assert report['rules']['memory']['proposed']
     assert report['rules']['memory']['locally_accepted'] == 0
-    limits = candidates.CandidateLimits()
-    assert limits.operator_plan_limit is None
-    assert limits.active_heuristics == ('wave', 'memory', 'record', 'collective', 'matrix', 'handoff', 'shared')
-    with pytest.raises(contracts.ContractError):
+    assert candidates.HEURISTIC_RULES == ('wave', 'memory', 'record', 'collective', 'matrix', 'handoff', 'shared')
+    with pytest.raises(TypeError):
         candidates.CandidateLimits(heuristic_rules=('H1',))
 
 
@@ -270,16 +373,6 @@ def test_cross_kernel_handoff_requires_bound_view_and_no_intervening_write():
     assert not combinations(contracts.OperatorGraph('pair', (a, b), (), ('a', 'b'), (view, offset)))
     producer['operations'].insert(0, op('opaque', 'tt.call', [], []))
     assert not combinations(graph)
-
-
-def test_nondefault_mfma_contract_survives_all_warp_factorizations():
-    grid = importlib.import_module(PACKAGE_NAME + '.exploration.canonical_grid')
-    extra = ', tilesPerWarp = [2, 1], elementBitWidth = 16'
-    parent = MMA[:-2] + extra + '}>'
-    operand = f'#ttg.dot_op<{{opIdx = 1, parent = {parent}, kWidth = 4}}>'
-    variants = grid.grid_port_encodings(dict(encoding_kind='dot_operand', encoding=operand), num_warps=4)
-    assert len(variants) == 3
-    assert all(extra in v and 'opIdx = 1' in v and 'kWidth = 4' in v for v in variants)
 
 
 def test_ordered_middle_slot_and_reverse_projection():

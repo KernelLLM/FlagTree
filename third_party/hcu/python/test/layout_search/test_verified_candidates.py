@@ -8,7 +8,6 @@ from unittest.mock import patch
 from _support import PACKAGE_NAME, load_package
 
 load_package()
-products = importlib.import_module(PACKAGE_NAME + '.diagnostics.products')
 v = importlib.import_module(PACKAGE_NAME + '.verified_candidates')
 r = importlib.import_module(PACKAGE_NAME + '.candidate_records')
 d = importlib.import_module(PACKAGE_NAME + '.domains')
@@ -60,20 +59,6 @@ class VerifiedCandidateTests(unittest.TestCase):
                 index = v.MaterializationIndex()
                 self.assertIsNone(index.find_or_add('first', certificate))
                 self.assertIsNone(index.find_or_add('second', dict(certificate, materialized_ttgir=str(second))))
-
-    def test_rejected_intents_keep_their_original_joint_recipe_slot(self):
-        def plan(name, recipe=None):
-            return SimpleNamespace(id=name, recipe=recipe)
-        graph = SimpleNamespace(calls=[SimpleNamespace(id='left'), SimpleNamespace(id='right')], tensors=[])
-        domains = dict(left=[plan('l0'), plan('bad', 'joint'), plan('l2', 'joint')],
-                       right=[plan('r0'), plan('r1', 'joint'), plan('r2', 'joint')])
-        roles = dict(left={'coupled-compute'}, right={'coupled-compute'})
-        proposals = list(products.complete_operator_products(graph, domains, roles,
-                                                     eligible=lambda p: p.id != 'bad'))
-        pairs = {(row['left'].id, row['right'].id) for row in proposals}
-        self.assertIn(('l2', 'r2'), pairs)
-        self.assertNotIn(('l2', 'r1'), pairs)
-        self.assertFalse(any('bad' in pair for pair in pairs))
 
 
 if __name__ == '__main__':

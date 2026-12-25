@@ -64,7 +64,7 @@ class Collection:
             return {'status':'accepted','artifact_directory':str(artifact.directory),'artifact_stage':stage}
         except Exception as error:return {'status':'rejected','reason':str(error)}
 
-    def lower_executable(self, plan):
+    def continue_selected(self, plan, selection):
         return self._lower(plan, 'isa')
 
     def lower_ttgir_for_model(self, plan):
@@ -136,83 +136,6 @@ class SearchTests(unittest.TestCase):
                         search().prepare(graph, sources, root / 'run', finalize=False)
                     write.assert_called_once()
 
-    def test_all_candidates_lowers_and_finalizes_every_complete_plan(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root, graph, sources = self.fixture(temp); provider = Provider()
-            finalized = []
-            persistent = importlib.import_module(PACKAGE_NAME + '.persistent_workers')
-
-            def link(request, response, log, *, deadline):
-                record = json.loads(request.read_text())
-                self.assertEqual(record['phase'], 'finalize-binary')
-                self.assertEqual(record['deadline'], deadline)
-                path = Path(record['artifact_directory'])
-                finalized.append(path)
-                response.write_text(json.dumps({'schema': 'hcu-candidate-worker.v1', 'binary': str(path / 'kernel.hsaco')}))
-                return {'returncode': 0, 'pid': 1234}
-
-            with patch.dict('os.environ', HCU_LAYOUT_WORKER_MODE='persistent'), \
-                    patch.object(persistent, 'NativeWorkerPool') as pool:
-                pool.return_value.execute.side_effect = link
-                bundle = s.OperatorSearch(
-                    collection_factory=lambda *args, **kwargs: Collection(
-                        *args, provider=provider, **kwargs),
-                    model=None, compile_mode='all-candidates').prepare(
-                        graph, sources, root / 'run')
-                pool.assert_called_once()
-                self.assertEqual(pool.call_args.kwargs['size'], 1)
-                pool.return_value.close.assert_called_once()
-            report = json.loads(bundle.report_path.read_text())
-            self.assertEqual(bundle.choice.status, 'all_candidates')
-            self.assertEqual(provider.lowerings, [('isa', 0), ('isa', 1)])
-            self.assertEqual(len(bundle.candidate_artifacts), 4)
-            self.assertEqual(len(bundle.candidate_binaries), 4)
-            self.assertEqual(len(finalized), 2)
-            self.assertEqual(report['compile_mode'], 'all-candidates')
-            self.assertTrue(report['lowering']['all_candidates_lowered'])
-            self.assertTrue(report['lowering']['all_candidates_finalized'])
-
-    def test_compile_mode_is_explicitly_validated(self):
-        with self.assertRaisesRegex(c.ContractError, 'Unknown compile mode'):
-            s.OperatorSearch(compile_mode='winner-only')
-
-    def test_exhaustive_finalization_continues_after_a_failed_binary(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root, graph, sources = self.fixture(temp)
-            provider = Provider()
-            attempts = []
-
-            def finalize(path, **kwargs):
-                attempts.append(path)
-                if len(attempts) == 1:
-                    raise RuntimeError('failed assembly')
-                return path / 'kernel.hsaco'
-
-            with patch.object(artifacts, 'finalize_selected_binary', side_effect=finalize):
-                bundle = s.OperatorSearch(compile_mode='all-candidates', collection_factory=lambda *args, **kwargs:
-                    Collection(*args, provider=provider, **kwargs)).prepare(graph, sources, root / 'run')
-
-            report = json.loads(bundle.report_path.read_text())['lowering']
-            self.assertEqual(len(attempts), 2)
-            self.assertEqual(len(bundle.candidate_binaries), 1)
-            self.assertEqual(len(report['rejected_binary_plans']), 3)
-            self.assertEqual(next(iter(report['binary_failures'].values()))['reason'], 'failed assembly')
-
-    def test_all_candidates_does_not_touch_supplied_model_hooks(self):
-        class ForbiddenModel:
-            def __getattribute__(self, name):
-                raise AssertionError('Model-free compilation touched model hook: '+name)
-        with tempfile.TemporaryDirectory() as temp:
-            root, graph, sources = self.fixture(temp); provider = Provider()
-            bundle = s.OperatorSearch(
-                collection_factory=lambda *args, **kwargs: Collection(*args, provider=provider, **kwargs),
-                model=ForbiddenModel(), compile_mode='all-candidates').prepare(
-                    graph, sources, root/'run', finalize=False)
-            self.assertEqual(bundle.choice.status, 'all_candidates')
-            self.assertEqual(len(bundle.candidate_artifacts), 4)
-            self.assertEqual(bundle.candidate_binaries, {})
-            self.assertTrue(all(a.stage == 'isa' for mapping in bundle.candidate_artifacts.values()
-                                for a in mapping.values()))
 
     def test_failed_variant_eliminates_all_dependent_complete_plans(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -263,7 +186,7 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(provider.discoveries, 0)
 
     def test_limits_validate_before_native_imports(self):
-        for arguments in ({'topologies': (32,)}, {'page_size': 0}, {'wall_time_seconds': True}):
+        for arguments in ({'topologies': (32,)}, {'request_cap': 0}, {'wall_time_seconds': True}):
             with self.assertRaises(c.ContractError): s.SearchLimits(**arguments)
 
     def test_collection_inherits_absolute_deadline_and_expires_before_baseline(self):
@@ -305,7 +228,7 @@ class SearchTests(unittest.TestCase):
     def test_finalization_uses_same_deadline_and_cannot_commit_late(self):
         with tempfile.TemporaryDirectory() as temp:
             root,graph,sources=self.fixture(temp);clock=[100.];received=[]
-            def late(path,*,deadline,workers):
+            def late(path, *, deadline, workers, selection):
                 received.append(workers);self.assertEqual(workers.deadline, deadline)
                 clock[0]=111.;return path/'kernel.hsaco'
             with patch.object(s.time,'monotonic',side_effect=lambda:clock[0]),patch.object(artifacts,'finalize_selected_binary',side_effect=late):

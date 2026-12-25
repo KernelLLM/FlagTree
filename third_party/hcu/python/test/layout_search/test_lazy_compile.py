@@ -59,7 +59,7 @@ class ToyCollection:
             'files':{name:engine.file_sha256(directory/name) for name in files}}))
         return directory
 
-    def lower_executable(self,plan):
+    def continue_selected(self,plan,selection):
         self.full.append(self.tags[plan.id])
         if self.tags[plan.id]==self.fail:return {'status':'rejected','reason':'native codegen failure'}
         return {'status':'accepted','artifact_directory':str(self._artifact(plan,True))}
@@ -116,14 +116,6 @@ class LazySearchTests(unittest.TestCase):
             self.assertEqual(collections[0].full,[2])
             self.assertEqual(report['lowering']['model_candidate_count'],9)
 
-
-    def test_codegen_failure_eliminates_all_dependent_plans(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);graph,sources,collections,factory=self.fixture(root,fail=2)
-            bundle=search.OperatorSearch(collection_factory=factory,compile_mode='all-candidates').prepare(graph,sources,root/'run',finalize=False)
-            report=json.loads(bundle.report_path.read_text())
-            self.assertEqual(len(report['lowering']['rejected_complete_plans']),5)
-            self.assertEqual(report['lowering']['model_candidate_count'],4)
 
     def test_late_native_failure_still_commits_complete_baseline(self):
         with tempfile.TemporaryDirectory() as temp:
