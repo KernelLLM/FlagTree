@@ -36,20 +36,6 @@ def _short_name(operation):
     return operation.get('name', '').rsplit('.', 1)[-1]
 
 
-def _is_shape_transfer(operation):
-    """Return true for operations whose layout is a movable edge, not a root.
-
-    The matcher intentionally uses the native catalog's operation kind/name and
-    SSA edges.  It does not inspect operator or benchmark names.
-    """
-    if operation.get('kind') != 'transfer':
-        return False
-    return _short_name(operation) in {
-        'convert_layout', 'trans', 'reshape', 'join', 'split', 'expand_dims',
-        'broadcast', 'broadcast_to', 'cat', 'slice', 'view', 'permute',
-    }
-
-
 def _tensor_port(operation, side, index):
     role = 'operands' if side == 'operand' else 'results'
     ports = operation.get(role, ())

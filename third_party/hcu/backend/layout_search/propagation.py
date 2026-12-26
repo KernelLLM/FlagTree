@@ -461,13 +461,6 @@ def derive_complete_plan(catalog, inference: InferenceMemo, root: tuple[str, str
     locked = {}; locked_arguments = {}; boundaries = []
     queue = deque((request, True) for request in (root,) + tuple(additional_roots)); seen = set()
 
-    def current_encoding(value):
-        definition = graph.definitions.get(value)
-        if definition:
-            op, _, index = definition
-            return assignments[op]['results'][index]
-        return spec['block_arguments'].get(value, graph.original.get(value))
-
     def preserve(operation, root_request):
         return not root_request and preserves_operation(graph.operations[operation], policy)
 

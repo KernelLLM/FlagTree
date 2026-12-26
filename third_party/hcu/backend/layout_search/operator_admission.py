@@ -22,7 +22,7 @@ def _recipes(variant, aliases):
     return frozenset((_recipe(variant.family), *(_recipe(name) for name in names)))
 
 
-def identity_controls(variants, original, aliases, check_budget):
+def identity_controls(variants, check_budget):
     """Index unique late controls before scheduling descriptor trials."""
     controls = defaultdict(list)
     for variant in variants:
@@ -220,8 +220,7 @@ def shared_trials(pending, aliases, snapshot, controls, check_budget):
         yield reason, required, optional
 
 
-def deferred_singletons(variants, original, aliases, intents, check_budget, *,
-                        shared_snapshots=None):
+def deferred_singletons(variants, aliases, intents, check_budget, *, shared_snapshots=None):
     """Return canonical kernel IDs to omit only when used as a single edit.
 
     The caller supplies one source's accepted representatives, excluding its

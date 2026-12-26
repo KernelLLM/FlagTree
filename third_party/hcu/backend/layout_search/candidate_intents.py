@@ -218,15 +218,6 @@ class VariantKey:
         return replace(self, sources=erase(self.sources))
 
 
-def adapt_legacy_variant(recipe):
-    """Read-only adapter for external v35 composition/probe clients."""
-    fields = recipe.split(':')
-    sources = tuple(adapt_family(field) for field in fields
-                    if adapt_family(field).kind != SourceKind.UNKNOWN)
-    return VariantKey(TemplateKind.COLLECTIVE, 'legacy', sources,
-                      tuple(field for field in fields if adapt_family(field).kind == SourceKind.UNKNOWN))
-
-
 @dataclass(frozen=True)
 class TemplateIntent:
     variant: VariantKey
@@ -259,18 +250,3 @@ class PlanOccurrence:
     outcome: Outcome
     canonical_plan_id: str | None = None
     aliases: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class OperatorContract:
-    matrix_operator: bool
-    active_calls: tuple[str, ...]
-    matrix_calls: tuple[str, ...]
-    fixed_calls: tuple[str, ...]
-    relation: str = 'actual-storage-components'
-    topology: str = 'same-topology; mixed-accumulator-width boundary retains one original topology'
-    ambiguity: str = 'retain-local'
-
-    def __iter__(self):
-        # Compatibility with the existing call-policy inspection API.
-        return iter((self.matrix_operator, set(self.active_calls), set(self.matrix_calls)))

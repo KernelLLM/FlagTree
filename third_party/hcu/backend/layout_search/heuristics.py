@@ -1,6 +1,5 @@
 """Layout requests from the immutable planning snapshot and natural closure."""
 from collections import Counter, defaultdict, deque
-from dataclasses import replace
 from itertools import pairwise
 from math import gcd, prod
 import re

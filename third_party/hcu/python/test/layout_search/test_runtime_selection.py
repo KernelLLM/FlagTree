@@ -1,12 +1,11 @@
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from triton.backends.hcu.layout_search.benchmark import BenchmarkConfig
 from triton.backends.hcu.layout_search import benchmark as b
 from triton.backends.hcu.layout_search import operator
-from triton.backends.hcu.layout_search.contracts import ContractError
 from triton.backends.hcu.layout_search.selection import Choice
 from triton.backends.hcu.layout_search.search import WinnerBundle
 

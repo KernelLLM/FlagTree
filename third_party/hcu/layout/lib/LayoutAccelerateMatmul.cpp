@@ -15,7 +15,6 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/DecomposeScaledBlocked.h"
-#include "triton/Dialect/TritonGPU/Transforms/LayoutPropagationUtility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -36,9 +35,6 @@ namespace mlir {
 
 namespace {
 using triton::HCU::ISAFamily;
-
-constexpr char AttrDecomposedDotScaledSource[] =
-    "hcug.decomposed_dot_scaled_source";
 
 MmacLayout getDefaultMmacLayout(StringRef archGen) {
   // FIXME: Default MMAC layout for HCUs, not the final version, modify and
@@ -556,8 +552,6 @@ chooseMfmaInstruction(tt::DotOp dot, int mfmaVersion, int nonKDim,
 
 FailureOr<MfmaIntrinsic> chooseMfmaInstruction(tt::DotScaledOp dot,
                                                int mfmaVersion, int nonKDim) {
-  using ::mlir::LLVM::HCU::scaleDotElemTypeToMLIRType;
-
   auto ctx = dot.getContext();
   int64_t inputKDim = dot.getA().getType().getShape().back();
   if (dot.getAElemType() == ScaleDotElemType::E2M1 && dot.getLhsKPack()) {
@@ -754,110 +748,6 @@ Value convertAndCastTensor(PatternRewriter &rewriter, Value value,
           tt::FpToFpOp::create(rewriter, loc, castedType, convertedTensor);
   }
   return castedTensor;
-}
-
-Value findScaleAsDecompositionSource(Value v) {
-  BackwardSliceOptions options;
-  options.omitBlockArguments = true;
-  SetVector<Operation *> slice;
-  (void)getBackwardSlice(v, &slice, options);
-  for (auto &op : slice) {
-    if (op->hasAttrOfType<BoolAttr>(AttrDecomposedDotScaledSource)) {
-      op->removeAttr(AttrDecomposedDotScaledSource);
-      return op->getResult(0);
-    }
-  }
-
-  return {};
-}
-
-// Figure out the best tilesPerWarp that gives largest vector size for |scale|
-// tensors feeding into dot_scaled op.
-SmallVector<unsigned, 2> deduceTilesPerWarpForScale(
-    TypedValue<RankedTensorType> scaleA, TypedValue<RankedTensorType> scaleB,
-    unsigned nonKDim, unsigned m, unsigned n, ArrayRef<unsigned> warpsPerCTA) {
-  // Source code have flexibility to preshuffle scale tensor to achieve better
-  // global load vectorization. That preshuffle scheme is conveyed via some
-  // tl.reshape and tl.trans op combinations. Instead of hardcoding one case or
-  // pattern match the op chain here, we try certain scale tensor layouts and
-  // see which one gives us better vectorization when pushed upwards to the
-  // global load.
-  auto inferScaleSrcVecSize =
-      [&](unsigned opIdx, TypedValue<RankedTensorType> scale,
-          SmallVector<unsigned, 2> tilesPerWarp) -> unsigned {
-    if (!scale)
-      return 1;
-
-    LinearLayout layout = ttg::chooseScaledMfmaScaleLayout(
-        scale.getContext(), opIdx, scale.getType().getShape(), nonKDim,
-        tilesPerWarp, warpsPerCTA);
-    LLVM_DEBUG(llvm::dbgs() << "trying scale layout: " << layout << "\n");
-
-    auto scaleDef = scale.getDefiningOp();
-    // assume vec=4 for constant scale
-    if (isa_and_nonnull<arith::ConstantOp, triton::SplatOp>(scaleDef))
-      return 4;
-    // Infer source layout used for global load using the current scale layout.
-    auto loadLayoutPair = ttg::inferSourceLoadLayout(layout, scaleDef);
-    if (!loadLayoutPair)
-      return 1;
-    tt::LoadOp loadOp = loadLayoutPair->first;
-    const LinearLayout &inferredLayout = loadLayoutPair->second;
-    LLVM_DEBUG(llvm::dbgs()
-               << "inferred load layout: " << inferredLayout << "\n");
-
-    auto loadType = cast<RankedTensorType>(loadOp.getType());
-    auto loadOrder = ttg::getOrder(loadType);
-    auto loadCTALayout = ttg::getCTALayout(loadType.getEncoding());
-
-    // Reuse existing shared memory vectorization utilities by constructing a
-    // pass through layout that does linear element mapping.
-    MLIRContext *context = scale.getContext();
-    auto passThruShared = ttg::SwizzledSharedEncodingAttr::get(
-        context, 1, 1, 1, loadOrder, loadCTALayout);
-    auto sharedLL =
-        triton::gpu::toLinearLayout(loadType.getShape(), passThruShared);
-    auto composedLL = inferredLayout.invertAndCompose(sharedLL).flattenOuts();
-    LLVM_DEBUG(llvm::dbgs()
-               << "inferred composed layout: " << composedLL << "\n");
-    auto [v, _] =
-        largestVectorisation(context, composedLL, /*bitwidth=*/8, std::nullopt);
-    return v;
-  };
-
-  unsigned largest = 2;
-  SmallVector<unsigned, 2> chosen{1, 1};
-  // For scaled MFMA intrinsic, each thread only reads one i8 value.
-  // For better vectorization, we prefer to stick tilesPerWarp 2x2 for 16x16x128
-  // and 1x1 for 32x32x64 so that each thread can read 4xi8 values.
-  // limit tilesPerWarp to block boundary
-  for (unsigned mDimTiles = 1; mDimTiles <= std::min(2u, m / nonKDim);
-       mDimTiles++) {
-    for (unsigned nDimTiles = 1; nDimTiles <= std::min(2u, n / nonKDim);
-         nDimTiles++) {
-      SmallVector<unsigned, 2> tilesPerWarp{mDimTiles, nDimTiles};
-      unsigned vecSizeA = inferScaleSrcVecSize(0, scaleA, tilesPerWarp);
-      unsigned vecSizeB = inferScaleSrcVecSize(1, scaleB, tilesPerWarp);
-      LLVM_DEBUG(llvm::dbgs() << "when tilesPerWarp: " << tilesPerWarp[0]
-                              << ", " << tilesPerWarp[1] << "\n");
-      LLVM_DEBUG(llvm::dbgs()
-                 << "inferred scaleA vecSize: " << vecSizeA << "\n");
-      LLVM_DEBUG(llvm::dbgs()
-                 << "inferred scaleB vecSize: " << vecSizeB << "\n");
-      unsigned score = vecSizeA + vecSizeB;
-      if (score > largest) {
-        largest = score;
-        chosen = tilesPerWarp;
-      }
-    }
-  }
-  assert(largest <= 8 && "at most pack 4 scales for scale a & b respectively");
-  // fixup: align with dimension that has scale
-  if (!scaleA && scaleB)
-    chosen[0] = std::min(ceil<unsigned>(m, nonKDim), chosen[1]);
-  if (!scaleB && scaleA)
-    chosen[1] = std::min(ceil<unsigned>(n, nonKDim), chosen[0]);
-  return chosen;
 }
 
 class BlockedToMFMA : public OpRewritePattern<tt::DotOp> {

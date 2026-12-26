@@ -53,13 +53,6 @@ class MfmaSpec:
 
 
 @dataclass(frozen=True)
-class DotOperandSpec:
-    op_idx: int
-    parent: MfmaSpec
-    k_width: int
-
-
-@dataclass(frozen=True)
 class SliceSpec:
     dim: int
     parent: BlockedSpec | LinearSpec | MfmaSpec | SliceSpec
@@ -155,25 +148,6 @@ def parse_mfma(encoding):
         return None
 
 
-def dot_operand_encoding(spec: DotOperandSpec) -> str:
-    return (f'#ttg.dot_op<{{opIdx = {spec.op_idx}, parent = {mfma_encoding(spec.parent)}, '
-            f'kWidth = {spec.k_width}}}>')
-
-
-def parse_dot_operand(encoding):
-    if not isinstance(encoding, str) or not encoding.startswith('#ttg.dot_op<{'):
-        return None
-    op_idx = re.search(r'opIdx = (\d+)', encoding)
-    k_width = re.search(r'kWidth = (\d+)', encoding)
-    parent = re.search(r'parent = (#ttg\.amd_mfma<\{.*?\}>)', encoding, re.S)
-    if not (op_idx and k_width and parent):
-        return None
-    parsed = parse_mfma(parent.group(1))
-    if parsed is None:
-        return None
-    return DotOperandSpec(int(op_idx.group(1)), parsed, int(k_width.group(1)))
-
-
 def slice_encoding(spec: SliceSpec) -> str:
     printers = {BlockedSpec: blocked_encoding, LinearSpec: linear_encoding, MfmaSpec: mfma_encoding,
                 SliceSpec: slice_encoding}
@@ -197,17 +171,3 @@ def parse_slice(encoding):
 
 def is_power_of_two(n):
     return type(n) is int and n > 0 and n & (n - 1) == 0
-
-
-def axis_bits(extent) -> int:
-    """Bits of the power-of-two padded coverage of one axis extent."""
-    if not isinstance(extent, int) or extent < 1:
-        raise ValueError('Axis extents must be positive integers')
-    bits = max(extent - 1, 0).bit_length()
-    return bits
-
-
-def log2_exact(value) -> int:
-    if not isinstance(value, int) or value < 1 or value & (value - 1):
-        raise ValueError('Expected a positive power of two')
-    return value.bit_length() - 1

@@ -929,8 +929,7 @@ class CandidateCollection:
                 primary.append(row)
         yield primary, None
         if descriptors:
-            controls = identity_controls(self.variants.values(), source.options.get('num_warps', 4),
-                                         self.recipe_aliases, self._budget)
+            controls = identity_controls(self.variants.values(), self._budget)
             yield descriptors, controls
 
     def iter_kernel_plans(self, call_id=None):
@@ -964,8 +963,7 @@ class CandidateCollection:
         snapshots = {(options['num_warps'], context.structural_mode): context.shared
                      for _, context, options in self.spaces.get(source.id, ())
                      if getattr(context, 'shared', None) is not None}
-        return deferred_singletons(variants, source.options.get('num_warps', 4),
-                                   self.recipe_aliases, self.typed_intents, self._budget,
+        return deferred_singletons(variants, self.recipe_aliases, self.typed_intents, self._budget,
                                    shared_snapshots=snapshots)
 
     def iter_operator_plans(self):

@@ -1,5 +1,4 @@
 """Focused graph/coordination regressions; no model, device or answer corpus."""
-import copy
 import importlib
 import unittest
 from _support import PACKAGE_NAME, load_package

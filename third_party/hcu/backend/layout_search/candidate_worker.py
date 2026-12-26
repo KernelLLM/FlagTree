@@ -1,6 +1,6 @@
 """Isolated native compiler for model-free candidate collections."""
 import argparse
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import json
 from pathlib import Path
 import resource

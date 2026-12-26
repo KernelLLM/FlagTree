@@ -3,7 +3,6 @@ from __future__ import annotations
 import fcntl
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path

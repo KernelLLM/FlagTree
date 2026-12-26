@@ -4,14 +4,13 @@ from contextlib import ExitStack, contextmanager
 from collections import Counter
 from dataclasses import asdict
 from .outcome import WinnerBundle, record_selection, terminal_report
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 import json
 import os
 import time
 from . import _require_enabled
-from .contracts import ContractError,KernelPlan,OperatorGraph,identity
-from .compiler import LoweredVariant,file_sha256
+from .contracts import ContractError, OperatorGraph, identity
+from .compiler import file_sha256
 from .candidates import CandidateLimits,CandidateCollection,CandidateBudgetExceeded,CandidateWorkers,CANDIDATE_POLICY
 from .sources import KernelSource
 from .selection import Choice,select_prediction
@@ -57,12 +56,6 @@ def stage_timing(timings, stage):
         yield
     finally:
         timings[stage] = timings.get(stage, 0.) + time.monotonic() - start
-
-def executable_key(artifact):
-    from .compiler import executable_identity
-    abi=artifact.directory/'kernel-abi.json'
-    if not abi.is_file():raise ContractError('Executable equivalence requires the actual exported ABI')
-    return executable_identity(file_sha256(artifact.directory/'kernel.amdgcn'),json.loads(abi.read_text()),artifact.metadata)
 
 
 class OperatorSearch:

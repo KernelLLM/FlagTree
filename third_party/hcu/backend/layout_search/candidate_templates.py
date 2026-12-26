@@ -3,7 +3,7 @@
 Each template expands into ordered Proposal values before propagation.
 A failed memory profile can explicitly decompose into validated source pins.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from .candidate_intents import (BoundaryContract, SourceKind, TemplateIntent,
                                 TemplateKind, VariantKey, OwnerClaim)
 from .candidate_rules import RuleAttribution

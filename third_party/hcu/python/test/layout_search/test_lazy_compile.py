@@ -1,15 +1,10 @@
-import copy
-import hashlib
 import importlib
 import itertools
 import json
 from pathlib import Path
-import random
-import socket
 import tempfile
 from types import SimpleNamespace
 import unittest
-from concurrent.futures import Future
 from unittest.mock import patch
 from _support import PACKAGE_NAME,load_package,selection_evidence
 load_package()
@@ -19,7 +14,7 @@ runtime=importlib.import_module(PACKAGE_NAME+'.runtime')
 search=importlib.import_module(PACKAGE_NAME+'.search')
 adapter=importlib.import_module(PACKAGE_NAME+'.model_adapter')
 worker=importlib.import_module(PACKAGE_NAME+'.model_worker')
-from test_model_boundary import select,request,good,bad
+from test_model_boundary import request
 
 
 class ToyCollection:

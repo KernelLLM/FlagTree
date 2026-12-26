@@ -6,7 +6,7 @@ This is a supported-language boundary, not a security sandbox for hostile code.
 """
 from __future__ import annotations
 import ast
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import inspect
 import math
 import operator

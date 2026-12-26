@@ -1,8 +1,7 @@
 import copy,importlib,json
 from pathlib import Path
-from types import SimpleNamespace
 import tempfile,unittest
-from _support import PACKAGE_NAME,load_package
+from _support import load_package
 load_package()
 protocol=importlib.import_module('cost_model_ttgir.compiler_graph')
 store=importlib.import_module('cost_model_ttgir.storage')

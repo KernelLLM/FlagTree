@@ -1,9 +1,7 @@
 import importlib
-from dataclasses import asdict
 from pathlib import Path
-from types import SimpleNamespace
 import tempfile,unittest
-from unittest.mock import Mock,patch
+from unittest.mock import patch
 from _support import PACKAGE_NAME,load_package
 load_package()
 c=importlib.import_module(PACKAGE_NAME+'.contracts')

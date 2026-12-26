@@ -24,9 +24,9 @@ def variant(name, waves=4, *, mode='identity', late=False, tag='test', argument=
                                        native_verification={'final_layout_verified': True})
 
 
-def deferred(rows, *, original=4, aliases=None, actions=None, snapshots=None):
-    return admission.deferred_singletons(rows, original, aliases or {}, actions or {},
-                                         lambda: None, shared_snapshots=snapshots)
+def deferred(rows, *, aliases=None, actions=None, snapshots=None):
+    return admission.deferred_singletons(rows, aliases or {}, actions or {}, lambda: None,
+                                         shared_snapshots=snapshots)
 
 
 class OperatorAdmissionTests(unittest.TestCase):
@@ -90,7 +90,7 @@ class OperatorAdmissionTests(unittest.TestCase):
 
         def trials(rows, references):
             pending = {v.plan.id: v for v in rows}
-            controls = admission.identity_controls(references, 4, {}, lambda: None)
+            controls = admission.identity_controls(references, lambda: None)
             return list(admission.shared_trials(pending, {}, Snapshot(), controls, lambda: None))
 
         rows = [a, b, descriptor]
@@ -100,13 +100,13 @@ class OperatorAdmissionTests(unittest.TestCase):
         self.assertFalse(trials(rows, originals[:1]))
         self.assertFalse(trials(rows, [originals[0], replace(originals[1], native_verification=None)]))
 
-    def test_recipe_name_and_wave_ratio_cannot_veto_a_valid_edit(self):
+    def test_recipe_name_cannot_veto_a_valid_16_wave_edit(self):
         for family in ('wave:split-m', 'wave:split-n', 'record:shared-atomic-interface',
                        'propagated:coherent:input:structured:compute-io-direction'):
             with self.subTest(family=family):
                 control = variant(family, 16, late=True, tag='late')
                 row = variant(family, 16, late=True, mode='shared-linear@op3')
-                self.assertFalse(deferred([control, row], original=1))
+                self.assertFalse(deferred([control, row]))
 
     def test_dense_cover_keeps_each_port_and_ignores_arrival_order(self):
         rows = []

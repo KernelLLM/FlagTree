@@ -1,7 +1,5 @@
 import importlib
-import itertools
 import unittest
-from unittest.mock import patch
 from _support import PACKAGE_NAME, load_package, selection_evidence
 load_package()
 c = importlib.import_module(PACKAGE_NAME + '.contracts')

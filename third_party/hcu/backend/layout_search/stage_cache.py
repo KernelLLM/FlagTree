@@ -94,12 +94,6 @@ class StageCache:
             raise ContractError('Compiler cache entry must be a directory')
         return True
 
-    def peek(self, stage, inputs):
-        """Acquire an already sealed entry, never manufacture a cache miss."""
-        if self.root is None: return None
-        key = self.key(stage, inputs); entry = self._entry(stage, key)
-        return self._read(entry, stage, key) if self._published(entry) else None
-
     def _publish(self, entry, stage, key, value):
         if not isinstance(value, dict) or not value:
             raise ContractError('Empty compiler cache computation')
