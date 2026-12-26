@@ -137,13 +137,9 @@ class CandidateWorkers:
                 self.in_flight -= 1
 
     def _execute(self, request, task):
-        task_deadline=self.deadline
-        task_deadline=min(task_deadline,time.monotonic()+self.task_seconds)
+        task_deadline = min(self.deadline, time.monotonic() + self.task_seconds)
         request = dict(request, progress_path=str(task / 'progress.json'), partial_path=str(task/'partial.json'), deadline=task_deadline)
         write_record(task / 'request.json', request, compact=True)
-        command = [sys.executable, '-m', 'triton.backends.hcu.layout_search.candidate_worker',
-                   '--request', str(task / 'request.json'), '--response', str(task / 'response.json')]
-        environment = dict(os.environ, HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='')
         begin = time.monotonic()
         if self.worker_mode == 'persistent':
             from .persistent_workers import NativeWorkerPool
@@ -151,12 +147,11 @@ class CandidateWorkers:
                 if self.closed: raise CandidateBudgetExceeded('Candidate worker collection is closed')
                 check_deadline(self.deadline)
                 if self.pool is None:
-                    self.pool = NativeWorkerPool(self.server_directory, size=self.worker_count, environment=environment)
+                    self.pool = NativeWorkerPool(self.server_directory, size=self.worker_count)
                 pool = self.pool
             try:
-                affinity = {'preferred_pid': request['preferred_worker_pid']} if request.get('preferred_worker_pid') else {}
                 acknowledgement = pool.execute(task / 'request.json', task / 'response.json',
-                    task / 'worker.log', deadline=task_deadline, **affinity)
+                    task / 'worker.log', deadline=task_deadline, preferred_pid=request.get('preferred_worker_pid'))
                 status = acknowledgement['returncode']
             except TimeoutError as error:
                 write_record(task / 'status.json', {'status': 'timed_out', 'returncode': None,
@@ -178,6 +173,9 @@ class CandidateWorkers:
                 raise
         else:
             from .persistent_workers import process_identity, terminate_process_group
+            command = [sys.executable, '-m', 'triton.backends.hcu.layout_search.candidate_worker',
+                       '--request', str(task / 'request.json'), '--response', str(task / 'response.json')]
+            environment = dict(os.environ, HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='')
             with (task / 'worker.log').open('wb') as log:
                 with self.dispatch_lock:
                     if self.closed: raise CandidateBudgetExceeded('Candidate worker collection is closed')
@@ -267,7 +265,8 @@ class CandidateVariant:
 
 
 class CandidateCollection:
-    def __init__(self, graph, sources, directory, limits=None, *, deadline=None, workspace=None, native_pool=None):
+    def __init__(self, graph, sources, directory, limits=None, *, deadline=None, workspace=None, native_pool=None,
+                 worker_count=2):
         self.limits = limits or CandidateLimits()
         self.deadline = time.monotonic() + self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(self.deadline)
@@ -289,7 +288,7 @@ class CandidateCollection:
             if sources[call.id].options.get('arch', 'gfx936') != 'gfx936':
                 raise ContractError('Candidate generation supports gfx936 only')
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.workers = CandidateWorkers(self.deadline, self.directory / 'workers',
+        self.workers = CandidateWorkers(self.deadline, self.directory / 'workers', worker_count=worker_count,
                                         task_seconds=self.limits.native_task_seconds, workspace=workspace, pool=native_pool)
         self.spaces = {}; self.variants = {}; self.originals = {}; self.exhausted = set()
         self.interface_changes = {}

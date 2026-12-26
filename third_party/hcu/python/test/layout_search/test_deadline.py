@@ -150,7 +150,7 @@ child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])
 Path(__file__).with_name('child-pid').write_text(str(child.pid))
 time.sleep(30)
 ''')
-            worker=model_service.ModelService(root,1,'fast')
+            worker=model_service.ModelService(root,1)
             begin=time.monotonic()
             try:
                 with self.assertRaises(TimeoutError):

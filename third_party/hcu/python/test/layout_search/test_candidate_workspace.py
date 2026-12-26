@@ -21,7 +21,9 @@ def test_search_keeps_verified_inputs_until_workers_close(tmp_path, monkeypatch,
     closed = []
 
     class Collection:
-        def __init__(self, graph, sources, directory, limits, *, deadline, workspace=None):
+        def __init__(self, graph, sources, directory, limits, *, deadline, workspace=None, native_pool, worker_count):
+            assert worker_count == 1
+            assert native_pool is None
             self.staged = workspace is not None
             directory.mkdir(exist_ok=True)
             self.ir = directory / 'final.ttgir'
@@ -40,7 +42,7 @@ def test_search_keeps_verified_inputs_until_workers_close(tmp_path, monkeypatch,
     report = {'timings_seconds': {}, 'diagnostics': []}
     directory = tmp_path / 'candidates'
     with ExitStack() as lifetime:
-        collection, plans = search.OperatorSearch()._collect(
+        collection, plans = search.OperatorSearch(lowering_jobs=1)._collect(
             None, {}, directory, work_deadline=1e12, deadline=1e12, staged=True, report=report, lifetime=lifetime)
         assert plans == ['plan']
         assert collection.ir.read_text() == 'sealed IR'

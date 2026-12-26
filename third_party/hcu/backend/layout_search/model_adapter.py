@@ -109,7 +109,7 @@ class OperatorModelAdapter:
     def preload(self, deadline):
         if self.persistent:
             from .persistent_model import preload
-            preload(Path(__file__).parent, self.model_jobs, self.output_mode, deadline)
+            preload(Path(__file__).parent, self.model_jobs, deadline)
 
     def begin_search(self, *, deadline):
         from .export_snapshot import ExportSnapshot

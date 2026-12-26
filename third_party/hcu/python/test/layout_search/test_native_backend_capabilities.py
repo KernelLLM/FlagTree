@@ -93,10 +93,12 @@ class BackendCapabilityTests(unittest.TestCase):
         return result, json.loads(raw)
 
     def lower(self, module):
+        from triton.backends.hcu.layout_search.pipeline import make_verified_llir
+
         metadata = dict(self.options.__dict__)
         clone = self.hcu.layout.clone(module)
         clone.context = self.context
-        llir = self.backend.make_llir(clone, metadata, self.options, _layout_candidate=True)
+        llir = make_verified_llir(clone, metadata, self.options)
         assembly = self.backend.make_amdgcn(llir, metadata, self.options)
         self.assertIn('.amdgpu', assembly)
         return assembly

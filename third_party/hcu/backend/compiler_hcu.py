@@ -442,7 +442,7 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_ttgir(mod, metadata, options):
+    def _prepare_ttgir(mod, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse node transfers before inserting the implicit runtime arguments,
@@ -468,26 +468,10 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_process_shared_memory_hint(pm)  # flagtree hints
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
-        # begin flagtree tle
-        tle.passes.add_select_encodings(pm)
-        tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
-        tle.passes.add_optimize_local_pointer_stores(pm)
-        # end flagtree tle
-        hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
-                                                 options.mmac_layout_force)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        if options.optimize_epilogue:
-            hcu.passes.ttgpuir.add_optimize_epilogue(pm)
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+        return pm
 
-        hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-
-        hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
-
+    @staticmethod
+    def _schedule_ttgir_loops(pm, options):
         passes.ttgpuir.add_fuse_nested_loops(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttir.add_triton_licm(pm)
@@ -520,6 +504,44 @@ class HIPBackend(BaseBackend):
         if options.schedule_hint.lower() != "none":
             for hint in options.schedule_hint.split(","):
                 hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
+        return use_block_pingpong
+
+    @staticmethod
+    def _add_buffer_ops(pm, options):
+        if knobs.hcu.use_buffer_ops:
+            hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
+            passes.common.add_canonicalizer(pm)
+            hcu.passes.ttgpuir.add_convert_to_buffer_ops(
+                pm,
+                options.arch,
+                knobs.hcu.use_buffer_atomics,
+                knobs.hcu.buffer_ops_analyze_small_tensor_range,
+            )
+
+    @staticmethod
+    def make_ttgir(mod, metadata, options):
+        pm = HIPBackend._prepare_ttgir(mod, options)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_optimize_thread_locality(pm)
+        # begin flagtree tle
+        tle.passes.add_select_encodings(pm)
+        tle.passes.add_insert_local_pointer_barriers(pm)
+        tle.passes.add_optimize_local_pointer_loads(pm)
+        tle.passes.add_optimize_local_pointer_stores(pm)
+        # end flagtree tle
+        hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
+                                                 options.mmac_layout_force)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        if options.optimize_epilogue:
+            hcu.passes.ttgpuir.add_optimize_epilogue(pm)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+
+        hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+
+        hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
+
+        use_block_pingpong = HIPBackend._schedule_ttgir_loops(pm, options)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
@@ -543,16 +565,7 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
             hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
 
-        if knobs.hcu.use_buffer_ops:
-            hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
-            passes.common.add_canonicalizer(pm)
-            hcu.passes.ttgpuir.add_convert_to_buffer_ops(
-                pm,
-                options.arch,
-                knobs.hcu.use_buffer_atomics,
-                knobs.hcu.buffer_ops_analyze_small_tensor_range,
-            )
-
+        HIPBackend._add_buffer_ops(pm, options)
         hcu.passes.ttgpuir.add_fold_true_cmpi(pm)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
@@ -560,24 +573,13 @@ class HIPBackend(BaseBackend):
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
-        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
-        return mod
-
-
+        return HIPBackend._ttgir_metadata(mod, metadata)
 
     @staticmethod
     def _ttgir_metadata(mod, metadata):
         metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
-
-    @staticmethod
-    def validate_layout_search_options(options):
-        if (options.arch != 'gfx936' or options.warp_size != 64 or options.num_ctas != 1
-                or options.wasp_enabled or options.wdra_enabled or is_in_thread_transpose_enabled(options.arch)
-                or COMMON_IR_ENABLED or DistributedRtContext().is_lite_mode):
-            raise ValueError("Unsupported HCU layout search configuration")
 
     @staticmethod
     def gluon_to_ttgir(src, metadata, options):
@@ -597,8 +599,18 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_llir(src, metadata, options, *, _layout_candidate=False):
-        mod = src
+    def make_llir(src, metadata, options):
+        pm = HIPBackend._prepare_llir(src, options)
+        from .deferred_raw import deferred_raw_materialize, finish_deferred_raw_materialize
+        deferred_raw_materialize(src, pm)
+        kernel_name = HIPBackend._add_llvm_conversion(pm, src, metadata, options)
+        pm.run(src, 'make_llir')
+        finish_deferred_raw_materialize()
+        HIPBackend._extract_debug_variables(src)
+        return HIPBackend._translate_llvm(src, metadata, options, kernel_name)
+
+    @staticmethod
+    def _prepare_llir(mod, options):
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -616,11 +628,10 @@ class HIPBackend(BaseBackend):
 
         hcu.passes.ttgpuir.add_allocate_shared_memory(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
-        if _layout_candidate:
-            from .layout_search import pipeline as continuation
-        else:
-            from .deferred_raw import deferred_raw_materialize, finish_deferred_raw_materialize
-            deferred_raw_materialize(mod, pm)
+        return pm
+
+    @staticmethod
+    def _add_llvm_conversion(pm, mod, metadata, options):
         # Before inline: remember tle.raw so make_amdgcn can opt into dcc.
         metadata["hcu_tle_raw"] = "tle.dsl_region" in str(mod)
         tle.raw_passes.add_tle_dsl_region_inline(pm)
@@ -673,12 +684,10 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_builtin_func_to_llvmir(pm, __HIP_FTZ)
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
-        if _layout_candidate:
-            continuation.run_verified_conversion(pm, mod, metadata)
-        else:
-            pm.run(mod, 'make_llir')
-            finish_deferred_raw_materialize()
+        return kernel_name
 
+    @staticmethod
+    def _extract_debug_variables(mod):
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
             if not knobs.compilation.disable_line_info:
@@ -697,12 +706,12 @@ class HIPBackend(BaseBackend):
             passes.llvmir.add_di_local_variable(pm)
             pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
 
+    @staticmethod
+    def _translate_llvm(src, metadata, options, kernel_name):
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
-        if _layout_candidate:
-            hcu.layout.reconcile_casts(mod)
         llvm.init_targets()
         context = llvm.context()
-        llvm_mod = llvm.to_module(mod, context)
+        llvm_mod = llvm.to_module(src, context)
         hcu.attach_target_triple(llvm_mod)
         target_features = ''
         if knobs.compilation.enable_asan:

@@ -32,7 +32,8 @@ def registrations(path, flags, *, planned=False):
     backend = next(c for c in module.body if isinstance(c, ast.ClassDef) and c.name == 'HIPBackend')
     backend.bases.clear()
     backend.body = [fn for fn in backend.body if isinstance(fn, ast.FunctionDef)
-                    and fn.name in ('make_ttgir', '_ttgir_metadata', 'validate_layout_search_options')]
+                    and fn.name in ('make_ttgir', '_prepare_ttgir', '_schedule_ttgir_loops',
+                                    '_add_buffer_ops', '_ttgir_metadata')]
     cfg = SimpleNamespace(use_async_copy=asynchronous, use_buffer_ops=buffer, use_buffer_atomics=True,
                           buffer_ops_analyze_small_tensor_range=False)
     env = {key: Recorder(trace, key) for key in ('ir', 'tle', 'passes', 'hcu')}

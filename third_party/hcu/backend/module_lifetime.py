@@ -1,9 +1,12 @@
 """Ownership for selected HCU code objects and the graphs that use them."""
 
 from contextvars import ContextVar
+from functools import partial
 import logging
 import os
 import sys
+
+from triton.compiler.compiler import CompiledKernel
 
 
 _capture = ContextVar('hcu_module_capture', default=None)
@@ -17,6 +20,24 @@ def _retire(unload, module, device, launched):
         # The driver must not unload if synchronization fails. A poisoned
         # context (or its already-destroyed device) is left to process cleanup.
         _log.warning('Unable to retire selected HCU module on device %s', device, exc_info=True)
+
+
+class SelectedKernel(CompiledKernel):
+    """Keep independently loaded code alive for as long as its launcher."""
+
+    def _load_binary(self, utils, device, check_threads):
+        launcher, self._run = self._run, None
+        module, function, n_regs, n_spills, max_threads = utils.load_owned_binary(
+            self.name, self.kernel, self.metadata.shared, device)
+        try:
+            check_threads(max_threads)
+            owner = HIPModule(module, device, utils.unload_binary, utils.is_stream_capturing)
+        except BaseException:
+            _retire(utils.unload_binary, module, device, False)
+            raise
+        self._run = partial(owner.launch, launcher)
+        self.module, self.function = module, function
+        self.n_regs, self.n_spills, self.n_max_threads = n_regs, n_spills, max_threads
 
 
 class HIPModule:
@@ -34,6 +55,11 @@ class HIPModule:
         self._is_capturing = is_capturing
         self._launched = self._pinned = False
         self._module = module
+
+    def launch(self, launcher, grid_x, grid_y, grid_z, stream, *args):
+        if grid_x and grid_y and grid_z:
+            self.track_launch(stream)
+        return launcher(grid_x, grid_y, grid_z, stream, *args)
 
     def track_launch(self, stream):
         self._launched = True

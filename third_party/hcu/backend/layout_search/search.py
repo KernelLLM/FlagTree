@@ -94,8 +94,6 @@ class OperatorSearch:
 
     def _collect(self, graph, sources, directory, *, work_deadline, deadline, staged, report, lifetime,
                  native_pool=None):
-        staged = (staged and self.collection_factory is CandidateCollection and
-                  os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent')
         timings = report['timings_seconds']
         begin = time.monotonic()
         while True:
@@ -104,8 +102,8 @@ class OperatorSearch:
             workspace = lifetime.enter_context(CandidateWorkspace(directory, enabled=staged))
             try:
                 options = {'workspace': workspace} if workspace.staged else {}
-                if native_pool is not None:
-                    options['native_pool'] = native_pool
+                if self.collection_factory is CandidateCollection:
+                    options.update(native_pool=native_pool, worker_count=self.lowering_jobs)
                 collection = self.collection_factory(graph, sources, directory, self.limits,
                                                      deadline=work_deadline, **options)
                 close = getattr(collection, 'close', None)
@@ -191,8 +189,9 @@ class OperatorSearch:
                 model.input_facts = resolve_input_facts(graph, directory, source=model.input_facts, deadline=work_deadline)
                 report['input_facts'] = {'sha256': model.input_facts.digest}
             native_pool = None
-            if (captured_model and self.collection_factory is CandidateCollection
-                    and os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent'):
+            staged = (captured_model and self.collection_factory is CandidateCollection
+                      and os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent')
+            if staged:
                 from .persistent_workers import NativeWorkerPool
                 native_pool = lifetime.enter_context(NativeWorkerPool(
                     directory / 'candidate-worker-logs', size=self.lowering_jobs, preload=True))
@@ -220,7 +219,7 @@ class OperatorSearch:
                         status='fallback_baseline_unjudged' if baseline_ineligible else 'fallback_baseline_incomplete')
             check_deadline(work_deadline)
             collection, plans = self._collect(graph, sources, directory / 'candidates',
-                work_deadline=work_deadline, deadline=deadline, staged=captured_model, report=report, lifetime=lifetime,
+                work_deadline=work_deadline, deadline=deadline, staged=staged, report=report, lifetime=lifetime,
                 native_pool=native_pool)
             check_deadline(deadline)
             baseline_plan=None

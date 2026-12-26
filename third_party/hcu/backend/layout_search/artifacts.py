@@ -1,6 +1,5 @@
 """Acquire verified layout artifacts and finalize their binaries."""
 from __future__ import annotations
-from contextlib import nullcontext
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -86,16 +85,16 @@ def finalize_selected_binary(directory, *, deadline=None, workers=None, selectio
         # Linking may enter Native code or wait for clang/cache locks. Reuse
         # compiler isolation so the same search deadline can cancel descendants.
         check_deadline(deadline)
+        request = {'schema': 'hcu-candidate-worker.v1', 'phase': 'finalize-binary', 'selection': selection,
+                   'artifact_directory': str(directory.resolve())}
         if workers is None:
-            import tempfile
+            from tempfile import TemporaryDirectory
             from .candidates import CandidateWorkers
-            log_root = Path(tempfile.mkdtemp(prefix='binary-finalization-', dir=directory))
-            scope = CandidateWorkers(deadline, log_root, worker_count=1)
+            with TemporaryDirectory(prefix='binary-finalization-', dir=directory) as log_root:
+                with CandidateWorkers(deadline, log_root, worker_count=1) as active:
+                    result = active.run(request)
         else:
-            scope = nullcontext(workers)
-        with scope as active:
-            result = active.run({'schema': 'hcu-candidate-worker.v1', 'phase': 'finalize-binary', 'selection': selection,
-                                 'artifact_directory': str(directory.resolve())})
+            result = workers.run(request)
         check_deadline(deadline)
         return Path(result['binary'])
     from .compiler import finalize_variant_binary

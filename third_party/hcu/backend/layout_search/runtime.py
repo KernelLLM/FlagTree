@@ -8,10 +8,11 @@ from .contracts import ContractError
 
 def load_selected_variant(directory):
     """Caller must hold the appropriate GPU coordination lock before preflight."""
-    from triton.compiler.compiler import IRSource, CompiledKernel
+    from triton.compiler.compiler import IRSource
     from triton._C.libtriton import ir
     from triton.backends.compiler import GPUTarget
     from triton.backends.hcu.compiler import HIPBackend
+    from ..module_lifetime import SelectedKernel
     from .compiler import check_lds_capacity
     lowered = read_verified_variant(directory)
     check_lds_capacity(lowered.metadata)
@@ -26,7 +27,7 @@ def load_selected_variant(directory):
              'kernel.llir': str(lowered.directory / 'kernel.llir'),
              'kernel.amdgcn': str(lowered.directory / 'kernel.amdgcn'),
              'kernel.hsaco': str(binary)}
-    kernel = CompiledKernel(source, group, lowered.id, manage_module=True)
+    kernel = SelectedKernel(source, group, lowered.id)
     kernel._init_handles()  # Resource/loading preflight, not kernel execution.
     return kernel
 

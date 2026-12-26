@@ -236,16 +236,15 @@ class BenchmarkSession:
         self.reference = self.contender = None
 
     def _capture(self, result):
+        from .automatic_fixture import replay
+
         self.reference._load()
         self.contender._load()
         self.graphs = {}
         stamp = _external_event_recorder()
-        if hasattr(self.snapshot, 'launches'):
-            self.reference._load()
-            self.contender._load()
+        captured = hasattr(self.snapshot, 'launches')
         for name, prepared in (('main', self.reference), ('model', self.contender)):
-            from .automatic_fixture import replay
-            invoke = (lambda: replay(prepared, self.snapshot)) if hasattr(self.snapshot, 'launches') else (
+            invoke = (lambda: replay(prepared, self.snapshot)) if captured else (
                 lambda: prepared(**self.snapshot.inputs))
             graph = _TimedGraph(invoke, self.snapshot, self.stream, stamp)
             self.graphs[name] = graph
@@ -254,7 +253,7 @@ class BenchmarkSession:
             graph.replay()
             self.stream.synchronize()
             try:
-                if name == 'main' and not hasattr(self.snapshot, 'launches'):
+                if name == 'main' and not captured:
                     self.snapshot.reference()
                 else:
                     self.snapshot.compare(tolerances=self.tolerances)

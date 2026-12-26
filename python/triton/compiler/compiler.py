@@ -473,12 +473,6 @@ def _raise_error(err, *args, **kwargs):
     raise copy.deepcopy(err)
 
 
-def _launch_owned(owner, launcher, grid_x, grid_y, grid_z, stream, *args):
-    if grid_x and grid_y and grid_z:
-        owner.track_launch(stream)
-    return launcher(grid_x, grid_y, grid_z, stream, *args)
-
-
 class CompiledKernel:
 
     # flagtree: compatibility for Torch Inductor versions that still read launch hooks
@@ -486,7 +480,7 @@ class CompiledKernel:
     launch_enter_hook = knobs.runtime.launch_enter_hook
     launch_exit_hook = knobs.runtime.launch_exit_hook
 
-    def __init__(self, src, metadata_group, hash, *, options=None, manage_module=False):
+    def __init__(self, src, metadata_group, hash, *, options=None):
         from collections import namedtuple
         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
         metadata = json.loads(metadata_path.read_text())
@@ -512,6 +506,7 @@ class CompiledKernel:
             self.options = options
         self.hash = hash
         self.name = self.metadata.name
+        # stores the text of each level of IR that was generated during compilation
         asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
         binary_ext = backend.binary_ext
         self.asm = AsmDict({
@@ -526,7 +521,6 @@ class CompiledKernel:
         self.module = None
         self.function = None
         self._run = None
-        self._manage_module = manage_module
 
     def _get_kernel_driver(self):
         """Return the runtime driver paired with this kernel's compile target."""
@@ -549,9 +543,7 @@ class CompiledKernel:
         device = driver.active.get_current_device()
         kernel_driver = self._get_kernel_driver()
         # create launcher
-        launcher = kernel_driver.launcher_cls(self.src, self.metadata)
-        if not self._manage_module:
-            self._run = launcher
+        self._run = kernel_driver.launcher_cls(self.src, self.metadata)
         max_shared = max_shared_mem(device)
         # not enough shared memory to run the kernel
         if self.metadata.shared > max_shared:
@@ -563,48 +555,21 @@ class CompiledKernel:
                 raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))
         if knobs.runtime.kernel_load_start_hook is not None:
             knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
-        # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
-        if self._manage_module:
-            self._load_owned(kernel_driver.utils, launcher, device, raise_)
-        else:
-            self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = kernel_driver.utils.load_binary(
-                self.name, self.kernel, self.metadata.shared, device)
-            warp_size = self.metadata.target.warp_size
-            if self.metadata.num_warps * warp_size > self.n_max_threads \
-                    and self.metadata.target.backend != "maca":  # flagtree metax
-                raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
+
+        def check_threads(max_threads):
+            threads = self.metadata.num_warps * self.metadata.target.warp_size
+            if threads > max_threads and self.metadata.target.backend != "maca":  # flagtree metax
+                raise_(OutOfResources(threads, max_threads, "threads"))
+
+        self._load_binary(kernel_driver.utils, device, check_threads)
         if knobs.runtime.kernel_load_end_hook is not None:
             knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
 
-    def _load_owned(self, utils, launcher, device, raise_):
-        """Publish independently owned handles only after resource checks."""
-        own_module = utils.own_binary
-        load = getattr(utils, "load_owned_binary", utils.load_binary)
-        module, function, n_regs, n_spills, n_max_threads = load(
+    def _load_binary(self, utils, device, check_threads):
+        # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
+        self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = utils.load_binary(
             self.name, self.kernel, self.metadata.shared, device)
-
-        def discard():
-            unload = getattr(utils, 'unload_binary', None)
-            if unload is not None:
-                try:
-                    unload(module, device, False)  # No published function, no outstanding launch.
-                except Exception as cleanup_error:
-                    import logging
-                    logging.getLogger(__name__).warning('Could not unload rejected GPU module: %s', cleanup_error)
-
-        warp_size = self.metadata.target.warp_size
-        if self.metadata.num_warps * warp_size > n_max_threads and getattr(self.metadata.target, "backend", None) != "maca":
-            error = OutOfResources(self.metadata.num_warps * warp_size, n_max_threads, "threads")
-            discard()
-            raise_(error)
-        try:
-            owner = own_module(module, device)
-        except Exception:
-            discard()
-            raise
-        self.module, self.function = module, function
-        self.n_regs, self.n_spills, self.n_max_threads = n_regs, n_spills, n_max_threads
-        self._run = functools.partial(_launch_owned, owner, launcher)
+        check_threads(self.n_max_threads)
 
     @property
     def run(self):

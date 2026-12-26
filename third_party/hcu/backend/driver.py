@@ -200,11 +200,6 @@ class HIPUtils(object):
         global PyTDMDescriptor
         PyTDMDescriptor = mod.PyTDMDescriptor
 
-    def own_binary(self, module, device):
-        from .module_lifetime import HIPModule
-        return HIPModule(module, device, self.unload_binary, self.is_stream_capturing)
-
-
 # -------------------- Launcher ----------------------------
 def ty_to_cpp(ty):
     if ty.startswith('*'):

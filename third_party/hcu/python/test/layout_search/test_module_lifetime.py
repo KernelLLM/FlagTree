@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from triton.backends.hcu.module_lifetime import HIPModule, capture_graph
+from triton.backends.hcu.module_lifetime import HIPModule, SelectedKernel, capture_graph
 from triton.compiler import compiler
 from triton.runtime.build import compile_module_from_src
 from triton.runtime.errors import OutOfResources
@@ -19,8 +19,8 @@ from triton.runtime.errors import OutOfResources
 def test_module_cleanup_waits_for_last_launcher_reference(monkeypatch):
     unload = Mock()
     launch = Mock()
-    utils = SimpleNamespace(load_binary=lambda *_: (9, 10, 8, 0, 256),
-        own_binary=lambda module, device: HIPModule(module, device, unload, lambda _: False))
+    utils = SimpleNamespace(load_owned_binary=lambda *_: (9, 10, 8, 0, 256),
+                            unload_binary=unload, is_stream_capturing=lambda _: False)
     kernel = fake_kernel(monkeypatch, utils, launch, warps=4)
     kernel._init_handles()
     run = kernel[(1, 1, 1)]
@@ -34,24 +34,23 @@ def test_module_cleanup_waits_for_last_launcher_reference(monkeypatch):
     unload.assert_called_once_with(9, 3, True)
 
 
-def fake_kernel(monkeypatch, utils, launch, *, warps):
+def fake_kernel(monkeypatch, utils, launch, *, warps, kernel_type=SelectedKernel):
     monkeypatch.setattr(compiler.driver, '_active', SimpleNamespace(get_current_device=lambda: 3))
     monkeypatch.setattr(compiler, 'max_shared_mem', lambda _: 1024)
-    kernel = compiler.CompiledKernel.__new__(compiler.CompiledKernel)
+    kernel = kernel_type.__new__(kernel_type)
     kernel._get_kernel_driver = lambda: SimpleNamespace(utils=utils, launcher_cls=lambda *_: launch)
     kernel.module = kernel.function = kernel._run = kernel.src = None
-    kernel.metadata = SimpleNamespace(shared=0, target=SimpleNamespace(warp_size=64), num_warps=warps)
+    kernel.metadata = SimpleNamespace(shared=0, target=SimpleNamespace(backend='hip', warp_size=64), num_warps=warps)
     kernel.kernel = b'hsaco'
     kernel.name = 'test'
     kernel.hash = 'hash'
     kernel.metadata_group = {}
     kernel.packed_metadata = ()
-    kernel._manage_module = True
     return kernel
 
 
 def test_thread_limit_discards_unpublished_module_and_caches_error(monkeypatch):
-    utils = SimpleNamespace(load_binary=lambda *_: (9, 10, 8, 0, 256), own_binary=Mock(), unload_binary=Mock())
+    utils = SimpleNamespace(load_owned_binary=Mock(return_value=(9, 10, 8, 0, 256)), unload_binary=Mock())
     kernel = fake_kernel(monkeypatch, utils, Mock(), warps=8)
     with pytest.raises(OutOfResources, match='threads'):
         kernel._init_handles()
@@ -59,22 +58,19 @@ def test_thread_limit_discards_unpublished_module_and_caches_error(monkeypatch):
         kernel.run()
     assert kernel.module is None and kernel.function is None
     utils.unload_binary.assert_called_once_with(9, 3, False)
-    utils.own_binary.assert_not_called()
+    utils.load_owned_binary.assert_called_once()
 
 
 def test_ordinary_kernel_does_not_enter_the_owned_loader(monkeypatch):
     utils = SimpleNamespace(load_binary=Mock(return_value=(9, 10, 8, 0, 256)),
-                            load_owned_binary=Mock(side_effect=AssertionError), own_binary=Mock(),
-                            unload_binary=Mock())
-    kernel = fake_kernel(monkeypatch, utils, Mock(), warps=8)
-    kernel._manage_module = False
-    kernel.metadata.target.backend = 'hip'
+                            load_owned_binary=Mock(side_effect=AssertionError), unload_binary=Mock())
+    kernel = fake_kernel(monkeypatch, utils, Mock(), warps=8, kernel_type=compiler.CompiledKernel)
     with pytest.raises(OutOfResources, match='threads'):
         kernel._init_handles()
     assert (kernel.module, kernel.function) == (9, 10)
     utils.load_binary.assert_called_once()
     utils.unload_binary.assert_not_called()
-    utils.own_binary.assert_not_called()
+    utils.load_owned_binary.assert_not_called()
 
 
 @pytest.mark.parametrize('status', (True, None))

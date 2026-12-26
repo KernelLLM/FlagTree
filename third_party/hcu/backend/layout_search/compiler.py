@@ -330,9 +330,10 @@ def _lower_verified_isa(original, directory, progress, context, codegen):
         return value
     def lower_llvm():
         # A stage cache hit does not need a parsed, mutable ModuleOp at all.
+        from .pipeline import make_verified_llir
         module = ir.parse_mlir_module(str(directory/'final.ttgir'), native_context)
         module.context = native_context
-        return backend.make_llir(module, metadata, options, _layout_candidate=True)
+        return make_verified_llir(module, metadata, options)
     llvm = stage('llvm', (directory/'final.ttgir').read_text(), lower_llvm)
     (directory/'kernel.llir').write_text(llvm)
     assembly = stage('amdgcn', llvm, lambda: backend.make_amdgcn(llvm, metadata, options))
@@ -386,7 +387,8 @@ class KernelCompiler:
         self.source = Path(source_ttir).resolve()
         self.source_identity = _file_identity(self.source)
         if not original_pipeline:
-            self.backend.validate_layout_search_options(self.options)
+            from .pipeline import validate_layout_search_options
+            validate_layout_search_options(self.options)
             check_search_scope(self.source.read_text())
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):
