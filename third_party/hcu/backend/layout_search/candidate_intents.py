@@ -260,9 +260,6 @@ class PlanOccurrence:
     canonical_plan_id: str | None = None
     aliases: tuple[str, ...] = ()
 
-    def record(self):
-        return asdict(self)
-
 
 @dataclass(frozen=True)
 class OperatorContract:

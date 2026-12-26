@@ -1,4 +1,5 @@
 """A real Native continuation must reuse its checked TTGIR, without a GPU."""
+import errno
 import os
 from pathlib import Path
 import tempfile
@@ -90,7 +91,12 @@ class VerifiedContinuationTests(unittest.TestCase):
                  patch.object(KernelCompiler,'prepare_selected_ir',side_effect=AssertionError('duplicate suffix')):
                 finished=continue_variant_isa(artifact.directory,root/'artifacts', session=session, selection=selection)
                 contexts = tuple(session.contexts.values())
-                repeated=continue_variant_isa(artifact.directory,root/'repeated', session=session, selection=selection)
+                with patch('os.link', side_effect=OSError(errno.EXDEV, 'separate scratch filesystem')):
+                    repeated = continue_variant_isa(artifact.directory, root / 'repeated', session=session,
+                                                    selection=selection)
+                for name in ('final.ttgir', 'kernel-abi.json', 'continuation.json'):
+                    self.assertEqual((repeated.directory / name).read_bytes(), (artifact.directory / name).read_bytes())
+                    self.assertFalse((repeated.directory / name).samefile(artifact.directory / name))
                 self.assertEqual(len(session.contexts), 1)
                 self.assertIs(next(iter(session.contexts.values()))[2], contexts[0][2])
                 self.assertEqual((repeated.directory/'kernel.amdgcn').read_bytes(),

@@ -137,32 +137,19 @@ def compute_ownership(catalog, graph):
 def restrict_compute_sources(catalog, ownership):
     """Drop redundant width catalogs before spending native closure requests."""
     from .candidate_regions import CandidateFacts
-    from .candidate_intents import adapt_source
-    from dataclasses import asdict
     facts = CandidateFacts(catalog, ownership=ownership)
     dominated = {op['id'] for op in catalog['operations'] if op['id'] not in ownership.get('derived_payload_loads', ()) and any(
         claim.owner in {'compute-transport', 'compute-publication', 'compute-collective'}
         for claim in facts.owners(op['id']))}
-    catalog['candidate_owner_claims'] = facts.record()['claims']
-    omitted = catalog.setdefault('preclosure_source_omissions', [])
     for op in catalog['operations']:
         if op['id'] not in dominated: continue
-        for side, ports in (('operand', op.get('operands', ())), ('result', op.get('results', ()))):
-            for index, p in enumerate(ports):
-                if not p.get('tensor'): continue
-                retained = []
-                for seed in p.get('candidates', ()):
-                    if seed['family'] in ('baseline', 'index-coalescing') or (
-                            op['id'] in ownership['owned_reductions'] and seed['family'] == 'reduction-record-subgroup'):
-                        retained.append(seed)
-                    else:
-                        omitted.append(dict(category='policy-omitted', phase='preclosure',
-                            operation=op['id'], side=side, index=index, seed=seed,
-                            intent=asdict(adapt_source(op, dict(p, candidates=(seed,)),
-                                (op['id'], side, index, seed['encoding']), seed['family'])),
-                            owners=[claim.id for claim in facts.owners(op['id'])],
-                            reason='complete-compute-interface', native_validation='not-requested'))
-                p['candidates'] = retained
+        retained = {'baseline', 'index-coalescing'}
+        if op['id'] in ownership.get('owned_reductions', ()):
+            retained.add('reduction-record-subgroup')
+        for ports in (op.get('operands', ()), op.get('results', ())):
+            for port in ports:
+                if port.get('tensor'):
+                    port['candidates'] = [seed for seed in port.get('candidates', ()) if seed['family'] in retained]
 
 
 class TensorDataflow:

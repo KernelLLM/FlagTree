@@ -107,10 +107,9 @@ def _input_key(function, arguments):
                      function.__module__, function.__qualname__, source, dependencies, specs, sizes))
 
 
-def _publish(prepared, temporary, destination):
+def _publish(prepared, temporary, destination, report):
     """Publish only the sealed frontend and the binary closure of the winner."""
     report_path = prepared.bundle.report_path
-    report = json.loads(report_path.read_text())
     pool = report.get('candidate_pool', {})
     lowering = report.get('lowering', {})
     summary = {
@@ -181,14 +180,15 @@ def _prepare(function, arguments, root, key):
             _LOG.info("HCU layout cache miss %s", error)
     with tempfile.TemporaryDirectory(prefix='prepare-', dir=root) as work:
         temporary = Path(work)
-        prepared = prepare_operator(function, arguments, temporary / 'search-run')
+        report = {}
+        prepared = prepare_operator(function, arguments, temporary / 'search-run', report=report)
         if prepared.extraction is None:
             _LOG.info("HCU layout official fallback %s", prepared.bundle.choice.reason)
             return prepared
         if dispatch_mode(prepared.bundle.choice) == 'bound_calls':
             prepared._load()
         try:
-            _publish(prepared, temporary, destination)
+            _publish(prepared, temporary, destination, report)
         except (OSError, ContractError) as error:
             _LOG.warning("HCU layout cache publication failed: %s", error)
         return prepared

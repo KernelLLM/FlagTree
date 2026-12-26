@@ -86,7 +86,10 @@ def test_concurrent_first_use_and_markers(monkeypatch, tmp_path):
 
     def count(*args, **kwargs):
         preparations.append(1)
-        return original(*args, **kwargs)
+        prepared = original(*args, **kwargs)
+        assert not prepared.bundle.report_path.exists()
+        assert not (prepared.bundle.report_path.parent / 'prediction.json').exists()
+        return prepared
 
     monkeypatch.setattr(automatic, 'prepare_operator', count)
     xs = [torch.full((257,), float(i), device='cuda') for i in range(2)]
@@ -104,6 +107,8 @@ def test_concurrent_first_use_and_markers(monkeypatch, tmp_path):
         record = json.loads(path.read_text())
         assert record['policy'] == 'layout-static.v13'
         assert set(record['artifacts']) == {'call0', 'call1'}
+        summary = json.loads((path.parent / 'search/report.json').read_text())
+        assert summary['mappings'] > 0 and 'candidate_pool' not in summary
     monkeypatch.setattr(_increment, '_hcu_layout_tune', False)
     with pytest.raises(triton.LayoutTuneError, match='_increment'):
         _pair(xs[0], 256)

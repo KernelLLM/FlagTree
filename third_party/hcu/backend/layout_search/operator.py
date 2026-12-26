@@ -1,5 +1,6 @@
 """Explicit source-based HCU operator preparation and selected-only JIT replay."""
 from __future__ import annotations
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import inspect
 from pathlib import Path
@@ -310,7 +311,7 @@ class PreparedOperator:
             active_layout_region.reset(token)
 
 
-def prepare_operator(function, arguments, directory, *, limits=None, model=None):
+def prepare_operator(function, arguments, directory, *, limits=None, model=None, report=None):
     """Capture once on disposable inputs, then select and verify a deployment."""
     from .automatic_fixture import AutomaticFixture
     from .benchmark import BenchmarkConfig
@@ -323,7 +324,9 @@ def prepare_operator(function, arguments, directory, *, limits=None, model=None)
     deadline = time.monotonic() + limits.wall_time_seconds
     directory = Path(directory).resolve()
     benchmark = BenchmarkConfig(warmup_runs=5, sample_runs=100)
-    with terminal_report(directory / 'search/report.json') as report:
+    # Automatic deployment consumes the report in memory and writes its summary once.
+    reporting = terminal_report(directory / 'search/report.json') if report is None else nullcontext(report)
+    with reporting as report:
         fixture = AutomaticFixture(arguments)
         extractor = JITHostExtractor(directory / 'frontend', deadline=deadline, fixture=fixture)
         try:

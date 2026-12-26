@@ -241,7 +241,6 @@ class CandidateCollection:
         self.deadline = time.monotonic() + self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(self.deadline)
         self.graph = graph
-        self._save_lock = threading.RLock()
         self.sources = {key: KernelSource(Path(source.ttir).resolve(), copy.deepcopy(source.options), getattr(source, 'stage', 'ttir'))
                         for key, source in sources.items()}
         self.trial_policy = TrialPolicy()
@@ -269,12 +268,10 @@ class CandidateCollection:
         self.raw_intents = {}
         self.canonical_plan_ids = {}
         self.operator_aliases = {}
-        self.deferred_operator_plans = ()
         self.typed_intents = {}
         self.plan_occurrences = []
         self.rule_ledger = CandidateRuleLedger()
         self.structure_stats = Counter()
-        self._pending_kernel_origins = set()
         self.report = {'schema': 'hcu-candidate-collection.v2', 'graph_id': graph.id,
                        'limits': asdict(self.limits), 'status': 'pending',
                        'model_called': False, 'gpu_execution': False,
@@ -286,21 +283,15 @@ class CandidateCollection:
                        'preverification_candidates': 0, 'native_accepted_candidates': 0,
                        'native_discovery_responses': [],
                        'native_verification_batches': [],
-                       'native_rejected_candidates': [], 'native_equivalent_candidates': [],
+                       'native_rejected_candidates': [], 'native_equivalent_count': 0,
                        'raw_operator_proposals': 0, 'equivalent_operator_proposals': 0,
                        'operator_source_policy_omissions': [],
-                       'operator_composition_diagnostics': [],
                        'structural_source_normalizations': [],
                        'diagnostics': []}
         self._progress_started = time.monotonic()
         self._progress_updated = 0.0
         self._progress_stage = None
-        write_record(self.directory / 'input.json', {'graph': asdict(graph),
-            'sources': {key: {'ttir': str(value.ttir.resolve()), 'options': value.options,
-                             **({'source_stage': value.stage} if value.stage != 'ttir' else {})}
-                        for key, value in sources.items()}})
         self._discovered = False
-        self._save()
 
     def discover(self):
         """Discover explicitly; constructing a collection never enters Native code."""
@@ -495,7 +486,7 @@ class CandidateCollection:
                             'structural_mode': structural_mode,
                             'status': 'failed', 'error_type': type(error).__name__, 'reason': str(error)})
                         if wave == original and not late_pipeline and structural_mode == 'identity':
-                            self.report['status'] = 'failed'; self._save()
+                            self.report['status'] = 'failed'
                             self.workers.close()
                             raise
                 if fixed_topology_reason:
@@ -529,7 +520,6 @@ class CandidateCollection:
                 space.scope = ActionScope(space, originals.get((ctx.late_pipeline, ctx.structural_mode)),
                                           shared_calls=shared_calls, has_shared=src in shared_sources)
                 self.trial_policy.scope(space, self._budget)
-        self._save()
         self._discovered = True
 
     @staticmethod
@@ -545,61 +535,29 @@ class CandidateCollection:
     def __enter__(self): return self
     def __exit__(self, *args): self.close()
 
-    def _save(self):
-        if not hasattr(self, '_save_lock'): self._save_lock = threading.RLock()
-        with self._save_lock:
-            for plan_id in sorted(self._pending_kernel_origins):
-                self._write_kernel_plan(self.variants[plan_id])
-                self._pending_kernel_origins.discard(plan_id)
-            self.report['rule_statistics'] = [
-                {'source_id': source, 'num_warps': options['num_warps'],
-                 'structural_mode': getattr(context, 'structural_mode', 'identity'),
-                 'late_pipeline': space.late_pipeline, **space.statistics,
-                 'finite_template_variants': {kind.value: sum(v.kind == kind for v in space.template_variants)
-                                               for kind in TemplateKind},
-                 'propagation_rejection_reasons': dict(space.rejection_reasons)}
-                for source, spaces in getattr(self, 'spaces', {}).items()
-                for space, context, options in spaces]
-            self.report['structure_admission'] = dict(self.structure_stats)
-            self.report['physical_omissions'] = dict(self.trial_policy.omissions)
-            batches = self.report['native_verification_batches']
-            self.report['construction'] = dict(
-                native_inference_calls=sum(d.get('heuristics', {}).get('native_inference_calls', 0)
-                                           for d in self.report['diagnostics']),
-                propagations=sum(row.get('propagations', 0) for row in self.report['rule_statistics']),
-                specification_proposals=sum(row.get('specification_proposals', 0)
-                                            for row in self.report['rule_statistics']),
-                native_verification_dispatch_seconds=sum(row.get('dispatch_seconds') or 0 for row in batches),
-                prepropagation_omissions=sum(sum(row.get('prepropagation_omissions', {}).values())
-                    for row in self.report['rule_statistics']),
-                verified_kernel_plans=self.report['generated_kernel_plans'])
-            write_record(self.directory / 'report.json', self.report)
-            if not self.exhausted and not self.report['enumeration_exhausted']:
-                return
-            write_record(self.directory / 'recipe-aliases.json',
-                         {key: sorted(value) for key, value in self.recipe_aliases.items()})
-            write_record(self.directory / 'intent-index.json', {
-                key: {'canonical_plan_id': self.canonical_plan_ids.get(key), 'recipes': sorted(value)}
-                for key, value in self.intent_recipes.items()}, compact=True)
-            write_record(self.directory / 'operator-aliases.json', self.operator_aliases, compact=True)
-            write_record(self.directory / 'typed-occurrences.json', [dict(occ.record(),
-                canonical_plan_id=self.canonical_plan_ids.get(occ.plan_id)) for occ in self.plan_occurrences], compact=True)
-            write_record(self.directory / 'ownership.json', [space.facts.record()
-                for spaces in getattr(self, 'spaces', {}).values() for space, _, _ in spaces], compact=True)
-            write_record(self.directory / 'source-intents.json', [dict(source_id=source,
-                num_warps=options['num_warps'], representation=context.structural_mode,
-                snapshot='late' if space.late_pipeline else 'early',
-                sources=[asdict(intent) for intent in sorted(space.source_descriptors.values(), key=repr)],
-                independent_roots=[list(root) for root in space.source_intents])
-                for source, spaces in getattr(self, 'spaces', {}).items()
-                for space, context, options in spaces], compact=True)
-            write_record(self.directory / 'preclosure-source-omissions.json', [dict(source_id=source,
-                num_warps=options['num_warps'], representation=context.structural_mode,
-                snapshot='late' if space.late_pipeline else 'early',
-                claims=space.catalog.get('candidate_owner_claims', ()),
-                omitted=space.catalog.get('preclosure_source_omissions', ()))
-                for source, spaces in getattr(self, 'spaces', {}).items()
-                for space, context, options in spaces], compact=True)
+    def _summarize(self):
+        self.report['rule_statistics'] = [
+            {'source_id': source, 'num_warps': options['num_warps'],
+             'structural_mode': getattr(context, 'structural_mode', 'identity'),
+             'late_pipeline': space.late_pipeline, **space.statistics,
+             'finite_template_variants': {kind.value: sum(v.kind == kind for v in space.template_variants)
+                                           for kind in TemplateKind},
+             'propagation_rejection_reasons': dict(space.rejection_reasons)}
+            for source, spaces in getattr(self, 'spaces', {}).items()
+            for space, context, options in spaces]
+        self.report['structure_admission'] = dict(self.structure_stats)
+        self.report['physical_omissions'] = dict(self.trial_policy.omissions)
+        batches = self.report['native_verification_batches']
+        self.report['construction'] = dict(
+            native_inference_calls=sum(d.get('heuristics', {}).get('native_inference_calls', 0)
+                                       for d in self.report['diagnostics']),
+            propagations=sum(row.get('propagations', 0) for row in self.report['rule_statistics']),
+            specification_proposals=sum(row.get('specification_proposals', 0)
+                                        for row in self.report['rule_statistics']),
+            native_verification_dispatch_seconds=sum(row.get('dispatch_seconds') or 0 for row in batches),
+            prepropagation_omissions=sum(sum(row.get('prepropagation_omissions', {}).values())
+                for row in self.report['rule_statistics']),
+            verified_kernel_plans=self.report['generated_kernel_plans'])
 
     def _progress(self, stage, *, space=None):
         now = time.monotonic()
@@ -621,33 +579,17 @@ class CandidateCollection:
 
     def _budget(self):
         if time.monotonic() >= self.deadline:
-            self.report['status'] = 'incomplete'; self._save()
+            self.report['status'] = 'incomplete'
             raise CandidateBudgetExceeded('Candidate enumeration is incomplete: wall-time budget exhausted')
-
-    def _accept_origin(self, plan_id, representative, attribution):
-        if self.rule_ledger.accept(plan_id, representative, attribution):
-            self._pending_kernel_origins.add(representative)
-
-    def _write_kernel_plan(self, variant):
-        record = pack_candidate_record(variant.plan, variant.specification,
-            source=str(variant.source.ttir), options=variant.options,
-            **({'source_stage': variant.source.stage} if variant.source.stage != 'ttir' else {}),
-            family=variant.family, original_pipeline=variant.original_pipeline,
-            late_pipeline=variant.late_pipeline, structural_mode=variant.structural_mode,
-            native_verification=variant.native_verification,
-            rule_attribution=self.rule_ledger.kernel(variant.plan.id).record(),
-            stage='generated', gpu_execution=False)
-        key = variant.plan.id
-        edit = self.trial_policy.edits.get(key) or describe(variant)
-        self.trial_policy.edits[key] = replace(edit, order=assignment_order(record) or edit.order)
-        write_record(self.directory / 'plans' / (key + '.json'), record, compact=True)
 
     def _publish(self, variant):
         self.recipe_aliases.setdefault(variant.plan.id, set()).add(variant.family)
         if variant.plan.id not in self.variants:
+            # Keep the indexed assignment tie-break independent of diagnostic files.
+            record = pack_candidate_record(variant.plan, variant.specification)
+            edit = self.trial_policy.edits.get(variant.plan.id) or describe(variant)
+            self.trial_policy.edits[variant.plan.id] = replace(edit, order=assignment_order(record) or edit.order)
             self.variants[variant.plan.id] = variant
-            self._write_kernel_plan(variant)
-            self._pending_kernel_origins.discard(variant.plan.id)
             self.report['generated_kernel_plans'] += 1
         return variant.plan
 
@@ -897,7 +839,7 @@ class CandidateCollection:
             if representative is not None:
                 self.recipe_aliases.setdefault(representative, set()).update(self.intent_recipes.get(plan.id, ()))
                 if accepted:
-                    self._accept_origin(plan.id, representative, variant.rule_attribution)
+                    self.rule_ledger.accept(plan.id, representative, variant.rule_attribution)
             return representative
         if not accepted: return None
         if variant.native_verification is not None:
@@ -905,29 +847,11 @@ class CandidateCollection:
             if representative is not None:
                 self.recipe_aliases[representative].update(self.recipe_aliases[plan.id])
                 self.canonical_plan_ids[plan.id] = representative
-                self._accept_origin(plan.id, representative, variant.rule_attribution)
-                alias = pack_candidate_record(plan, variant.specification,
-                    representative=representative, family=variant.family,
-                    source=str(variant.source.ttir), options=variant.options,
-                    source_stage=variant.source.stage, original_pipeline=variant.original_pipeline,
-                    late_pipeline=variant.late_pipeline, structural_mode=variant.structural_mode,
-                    native_verification=variant.native_verification,
-                    rule_attribution=(variant.rule_attribution or RuleAttribution.only(Rule.UNCLASSIFIED)).record(),
-                    stage='verified-equivalent-source', gpu_execution=False)
-                alias_path = self.directory / 'equivalent-plans' / (plan.id + '.json')
-                write_record(alias_path, alias, compact=True)
-                self.report['native_equivalent_candidates'].append(dict(
-                    plan_id=plan.id, representative=representative, equivalent_plan_record=str(alias_path),
-                    materialized_sha256=variant.native_verification['materialized_sha256'],
-                    canonical_sha256=variant.native_verification.get('canonical_sha256'),
-                    equivalence_sha256=variant.native_verification.get('equivalence_sha256'),
-                    native_verification=variant.native_verification,
-                    proof='exact complete verified final semantic IR, typed codegen metadata/ABI and continuation; debug provenance retained separately'
-                          if variant.native_verification.get('canonical_ttgir') else
-                          'exact complete native IR bytes, codegen context and continuation'))
+                self.rule_ledger.accept(plan.id, representative, variant.rule_attribution)
+                self.report['native_equivalent_count'] += 1
                 return representative
         self.canonical_plan_ids[plan.id] = plan.id
-        self._accept_origin(plan.id, plan.id, variant.rule_attribution)
+        self.rule_ledger.accept(plan.id, plan.id, variant.rule_attribution)
         self._publish(variant)
         return plan.id
 
@@ -962,7 +886,7 @@ class CandidateCollection:
                     variant.plan.id, ('original-pipeline',)))
                 self.raw_intents[source.id].append(variant.plan)
                 self.canonical_plan_ids[variant.plan.id] = variant.plan.id
-                self._accept_origin(variant.plan.id, variant.plan.id,
+                self.rule_ledger.accept(variant.plan.id, variant.plan.id,
                     RuleAttribution.only(Rule.ORIGINAL_BASELINE).trace(Rule.ORIGINAL_BASELINE, 'original-pipeline'))
                 if variant.native_verification is not None:
                     materializations.find_or_add(variant.plan.id, variant.native_verification)
@@ -975,26 +899,22 @@ class CandidateCollection:
                 yield self._publish(variant)
             if original_only:
                 self.exhausted.add(source.id)
-                self._save()
                 return
-        try:
-            for contexts, controls in self._verification_stages(source):
-                streams = deque((space, self._context_variants(source, space, context, options, controls=controls))
-                                for space, context, options in contexts)
-                while streams:
-                    self._budget()
-                    space, stream = streams.popleft()
-                    self._progress('kernel-plan-construction', space=space)
-                    try: variant, accepted = next(stream)
-                    except StopIteration: continue
-                    streams.append((space, stream))
-                    fresh = variant.plan.id not in seen
-                    representative = self._record_variant(source, variant, accepted)
-                    if fresh and representative == variant.plan.id:
-                        yield self.variants[representative].plan
-            self.exhausted.add(source.id)
-        finally:
-            self._save()
+        for contexts, controls in self._verification_stages(source):
+            streams = deque((space, self._context_variants(source, space, context, options, controls=controls))
+                            for space, context, options in contexts)
+            while streams:
+                self._budget()
+                space, stream = streams.popleft()
+                self._progress('kernel-plan-construction', space=space)
+                try: variant, accepted = next(stream)
+                except StopIteration: continue
+                streams.append((space, stream))
+                fresh = variant.plan.id not in seen
+                representative = self._record_variant(source, variant, accepted)
+                if fresh and representative == variant.plan.id:
+                    yield self.variants[representative].plan
+        self.exhausted.add(source.id)
 
     def _verification_stages(self, source):
         # Multi-call composition depends on the original raw slot order,
@@ -1020,7 +940,7 @@ class CandidateCollection:
             try:
                 yield from self._source_plans(self.sources[call_id])
             finally:
-                self._save()
+                self._summarize()
             return
         unique = {source.id: source for source in self.sources.values()}
         streams = deque(iter(self._source_plans(source)) for source in unique.values())
@@ -1030,21 +950,13 @@ class CandidateCollection:
                 try: plan = next(stream)
                 except StopIteration: continue
                 streams.append(stream); yield plan
-        finally: self._save()
+        finally: self._summarize()
 
     def operator_rule_attribution(self, plan_id):
         return self.rule_ledger.operator(plan_id).record()
 
     def operator_rule_summary(self, plan_ids):
         return self.rule_ledger.summary(plan_ids)
-
-    def _write_operator_plan(self, plan, attribution):
-        path = self.directory / 'operator-plans' / (plan.id + '.json')
-        first_write = not path.exists()
-        write_record(path, {'plan': asdict(plan), 'stage': 'generated', 'gpu_execution': False,
-                            'rule_attribution': attribution.record()})
-        if first_write:
-            self.report['generated_operator_plans'] += 1
 
     def _deferred_singletons(self, source, domain, baseline_id):
         representatives = dict.fromkeys(self.canonical_plan_ids[p.id] for p in domain)
@@ -1062,10 +974,10 @@ class CandidateCollection:
                            raw_operator_proposals=0, equivalent_operator_proposals=0,
                            operator_source_policy_omissions=[])
         self.operator_aliases = {}
-        self.deferred_operator_plans = ()
         calls = tuple(self.graph.calls)
         composed = {}
-        published_rules = {}
+        emitted = {}
+        self.report['generated_operator_plans'] = 0
         try:
             source_domains = {}
             source_ids = {call.id: self.sources[call.id].id for call in calls}
@@ -1112,9 +1024,8 @@ class CandidateCollection:
                     plan.validate(self.graph, kernel_plans)
                     composed[()] = plan
                     self.rule_ledger.emit(plan.id, (), baseline_representatives=baseline_ids)
-                    attribution = self.rule_ledger.operator(plan.id)
-                    self._write_operator_plan(plan, attribution)
-                    published_rules[plan.id] = attribution
+                    emitted[plan.id] = None
+                    self.report['generated_operator_plans'] = len(emitted)
                     yield plan
                     continue
                 name, key = sparse[0]
@@ -1181,7 +1092,6 @@ class CandidateCollection:
             self.report['operator_candidate_budget'] = dict(limit=limit, eligible=total,
                 selected=1 if limited else total, omitted=total - 1 if limited else 0,
                 all_verified_plans_included=not limited and not omitted)
-            self.report['operator_reserve_count'] = len(self.deferred_operator_plans)
             if total > SCORE_BATCH_SIZE:
                 causes = Counter()
                 for sparse in composed:
@@ -1196,27 +1106,21 @@ class CandidateCollection:
                 self.report['diagnostics'].append(dict(status='operator_limit_exceeded', limit=limit, eligible=total))
                 raise CandidateBudgetExceeded(f'{total} distinct operator plans exceed explicit limit {limit}')
             for plan in ordered:
-                if plan.id in published_rules:
+                if plan.id in emitted:
                     continue
                 self._budget()
-                attribution = self.rule_ledger.operator(plan.id)
-                self._write_operator_plan(plan, attribution)
-                published_rules[plan.id] = attribution
+                emitted[plan.id] = None
+                self.report['generated_operator_plans'] = len(emitted)
                 yield plan
             self.report['policy_complete'] = self.report['discovery_complete']
             self.report['enumeration_exhausted'] = self.report['policy_complete']
             self.report['status'] = 'complete' if self.report['policy_complete'] else 'incomplete'
         finally:
-            # A late equivalent can extend an already emitted candidate.
-            # Refresh only changed records, including after iterator.close().
-            for plan in composed.values():
-                attribution = self.rule_ledger.operator(plan.id)
-                if plan.id in published_rules and attribution != published_rules[plan.id]:
-                    self._write_operator_plan(plan, attribution)
-            self.report['rule_summary'] = self.operator_rule_summary(published_rules)
+            # Resolve attribution after all late equivalents, even on iterator.close().
+            self.report['rule_summary'] = self.operator_rule_summary(emitted)
             if not self.report.get('policy_complete') and self.report['status'] != 'failed':
                 self.report['status'] = 'incomplete'
-            self._save()
+            self._summarize()
 
     def lower_ttgir_for_model(self, plan):
         """Generation already produced the final verified artifact."""
@@ -1230,11 +1134,17 @@ class CandidateCollection:
         """Scoring is finished; continuation may use the reserved time."""
         check_deadline(deadline)
         self.deadline = self.workers.deadline = deadline
+        if self.workspace is not None and self.workspace.staged:
+            # Do not spill or relocate inputs already bound to a scoring request.
+            self.workers.workspace = None
+            self.workers.directory = self.workers.server_directory
 
     def continue_selected(self, plan, selection):
         result = self.lower_ttgir_for_model(plan)
+        # Only selected executables must outlive the private TTGIR pool.
+        root = self.directory.parent if self.workspace is not None and self.workspace.staged else self.directory
         return self.workers.run({'schema':'hcu-candidate-worker.v1', 'phase':'continue-isa', 'selection': selection,
-            'artifact_directory':result['artifact_directory'], 'artifact_root':str(self.directory/'artifacts')})
+            'artifact_directory':result['artifact_directory'], 'artifact_root':str(root / 'artifacts')})
 
 
 def call_hash(source):

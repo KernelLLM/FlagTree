@@ -382,12 +382,36 @@ class CandidateCollectionTests(unittest.TestCase):
             collection = self.make(root, calls=2)
             plans = list(collection.iter_operator_plans())
             self.assertEqual(len(plans), 13)
+            self.assertEqual(collection.report['generated_operator_plans'], len(plans))
+            self.assertEqual(collection.report['generated_kernel_plans'], len(collection.variants))
+            # This fixture has no native worker files. Enumeration needs only progress I/O.
+            self.assertEqual({path.name for path in collection.directory.iterdir()}, {'coordinator-progress.json'})
             self.assertEqual(collection.report['rule_summary']['primary_counts']['composition'], 4)
             self.assertTrue(collection.report['enumeration_exhausted'])
             self.assertEqual(collection.report['status'], 'complete')
             for plan in plans:
                 self.assertEqual(len(plan.assignments), 2)
             self.assertTrue(any(len({variant for _, variant in plan.assignments}) == 2 for plan in plans))
+
+    def test_equivalent_plans_keep_their_representative_without_writing_alias_files(self):
+        with tempfile.TemporaryDirectory() as root, self.make(root) as pool:
+            source = pool.sources['call0']
+            ir = Path(root) / 'materialized.ttgir'
+            ir.write_bytes(b'common verified IR')
+            proof = dict(native_materialization_verified=True, materialized_ttgir=str(ir),
+                         materialized_sha256=a.file_sha256(ir), codegen_context='same', continuation='final-ttgir')
+            generate = pool._context_variants
+
+            def equivalent(*args, **kwargs):
+                for variant, accepted in generate(*args, **kwargs):
+                    yield replace(variant, native_verification=proof), accepted
+
+            with patch.object(pool, '_context_variants', side_effect=equivalent):
+                representative, = pool.iter_kernel_plans()
+            self.assertEqual(len(pool.raw_intents[source.id]), 5)
+            self.assertEqual(set(pool.canonical_plan_ids.values()), {representative.id})
+            self.assertEqual(pool.report['native_equivalent_count'], 4)
+            self.assertFalse((pool.directory / 'equivalent-plans').exists())
 
     def test_deferred_handoff_retries_when_a_cover_witness_fails(self):
         for accepted in (True, False):
@@ -471,6 +495,7 @@ class CandidateCollectionTests(unittest.TestCase):
             self.assertTrue(collection.report['policy_complete'])
             self.assertEqual(set(collection.operator_aliases), {p.id for p in plans})
             self.assertEqual(list(collection.iter_operator_plans()), plans)
+            self.assertEqual(collection.report['generated_operator_plans'], len(plans))
             self.assertEqual(len(collection.report['operator_source_policy_omissions']), 0)
 
 
@@ -580,6 +605,7 @@ class CandidateCollectionTests(unittest.TestCase):
             collection = self.make(root)
             iterator = collection.iter_operator_plans(); next(iterator); iterator.close()
             self.assertFalse(collection.report['enumeration_exhausted'])
+            self.assertEqual(collection.report['generated_operator_plans'], 1)
 
     def test_deadline_is_explicit(self):
         with tempfile.TemporaryDirectory() as root:

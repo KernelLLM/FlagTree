@@ -248,9 +248,6 @@ class OperatorModelAdapter:
         if deadline is not None:check_deadline(deadline)
         request_data = json.dumps(request, separators=(',', ':')).encode()
         (directory / 'request.json').write_bytes(request_data)
-        (directory / 'export-stats.json').write_text(json.dumps({'unique_artifacts':len(snapshot.artifacts),
-            'file_generations':len(paths),'caller_files':len(written_callers),
-            'request_bytes':len(request_data),'candidate_count':len(candidates)}))
         if deadline is not None:check_deadline(deadline)
         return request
 

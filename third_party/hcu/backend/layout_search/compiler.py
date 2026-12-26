@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from collections import OrderedDict
 from functools import lru_cache
+import errno
 import hashlib
 import json
 import re
@@ -293,12 +294,23 @@ def continue_variant_isa(source, artifact_root, *, selection, progress=None, ses
 
 def _lower_verified_isa(original, directory, progress, context, codegen):
     from triton._C.libtriton import ir
+    from .stage_cache import read_stable, sha
 
     started = time.monotonic()
     backend, options, native_context, cache = codegen
-    for name in ('final.ttgir', 'kernel-abi.json', 'continuation.json'):
-        os.link(original.directory/name, directory/name)
     manifest = json.loads((original.directory/'manifest.json').read_text())
+    for name in ('final.ttgir', 'kernel-abi.json', 'continuation.json'):
+        source = original.directory / name
+        try:
+            os.link(source, directory / name)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            # A private scratch filesystem cannot share inodes with the deployment.
+            data = read_stable(source)
+            if sha(data) != manifest['files'][name]:
+                raise ContractError('Changed continuation input: ' + name)
+            (directory / name).write_bytes(data)
     metadata = deepcopy(context['typed_metadata'])
     if json.loads(json.dumps(metadata)) != original.metadata:
         raise ContractError('TTGIR continuation metadata differs from its sealed context')
@@ -325,7 +337,6 @@ def _lower_verified_isa(original, directory, progress, context, codegen):
     (directory/'kernel.llir').write_text(llvm)
     assembly = stage('amdgcn', llvm, lambda: backend.make_amdgcn(llvm, metadata, options))
     (directory/'kernel.amdgcn').write_text(assembly)
-    (directory/'ttgir-origin.json').write_text(json.dumps({'directory':str(original.directory)}))
     return seal_variant_artifact(directory, original.id, metadata, original.certificate, times, 'isa',
         compilation_identity=manifest['compilation_identity'],
         source_identity=metadata['layout_search_source_sha256'],

@@ -1,6 +1,6 @@
 """Score final TTGIR and compile the selected whole-operator mapping."""
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections import Counter
 from dataclasses import asdict
 from .outcome import WinnerBundle, record_selection, terminal_report
@@ -97,56 +97,47 @@ class OperatorSearch:
                         execution_status='timed_out' if isinstance(error, TimeoutError) else 'failed',
                         error_type=type(error).__name__, reason=str(error))
 
-    def _collect(self, graph, sources, directory, *, work_deadline, deadline, staged, report):
+    def _collect(self, graph, sources, directory, *, work_deadline, deadline, staged, report, lifetime):
         staged = (staged and self.collection_factory is CandidateCollection and
                   os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent')
         timings = report['timings_seconds']
         begin = time.monotonic()
         while True:
-            with CandidateWorkspace(directory, enabled=staged) as workspace:
-                collection = None
+            # Scoring and continuation must see the same verified files. Release
+            # the pool only after its workers have closed, including on fallback.
+            workspace = lifetime.enter_context(CandidateWorkspace(directory, enabled=staged))
+            try:
+                options = {'workspace': workspace} if workspace.staged else {}
+                collection = self.collection_factory(graph, sources, directory, self.limits,
+                                                     deadline=work_deadline, **options)
+                close = getattr(collection, 'close', None)
+                if close is not None:
+                    lifetime.callback(close)
+                plans = []
+                iterator = collection.iter_operator_plans()
                 try:
-                    options = {'workspace': workspace} if workspace.staged else {}
-                    collection = self.collection_factory(graph, sources, directory, self.limits,
-                                                         deadline=work_deadline, **options)
-                    plans = []
-                    iterator = collection.iter_operator_plans()
-                    try:
-                        for plan in iterator:
-                            check_deadline(deadline)
-                            plans.append(plan)
-                    except CandidateBudgetExceeded as error:
-                        report['diagnostics'].append({'stage': 'enumeration',
-                            'error_type': type(error).__name__, 'reason': str(error)})
-                        if not plans:
-                            raise
-                    finally:
-                        iterator.close()
-                except BaseException as error:
-                    close = getattr(collection, 'close', None)
-                    if close is not None:
-                        close()
-                    if workspace.staged and storage_full(error):
-                        # A task can outgrow the reserved headroom. Retry the
-                        # pool in the output directory under the same deadline.
-                        staged = False
-                        report['diagnostics'].append({'stage': 'candidate-workspace', 'reason': str(error)})
-                        continue
-                    workspace.publish()
-                    raise
-                else:
-                    try:
-                        workspace.publish()
-                    except BaseException:
-                        close = getattr(collection, 'close', None)
-                        if close is not None:
-                            close()
+                    for plan in iterator:
+                        check_deadline(deadline)
+                        plans.append(plan)
+                except CandidateBudgetExceeded as error:
+                    report['diagnostics'].append({'stage': 'enumeration',
+                        'error_type': type(error).__name__, 'reason': str(error)})
+                    if not plans:
                         raise
-                    report['candidate_storage'] = workspace.mode
-                    timings['candidate_publication'] = workspace.publish_seconds
-                    return collection, plans
                 finally:
-                    timings['candidate_generation'] = time.monotonic() - begin
+                    iterator.close()
+                report['candidate_storage'] = workspace.mode
+                timings['candidate_publication'] = workspace.publish_seconds
+                return collection, plans
+            except OSError as error:
+                if not workspace.staged or not storage_full(error):
+                    raise
+                # Discard the failed scratch attempt and retry under the same deadline.
+                lifetime.close()
+                staged = False
+                report['diagnostics'].append({'stage': 'candidate-workspace', 'reason': str(error)})
+            finally:
+                timings['candidate_generation'] = time.monotonic() - begin
 
     def compile(self, graph, sources, directory, report, *, prefix_certificate=None,
                 origin='explicit_aot_graph', finalize=True, deadline=None):
@@ -165,7 +156,7 @@ class OperatorSearch:
         for call in graph.calls:
             if file_sha256(sources[call.id].ttir)!=call.specialization:raise ContractError('Kernel source hash differs from specialization')
         if graph.requires_common_prefix and not prefix_certificate:raise ContractError('Actual common-prefix certificate is required')
-        directory.mkdir(parents=True,exist_ok=True);diagnostics=[];timings={};collection=None
+        directory.mkdir(parents=True,exist_ok=True);diagnostics=[];timings={}
         progress=ProgressWriter(directory/'progress.json')
         report.update({'schema':'hcu-operator-search.v3','graph_id':graph.id,'origin':origin,'limits':asdict(self.limits),
             'candidate_policy':CANDIDATE_POLICY,'candidate_gpu_execution':False,'operator_timings_used':False,
@@ -185,6 +176,7 @@ class OperatorSearch:
         begin_search=getattr(model,'begin_search',None)
         if begin_search is not None:begin_search(deadline=deadline)
         snapshot=getattr(model,'artifact_snapshot',None)
+        lifetime = ExitStack()
         try:
             for call in graph.calls:
                 path=sources[call.id].ttir.parent/'official'
@@ -217,7 +209,7 @@ class OperatorSearch:
                         status='fallback_baseline_unjudged' if baseline_ineligible else 'fallback_baseline_incomplete')
             check_deadline(work_deadline)
             collection, plans = self._collect(graph, sources, directory / 'candidates',
-                work_deadline=work_deadline, deadline=deadline, staged=captured_model, report=report)
+                work_deadline=work_deadline, deadline=deadline, staged=captured_model, report=report, lifetime=lifetime)
             check_deadline(deadline)
             baseline_plan=None
             if not captured_model:
@@ -398,7 +390,6 @@ class OperatorSearch:
                     report['scoring_batches'] = adapter.get('batches', [])
                     if adapter.get('unfinished_scores') or adapter.get('budget_exhausted'):
                         raise ContractError('Incomplete model batches')
-                    _write_json(directory/'prediction.json',prediction)
                 except Exception as error:
                     check_deadline(deadline)
                     diagnostics.append({'stage':'model','error_type':type(error).__name__,'reason':str(error)});prediction=None
@@ -436,7 +427,7 @@ class OperatorSearch:
                     score=prediction.get('selected_score') if prediction.get('output_mode')=='fast' else \
                         prediction.get('candidate_scores',{}).get(choice.plan_id)
                     model_selection.update(score=score,layouts={call:{
-                        'kernel_plan_id':variant,'layout_record':str(collection.directory/'plans'/(variant+'.json')),
+                        'kernel_plan_id':variant,
                         'ttgir':str(artifact_at(call,variant).directory/'final.ttgir')}
                         for call,variant in plan_by_id[choice.plan_id].assignments})
                 report['model_selection']=model_selection
@@ -549,6 +540,4 @@ class OperatorSearch:
             progress({'phase':'failed','reason':str(error)},final=True)
             raise
         finally:
-            close = getattr(collection, 'close', None)
-            if close is not None:
-                close()
+            lifetime.close()

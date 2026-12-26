@@ -1,5 +1,5 @@
 """Shared facts and explicit decision ownership over Native graph relations."""
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import cached_property
 from .candidate_intents import OwnerClaim, StageKey
 from .propagation import GraphIndex
@@ -145,9 +145,6 @@ class CandidateFacts:
         self.events.append(dict(category='policy-omitted', reason=reason, operation=operation,
             owners=[c.id for c in claims], source_domain_policies=[c.id for c in policies],
             owner=owner, evidence=evidence, scope=scope))
-
-    def record(self):
-        return {'stage': asdict(self.stage), 'claims': [dict(id=c.id, **asdict(c)) for c in self.claims], 'events': self.events}
 
 
 def bind_late_contexts(spaces, source):
