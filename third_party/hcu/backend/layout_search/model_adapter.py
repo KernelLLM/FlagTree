@@ -106,6 +106,11 @@ class OperatorModelAdapter:
         from .export_snapshot import ExportSnapshot
         self.artifact_snapshot = ExportSnapshot()
 
+    def preload(self, deadline):
+        if self.persistent:
+            from .persistent_model import preload
+            preload(Path(__file__).parent, self.model_jobs, self.output_mode, deadline)
+
     def begin_search(self, *, deadline):
         from .export_snapshot import ExportSnapshot
         self.artifact_snapshot = ExportSnapshot(deadline=deadline)
@@ -262,29 +267,30 @@ class OperatorModelAdapter:
 
     def predict_bounded(self, request, *, deadline, progress):
         import time
+        from .stage_cache import read_stable, sha
         directory=Path(progress).parent
         source=directory/'request.json';output=directory/'prediction-worker.json'
-        if json.loads(source.read_text())!=request:raise ContractError('Model request changed before isolated execution')
+        data = read_stable(source)
+        if json.loads(data) != request:
+            raise ContractError('Model request changed before isolated execution')
+        digest = sha(data)
         if deadline<=time.monotonic():raise TimeoutError('Whole-search deadline expired before model initialization')
         if self.persistent:
             from .persistent_model import predict
             return predict(Path(__file__).parent,self.model_jobs,self.output_mode,
-                           source,output,Path(progress),deadline)
-        return self._predict_once(request,deadline=deadline,progress=progress)
+                           source,output,Path(progress),deadline,request_digest=digest)
+        return self._predict_once(digest, deadline=deadline, progress=progress)
 
-    def _predict_once(self, request, *, deadline, progress):
+    def _predict_once(self, request_digest, *, deadline, progress):
         """Cancel the entire model process at the coordinator's absolute deadline."""
         import os, signal, subprocess, sys
         directory=Path(progress).parent
         source=directory/'request.json'; output=directory/'prediction-worker.json'
-        # export_request has already written this exact immutable request.
-        if json.loads(source.read_text()) != request:
-            raise ContractError('Model request changed before isolated execution')
         check_deadline(deadline)
         command=[sys.executable,'-B',str(Path(__file__).with_name('model_worker.py')),
             '--root',str(Path(__file__).parent),'--request',str(source),'--output',str(output),
             '--progress',str(progress),'--jobs',str(self.model_jobs),'--output-mode',self.output_mode,
-            '--deadline',str(deadline)]
+            '--deadline',str(deadline), '--request-digest',request_digest]
         environment=dict(os.environ,HIP_VISIBLE_DEVICES='',ROCR_VISIBLE_DEVICES='',PYTHONDONTWRITEBYTECODE='1')
         with (directory/'worker.log').open('wb') as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=environment,

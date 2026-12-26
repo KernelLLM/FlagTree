@@ -17,6 +17,15 @@ class ScorerSessionTests(unittest.TestCase):
     def setUpClass(cls):
         worker.load_package(worker.Path(worker.__file__).parent)
 
+    def test_worker_verifies_the_exact_coordinator_request(self):
+        with tempfile.TemporaryDirectory() as temp:
+            request = Path(temp) / 'request.json'
+            request.write_text('{"id":"a"}')
+            _, digest = worker.read_request(request, None)
+            request.write_text('{"id":"b"}')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                worker.read_request(request, digest)
+
     def test_worker_keeps_the_same_request_cache_across_candidate_tasks(self):
         observations=[]
         def score(request,candidate,**kwargs):
@@ -80,7 +89,7 @@ class ScorerSessionTests(unittest.TestCase):
                    '_analysis_session':previous,'_request':None,'_candidates':None,
                    '_request_hash':None,'_evidence_root':None}
             task={'request':str(request),'request_token':'new','evidence':str(Path(temp)/'evidence'),'stage_cache':str(Path(temp)/'stages')}
-            with patch.multiple(worker,create=True,**state),patch('cost_model_ttgir.inputs.validate_request'):
+            with patch.multiple(worker,create=True,**state),patch('cost_model_ttgir.inputs.validated_contract'):
                 worker.load_request(task)
                 fresh=worker._analysis_session
                 self.assertIsNot(fresh,previous)

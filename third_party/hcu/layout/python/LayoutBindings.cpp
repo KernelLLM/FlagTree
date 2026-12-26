@@ -46,8 +46,11 @@ struct PyPlanningSession {
 
 } // namespace
 
+void init_hcu_local_calendar(py::module &layout);
+
 void init_hcu_layout(py::module &m) {
   auto layout = m.def_submodule("layout");
+  init_hcu_local_calendar(layout);
   layout.def("written_arguments", [](mlir::ModuleOp module) {
     return PyPlanningSession::checked(mlir::triton::gpu::writtenHcuArguments(module));
   });

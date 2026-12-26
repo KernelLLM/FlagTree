@@ -14,6 +14,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
   message(STATUS "Found LLD distro-package @ ${LLD_DIR} and LLD include dirs @ ${LLD_INCLUDE_DIRS}")
   add_triton_plugin(TritonHCU ${CMAKE_CURRENT_SOURCE_DIR}/python/triton_hcu.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/layout/python/LayoutBindings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/layout/python/LocalCalendar.cpp
     LINK_LIBS TritonHCULayout TritonHCUGPUToLLVM TritonHCUGPUTransforms TritonHCUGPUDialectToLLVM)
   target_link_libraries(TritonHCU PRIVATE Python3::Module pybind11::headers lldCommon lldELF)
   if(FLAGTREE_TLE)

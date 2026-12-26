@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,30 +27,39 @@ _active_gate=threading.BoundedSemaphore(1)
 
 class ModelService:
     def __init__(self,root,jobs,output_mode):
+        self.owner = os.getpid()
         self.lock=threading.Lock();self.closed=False
         self.directory=Path(tempfile.mkdtemp(prefix='hcu-layout-model-'))
         self.log=self.directory/'worker.log'
-        self.control,child=socket.socketpair()
-        command=[sys.executable,'-B',str(root/'model_worker.py'),'--root',str(root),
-                 '--jobs',str(jobs),'--output-mode',output_mode,'--server-fd',str(child.fileno())]
-        environment=dict(os.environ,HIP_VISIBLE_DEVICES='',ROCR_VISIBLE_DEVICES='',PYTHONDONTWRITEBYTECODE='1')
         try:
-            with self.log.open('wb') as log:
-                self.process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=environment,
-                    start_new_session=True,pass_fds=(child.fileno(),))
+            self.control, child = socket.socketpair()
+            with child, self.log.open('wb') as log:
+                command=[sys.executable,'-B',str(root/'model_worker.py'),'--root',str(root),
+                         '--jobs',str(jobs),'--output-mode',output_mode,'--server-fd',str(child.fileno())]
+                environment=dict(os.environ,HIP_VISIBLE_DEVICES='',ROCR_VISIBLE_DEVICES='',PYTHONDONTWRITEBYTECODE='1')
+                self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=environment,
+                                                start_new_session=True, pass_fds=(child.fileno(),))
         except BaseException:
-            self.control.close();raise
-        finally:child.close()
+            if hasattr(self, 'control'):
+                self.control.close()
+            shutil.rmtree(self.directory, ignore_errors=True)
+            raise
+
     def close(self):
         if self.closed:return
         self.closed=True
         try:self.control.close()
         except OSError:pass
+        if os.getpid() != self.owner:
+            return
         # Also kills descendants after a coordinator crash.
         try:os.killpg(self.process.pid,signal.SIGKILL)
         except ProcessLookupError:pass
         self.process.wait()
-    def predict(self,source,output,progress,deadline,output_mode):
+        if not self.log.exists() or self.log.stat().st_size == 0:
+            shutil.rmtree(self.directory, ignore_errors=True)
+
+    def predict(self,source,output,progress,deadline,output_mode,*,request_digest=None):
         if not self.lock.acquire(timeout=remaining(deadline)):
             raise TimeoutError('Model deadline expired waiting for warm service')
         try:
@@ -57,6 +67,7 @@ class ModelService:
             self.control.settimeout(remaining(deadline))
             nonce=uuid.uuid4().hex
             send_frame(self.control,{'command':'predict','request':str(source.resolve()),'output':str(output.resolve()),
+                'request_digest':request_digest,
                 'progress':str(progress.resolve()),'output_mode':output_mode,'nonce':nonce,'deadline':deadline}, deadline=deadline)
             response=receive_frame(self.control,deadline=deadline)
             if response.get('nonce')!=nonce or not response.get('ok'):
@@ -73,25 +84,40 @@ class ModelService:
             self.lock.release()
 
 
-def predict(root,jobs,output_mode,source,output,progress,deadline):
-    # Output policy is request-local. Fast/evidence share the same warm pool,
-    # but never share entries whose payload differs by policy.
+def _service(root, jobs, output_mode, deadline):
+    # Fast/evidence share one isolated pool. Requests carry their own policy.
+    key = str(root.resolve()), jobs
+    with _registry_lock:
+        server = _services.get(key)
+        if server is None or server.closed or server.process.poll() is not None:
+            close_services()
+            check_deadline(deadline)
+            server = ModelService(root, jobs, output_mode)
+            _services[key] = server
+        return server
+
+
+def preload(root, jobs, output_mode, deadline):
+    """Overlap CPU calibration loading with the mandatory official JIT."""
+    if not _active_gate.acquire(blocking=False):
+        return
+    try:
+        if not _services:
+            _service(root, jobs, output_mode, deadline)
+    except (OSError, TimeoutError):
+        # A failed speculative start is retried at the ordinary score gate.
+        pass
+    finally:
+        _active_gate.release()
+
+
+def predict(root,jobs,output_mode,source,output,progress,deadline,*,request_digest=None):
     check_deadline(deadline)
-    # A service belongs to this process's immutable model snapshot. Source and
-    # calibration identities are still verified by Predictor and prepared-cache
-    # contracts; compute them in isolated scorers, never on the waiting client.
-    key=(str(root.resolve()),jobs)
     if not _active_gate.acquire(timeout=remaining(deadline)):
         raise TimeoutError('Model deadline expired waiting for the bounded scorer pool')
     try:
-        with _registry_lock:
-            server=_services.get(key)
-            if server is None or server.closed or server.process.poll() is not None:
-                for other in _services.values():other.close()
-                _services.clear()
-                check_deadline(deadline)
-                server=ModelService(root,jobs,output_mode);_services[key]=server
-        return server.predict(source,output,progress,deadline,output_mode)
+        server = _service(root, jobs, output_mode, deadline)
+        return server.predict(source,output,progress,deadline,output_mode,request_digest=request_digest)
     finally:
         _active_gate.release()
 
@@ -101,4 +127,16 @@ def close_services():
         for service in _services.values():service.close()
         _services.clear()
 
+
+def _after_fork():
+    # A child cannot inherit a thread's held locks or use the parent's request
+    # socket, and its atexit handler must never kill the parent's scorers.
+    global _active_gate, _registry_lock
+    _active_gate = threading.BoundedSemaphore(1)
+    _registry_lock = threading.RLock()
+    close_services()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_after_fork)
 atexit.register(close_services)

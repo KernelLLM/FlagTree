@@ -22,6 +22,7 @@ _predictor=None
 _request_path=None
 _request_token=None
 _analysis_session=None
+_device_calendar=None
 _score_seeds={}
 
 def completed_score(row):
@@ -39,7 +40,7 @@ def load_package(root):
 
 
 def initialize_scorer(root):
-    global _predictor, _request_path, _request_token, _analysis_session
+    global _predictor, _request_path, _request_token, _analysis_session, _device_calendar
     # Forked scorers own their analysis alarms, not the coordinator's signal
     # handler (which terminates the whole pool). Never inherit that closure.
     signal.setitimer(signal.ITIMER_REAL,0)
@@ -50,26 +51,46 @@ def initialize_scorer(root):
     # Fork children inherit the warm, unpatched Predictor. Spawn is portable.
     if _predictor is None:
         _predictor=create_predictor()
+        # The standalone CPU model has no Triton dependency. Supply the
+        # compiled event engine when this service belongs to an HCU build.
+        try:
+            from triton._C.libtriton import hcu
+        except ImportError:
+            _device_calendar = None
+        else:
+            _device_calendar = getattr(getattr(hcu, 'layout', None), 'LocalCalendar', None)
     _request_path=None
     _request_token=None
     _analysis_session=None
+
+
+def read_request(path, expected):
+    from _hcu_ttgir_model_task.stage_cache import read_stable, sha
+    data = read_stable(path)
+    digest = sha(data)
+    if expected is not None and digest != expected:
+        raise ValueError('Model request changed between coordinator and scorer')
+    return json.loads(data), digest
 
 
 def load_request(task):
     global _request_path, _request_token, _request, _candidates, _request_hash, _evidence_root, _analysis_session
     token=task.get('request_token')
     if _request_path==task['request'] and _request_token==token:return
-    from cost_model_ttgir.inputs import validate_request
+    from cost_model_ttgir.inputs import validated_contract
     from cost_model_ttgir.storage import identity
     from cost_model_ttgir.shared_stages import SharedStageStore
     from cost_model_ttgir.execution import RequestAnalysisSession
     if _analysis_session is not None:
         _analysis_session.clear()
-    _analysis_session=RequestAnalysisSession()
-    _request=json.loads(Path(task['request']).read_text());validate_request(_request,verify_hashes=False)
+    _analysis_session=RequestAnalysisSession(device_calendar=_device_calendar)
+    _request_path = _request_token = None
+    _request, _ = read_request(task['request'], task.get('request_digest'))
+    contract = validated_contract(_request)
     _candidates={c['id']:c for c in _request['candidates']}
-    _predictor._prepare_request(_request)
-    _request_hash=identity(_request);_evidence_root=Path(task['evidence'])
+    _predictor._prepare_request(_request, contract)
+    _request_hash = identity(_request) if task.get('output_mode') != 'fast' else None
+    _evidence_root=Path(task['evidence'])
     memo = _predictor.stage_score_memo
     memo.clear();memo.shared_store=SharedStageStore(task['stage_cache'])
     _predictor.candidate_score_cache.clear()
@@ -142,13 +163,12 @@ def run_request(a, executor):
     from cost_model_ttgir.storage import identity
     check_deadline(a.deadline)
     start = time.monotonic(); counts = {}; completed = {}; active = set()
-    request = json.loads(a.request.read_text())
+    request, request_digest = read_request(a.request, a.request_digest)
     predictor = copy.copy(_predictor)
     stage_root = a.output.with_name(a.output.name+'.stages')
-    stage_root.mkdir(mode=0o700, exist_ok=False)
     # Leave time to classify completed rows and serialize a normal prediction.
     score_deadline = a.deadline-min(2., max(0., a.deadline-start)/10)
-    task = {'request':str(a.request.resolve()),
+    task = {'request':str(a.request.resolve()), 'request_digest': request_digest,
             'evidence':str(a.output.with_name(a.output.name+'.evidence').resolve()),
             'stage_cache':str(stage_root.resolve()), 'output_mode':a.output_mode,
             'request_token':(os.getpid(),time.monotonic_ns()), 'deadline':score_deadline}
@@ -177,7 +197,7 @@ def run_request(a, executor):
                 try: row=completed_score(future.result())
                 except Exception as error: row=unavailable(error,'failed')
                 rows[cid]=row; completed[cid]=row
-                if row.get('execution_status')=='completed' and len(request['candidates'])==1:
+                if a.output_mode == 'fast' and row.get('execution_status')=='completed' and len(request['candidates'])==1:
                     # Only retain the independent B0 results; bounded and request-verified.
                     _score_seeds[keys[cid]]=row
                     while len(_score_seeds)>4: _score_seeds.pop(next(iter(_score_seeds)))
@@ -187,6 +207,7 @@ def run_request(a, executor):
         requested=candidates; candidates=[]
         for candidate in requested:
             cid=candidate['id'];key,knowledge=seed_key(candidate)
+            keys[cid] = key
             cached=_score_seeds.get(key)
             if cached is not None and a.output_mode=='fast':
                 from _hcu_ttgir_model_task.compiler import file_sha256
@@ -201,7 +222,6 @@ def run_request(a, executor):
                 break
             for candidate in candidates[offset:offset + a.jobs]:
                 cid = candidate['id']
-                keys[cid], _ = seed_key(candidate)
                 future = executor.submit(score_one, cid, task)
                 pending[future] = cid
                 active.add(future)
@@ -231,6 +251,7 @@ def run_request(a, executor):
     def score_batch(candidates):
         return score_in_batches(candidates, score_group, SCORE_BATCH_SIZE, record_batch)
 
+    stage_root.mkdir(mode=0o700, exist_ok=False)
     try:
         with execution_scope(a.output_mode, selection_only=True):
             result=predictor._predict(request,score_batch=score_batch)
@@ -271,6 +292,7 @@ def main():
     parser.add_argument('--output-mode',choices=('fast','evidence'),default='evidence')
     parser.add_argument('--deadline',type=float)
     parser.add_argument('--server-fd',type=int)
+    parser.add_argument('--request-digest')
     a=parser.parse_args();load_package(a.root)
     initialize_scorer(a.root)
     import threading
@@ -297,11 +319,12 @@ def main():
                     if command.get('command')=='shutdown':
                         break
                     try:
-                        if set(command)!={'command','request','output','progress','output_mode','nonce','deadline'} or command['command']!='predict':
+                        if set(command)!={'command','request','request_digest','output','progress','output_mode','nonce','deadline'} or command['command']!='predict':
                             raise ValueError('Invalid model service command')
                         task=argparse.Namespace(**vars(a))
                         if command['output_mode'] not in ('fast','evidence'):raise ValueError('Invalid output mode')
                         task.output_mode=command['output_mode']
+                        task.request_digest=command['request_digest']
                         task.deadline=command['deadline']
                         for key in ('request','output','progress'):setattr(task,key,Path(command[key]))
                         stats=run_request(task,executor)
