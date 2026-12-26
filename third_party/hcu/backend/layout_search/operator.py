@@ -328,6 +328,11 @@ def prepare_operator(function, arguments, directory, *, limits=None, model=None,
     reporting = terminal_report(directory / 'search/report.json') if report is None else nullcontext(report)
     with reporting as report:
         fixture = AutomaticFixture(arguments)
+        if model is None:
+            from .model_adapter import OperatorModelAdapter
+            from .resources import model_runtime_options
+            model = OperatorModelAdapter(**model_runtime_options())
+            model.preload(deadline)
         extractor = JITHostExtractor(directory / 'frontend', deadline=deadline, fixture=fixture)
         try:
             extraction = extractor.extract(function, fixture.inputs)

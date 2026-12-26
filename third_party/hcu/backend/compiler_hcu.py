@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 from types import ModuleType
 import hashlib
-import json
 import tempfile
 import re
 import subprocess
@@ -617,8 +616,11 @@ class HIPBackend(BaseBackend):
 
         hcu.passes.ttgpuir.add_allocate_shared_memory(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
-        from .deferred_raw import (deferred_raw_materialize, finish_deferred_raw_materialize)
-        deferred_raw_materialize(mod, pm)
+        if _layout_candidate:
+            from .layout_search import pipeline as continuation
+        else:
+            from .deferred_raw import deferred_raw_materialize, finish_deferred_raw_materialize
+            deferred_raw_materialize(mod, pm)
         # Before inline: remember tle.raw so make_amdgcn can opt into dcc.
         metadata["hcu_tle_raw"] = "tle.dsl_region" in str(mod)
         tle.raw_passes.add_tle_dsl_region_inline(pm)
@@ -671,16 +673,11 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_builtin_func_to_llvmir(pm, __HIP_FTZ)
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
-        observe_lds = None
-        if _layout_candidate and metadata.get("layout_shared_allocations"):
-            observe_lds = hcu.layout.observe_lds(pm, list(metadata["layout_shared_allocations"]))
-        pm.run(mod, 'make_llir')
-        if observe_lds is not None:
-            from .layout_search.audit import check_shared_allocations
-            metadata["layout_observed_lds"] = check_shared_allocations(
-                metadata["layout_shared_allocations"], json.loads(observe_lds()))
-
-        finish_deferred_raw_materialize()
+        if _layout_candidate:
+            continuation.run_verified_conversion(pm, mod, metadata)
+        else:
+            pm.run(mod, 'make_llir')
+            finish_deferred_raw_materialize()
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it

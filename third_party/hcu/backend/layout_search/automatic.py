@@ -2,6 +2,7 @@
 import ast
 from dataclasses import replace
 import fcntl
+from functools import lru_cache
 import inspect
 import json
 import logging
@@ -33,10 +34,15 @@ _METADATA = {'numel', 'size', 'stride', 'dim', 'element_size', 'storage_offset',
              'new_empty', 'new_empty_strided', 'item'}
 
 
+@lru_cache(maxsize=128)
+def _operator_definition(source):
+    return ast.parse(source).body[0]
+
+
 def _operator_source(function):
     try:
         source = textwrap.dedent(inspect.getsource(function))
-        definition = ast.parse(source).body[0]
+        definition = _operator_definition(source)
     except (OSError, TypeError, SyntaxError) as error:
         raise LayoutTuneError("HCU tuning requires an inspectable Python operator") from error
     closure = inspect.getclosurevars(function)
@@ -144,9 +150,15 @@ def _publish(prepared, temporary, destination, report):
         path = staging / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         os.link(manifest.parent / relative, path)
+    stale = temporary / "stale"
     if destination.exists():
-        destination.rename(temporary / "stale")
-    staging.rename(destination)
+        destination.rename(stale)
+    try:
+        staging.rename(destination)
+    except OSError:
+        if stale.exists():
+            stale.rename(destination)
+        raise
 
     def published(path):
         return destination / path.resolve().relative_to(manifest.parent)
@@ -194,6 +206,20 @@ def _prepare(function, arguments, root, key):
         return prepared
 
 
+def _memory_hit(cache, key):
+    prepared = cache.get(key)
+    if prepared is None:
+        return None
+    try:
+        check_source_guards(prepared.extraction, source_cache=prepared._source_guard_cache)
+        for index, kernel in enumerate(prepared.extraction.jit_functions, 1):
+            require_marker(kernel, index)
+    except ContractError:
+        return None
+    _LOG.info("HCU layout memory hit %s", key)
+    return prepared
+
+
 def call_operator(function, args, kwargs, cache):
     target = driver.active.get_current_target()
     if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
@@ -202,26 +228,22 @@ def call_operator(function, args, kwargs, cache):
     bound.apply_defaults()
     arguments = dict(bound.arguments)
     key = _input_key(function, arguments)
+    # A loaded deployment owns its handles. The interprocess lock protects
+    # preparation and disk publication, never a launch on the caller's stream.
+    prepared = _memory_hit(cache, key)
+    if prepared is not None:
+        return prepared(*args, **kwargs)
     root = Path(knobs.cache.dir) / 'hcu-layout-v13'
     root.mkdir(parents=True, exist_ok=True)
     with (root / (key + '.lock')).open('a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        prepared = cache.get(key)
-        if prepared is not None:
-            try:
-                check_source_guards(prepared.extraction, source_cache=prepared._source_guard_cache)
-                for index, kernel in enumerate(prepared.extraction.jit_functions, 1):
-                    require_marker(kernel, index)
-            except ContractError:
-                del cache[key]
-                prepared = None
+        prepared = _memory_hit(cache, key)
         if prepared is None:
+            cache.pop(key, None)
             prepared = _prepare(function, arguments, root, key)
             if prepared.extraction is not None:
                 cache[key] = prepared
                 if len(cache) > 32:
                     cache.popitem(last=False)
-        else:
-            _LOG.info("HCU layout memory hit %s", key)
     # No fallback or retry is legal after entering the real function.
     return prepared(*args, **kwargs)

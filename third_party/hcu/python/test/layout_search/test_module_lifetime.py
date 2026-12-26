@@ -62,6 +62,21 @@ def test_thread_limit_discards_unpublished_module_and_caches_error(monkeypatch):
     utils.own_binary.assert_not_called()
 
 
+def test_ordinary_kernel_does_not_enter_the_owned_loader(monkeypatch):
+    utils = SimpleNamespace(load_binary=Mock(return_value=(9, 10, 8, 0, 256)),
+                            load_owned_binary=Mock(side_effect=AssertionError), own_binary=Mock(),
+                            unload_binary=Mock())
+    kernel = fake_kernel(monkeypatch, utils, Mock(), warps=8)
+    kernel._manage_module = False
+    kernel.metadata.target.backend = 'hip'
+    with pytest.raises(OutOfResources, match='threads'):
+        kernel._init_handles()
+    assert (kernel.module, kernel.function) == (9, 10)
+    utils.load_binary.assert_called_once()
+    utils.unload_binary.assert_not_called()
+    utils.own_binary.assert_not_called()
+
+
 @pytest.mark.parametrize('status', (True, None))
 def test_external_or_unknown_capture_pins_module(status):
     unload = Mock()
@@ -103,7 +118,8 @@ def test_graph_holds_lease_through_replay_and_reset(monkeypatch):
     assert events == ['begin', 'end', (20, 3, False), 'replay', 'reset', (9, 3, True)]
 
 
-def test_native_unload_switches_device_and_keeps_module_if_drain_fails(tmp_path):
+@pytest.mark.parametrize('ownership', [True, False])
+def test_native_unload_switches_device_and_keeps_module_if_drain_fails(tmp_path, ownership):
     cc = shutil.which('cc')
     if cc is None:
         pytest.skip('requires a CPU C compiler')
@@ -135,6 +151,8 @@ int hipStreamIsCapturing(void *stream, int *state) {
   *state = stream != (void *)0; return 0;
 }
 ''')
+    if not ownership:
+        source.write_text(source.read_text().replace('int hipModuleUnload(', 'int missingUnload('))
     subprocess.run([cc, '-shared', '-fPIC', str(source), '-o', str(lib)], check=True, capture_output=True)
     fake = ctypes.CDLL(str(lib))
     backend = Path(__file__).resolve().parents[3] / 'backend'
@@ -144,6 +162,12 @@ int hipStreamIsCapturing(void *stream, int *state) {
     assert driver.is_stream_capturing(0) is False
     assert driver.is_stream_capturing(12) is True
     assert driver.is_stream_capturing(13) is None
+    if not ownership:
+        with pytest.raises(RuntimeError, match='independently loaded'):
+            driver.load_owned_binary('test', b'hsaco', 0, 0)
+        assert fake.testLive() == 0
+        assert driver.load_binary('test', b'hsaco', 0, 0)[:2] == (17, 18)
+        return
 
     with pytest.raises(RuntimeError, match='simulated HIP failure'):
         driver.load_binary('missing', b'hsaco', 0, 0)

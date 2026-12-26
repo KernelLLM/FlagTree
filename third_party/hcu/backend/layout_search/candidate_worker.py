@@ -240,6 +240,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serve', action='store_true')
+    parser.add_argument('--preload', action='store_true')
     parser.add_argument('--control-fd', type=int)
     parser.add_argument('--request', type=Path)
     parser.add_argument('--response', type=Path)
@@ -247,6 +248,11 @@ def main():
     if args.serve:
         if args.control_fd is None: parser.error('--serve requires --control-fd')
         from .persistent_workers import serve
+        if args.preload:
+            # Hash the actual worker library once, independently of the host.
+            # No source, layout, or GPU state is needed for this fingerprint.
+            from triton.runtime.cache import triton_key
+            triton_key()
         serve(CompilerSession(), args.control_fd)
     else:
         if args.request is None or args.response is None: parser.error('request and response are required')

@@ -24,6 +24,32 @@ class ModelLoweringTests(unittest.TestCase):
         self.assertEqual(search.OperatorSearch(lowering_jobs=2).lowering_jobs,2)
 
 class CandidateDispatchTests(unittest.TestCase):
+    def test_paired_verification_preserves_order_and_spills_only_while_idle(self):
+        import threading
+        import time
+        from unittest.mock import Mock
+        candidates = importlib.import_module(PACKAGE_NAME + '.candidates')
+        together = threading.Barrier(2, timeout=5)
+        second_finished = threading.Event()
+
+        def execute(request, task):
+            together.wait()
+            batch = request['candidates']
+            if batch[0] == 0:
+                self.assertTrue(second_finished.wait(timeout=5))
+            else:
+                second_finished.set()
+            return batch
+
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Mock(staged=False)
+            with candidates.CandidateWorkers(time.monotonic() + 10, Path(temp), workspace=workspace) as workers:
+                with patch.object(workers, '_execute', side_effect=execute):
+                    batches = workers.verify({'candidates': list(range(7))})
+                self.assertEqual(batches, [[0, 1, 2, 3], [4, 5, 6]])
+                self.assertEqual(workers.in_flight, 0)
+                workspace.check_capacity.assert_called_once()
+
     def test_two_cpu_workers_have_distinct_request_and_log_directories(self):
         from concurrent.futures import ThreadPoolExecutor
         import json,time

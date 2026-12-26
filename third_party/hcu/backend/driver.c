@@ -133,12 +133,16 @@ static const char *hipLibSearchPaths[] = {"/*py_libhip_search_path*/"};
                   void **optionValues)                                         \
   FOR_EACH_ERR_FN(hipModuleGetFunction, hipFunction_t *function,               \
                   hipModule_t module, const char *kname)                       \
-  FOR_EACH_ERR_FN(hipModuleUnload, hipModule_t module)                          \
-  FOR_EACH_ERR_FN(hipGetDevice, int *device)                                    \
-  FOR_EACH_ERR_FN(hipSetDevice, int device)                                     \
-  FOR_EACH_ERR_FN(hipDeviceSynchronize, void)                                   \
   FOR_EACH_ERR_FN(hipFuncGetAttribute, int *, hipFunction_attribute attr,      \
                   hipFunction_t function)
+
+// Ordinary JIT modules have process lifetime. A runtime providing only the
+// original loader APIs must still be able to initialize and launch them.
+#define HIP_OWNERSHIP_SYMBOLS(F)                                                \
+  F(hipModuleUnload, hipModule_t module)                                        \
+  F(hipGetDevice, int *device)                                                 \
+  F(hipSetDevice, int device)                                                  \
+  F(hipDeviceSynchronize, void)
 
 #define TRITON_HIP_MSG_BUFF_SIZE (1024U)
 
@@ -150,6 +154,7 @@ struct HIPSymbolTable {
   const char *(*hipSymbolName)(__VA_ARGS__);
 
   HIP_SYMBOL_LIST(DEFINE_EACH_ERR_FIELD, DEFINE_EACH_STR_FIELD)
+  HIP_OWNERSHIP_SYMBOLS(DEFINE_EACH_ERR_FIELD)
 };
 
 static struct HIPSymbolTable hipSymbolTable;
@@ -217,7 +222,12 @@ bool initSymbolTable() {
     return false;
   }
 
+#define QUERY_OPTIONAL(name, ...)                                              \
+  *(void **)&hipSymbolTable.name = dlsym(lib, #name);
+  HIP_OWNERSHIP_SYMBOLS(QUERY_OPTIONAL)
+#undef QUERY_OPTIONAL
   *(void **)&hipStreamIsCapturingOptional = dlsym(lib, "hipStreamIsCapturing");
+  dlerror();
   return true;
 }
 
@@ -303,7 +313,8 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
   hipError_t status = hipSymbolTable.hipModuleGetFunction(&fun, mod, name);
   if (status != hipSuccess) {
     // No function handle has escaped this call; there is nothing to drain.
-    hipSymbolTable.hipModuleUnload(mod);
+    if (hipSymbolTable.hipModuleUnload)
+      hipSymbolTable.hipModuleUnload(mod);
     gpuAssert(status, __FILE__, __LINE__);
     return NULL;
   }
@@ -321,9 +332,23 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
   PyObject *result = Py_BuildValue("(KKiii)", (unsigned long long)(uintptr_t)mod,
                                   (unsigned long long)(uintptr_t)fun, n_regs,
                                   n_spills, n_max_threads);
-  if (result == NULL)
+  if (result == NULL && hipSymbolTable.hipModuleUnload)
     hipSymbolTable.hipModuleUnload(mod);
   return result;
+}
+
+static bool canReleaseBinary(void) {
+  return hipSymbolTable.hipModuleUnload && hipSymbolTable.hipGetDevice &&
+         hipSymbolTable.hipSetDevice && hipSymbolTable.hipDeviceSynchronize;
+}
+
+static PyObject *loadOwnedBinary(PyObject *self, PyObject *args) {
+  if (!canReleaseBinary()) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    "HIP runtime cannot release independently loaded modules");
+    return NULL;
+  }
+  return loadBinary(self, args);
 }
 
 static PyObject *unloadBinary(PyObject *self, PyObject *args) {
@@ -332,6 +357,10 @@ static PyObject *unloadBinary(PyObject *self, PyObject *args) {
   int synchronize;
   if (!PyArg_ParseTuple(args, "Kip", &module, &device, &synchronize))
     return NULL;
+  if (!canReleaseBinary()) {
+    PyErr_SetString(PyExc_RuntimeError, "HIP module release unavailable");
+    return NULL;
+  }
 
   hipError_t status;
   hipError_t restore = hipSuccess;
@@ -478,6 +507,8 @@ cleanup:
 static PyMethodDef ModuleMethods[] = {
     {"load_binary", loadBinary, METH_VARARGS,
      "Load provided hsaco into HIP driver"},
+    {"load_owned_binary", loadOwnedBinary, METH_VARARGS,
+     "Load a module requiring independent release"},
     {"unload_binary", unloadBinary, METH_VARARGS,
      "Release a module on its loading device, optionally draining the device"},
     {"is_stream_capturing", isStreamCapturing, METH_O,

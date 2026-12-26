@@ -550,6 +550,8 @@ class CompiledKernel:
         kernel_driver = self._get_kernel_driver()
         # create launcher
         launcher = kernel_driver.launcher_cls(self.src, self.metadata)
+        if not self._manage_module:
+            self._run = launcher
         max_shared = max_shared_mem(device)
         # not enough shared memory to run the kernel
         if self.metadata.shared > max_shared:
@@ -562,9 +564,23 @@ class CompiledKernel:
         if knobs.runtime.kernel_load_start_hook is not None:
             knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
         # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
-        utils = kernel_driver.utils
-        own_module = utils.own_binary if self._manage_module else None
-        module, function, n_regs, n_spills, n_max_threads = utils.load_binary(
+        if self._manage_module:
+            self._load_owned(kernel_driver.utils, launcher, device, raise_)
+        else:
+            self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = kernel_driver.utils.load_binary(
+                self.name, self.kernel, self.metadata.shared, device)
+            warp_size = self.metadata.target.warp_size
+            if self.metadata.num_warps * warp_size > self.n_max_threads \
+                    and self.metadata.target.backend != "maca":  # flagtree metax
+                raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
+        if knobs.runtime.kernel_load_end_hook is not None:
+            knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
+
+    def _load_owned(self, utils, launcher, device, raise_):
+        """Publish independently owned handles only after resource checks."""
+        own_module = utils.own_binary
+        load = getattr(utils, "load_owned_binary", utils.load_binary)
+        module, function, n_regs, n_spills, n_max_threads = load(
             self.name, self.kernel, self.metadata.shared, device)
 
         def discard():
@@ -581,21 +597,14 @@ class CompiledKernel:
             error = OutOfResources(self.metadata.num_warps * warp_size, n_max_threads, "threads")
             discard()
             raise_(error)
-        if own_module is not None:
-            try:
-                owner = own_module(module, device)
-            except Exception:
-                discard()
-                raise
-            launcher = functools.partial(_launch_owned, owner, launcher)
-        # Publish only after resource checks. The normal JIT keeps its existing
-        # process-lifetime driver handles (including handles used by external
-        # graphs); independently loaded HCU variants opt into managed ownership.
+        try:
+            owner = own_module(module, device)
+        except Exception:
+            discard()
+            raise
         self.module, self.function = module, function
         self.n_regs, self.n_spills, self.n_max_threads = n_regs, n_spills, n_max_threads
-        self._run = launcher
-        if knobs.runtime.kernel_load_end_hook is not None:
-            knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
+        self._run = functools.partial(_launch_owned, owner, launcher)
 
     @property
     def run(self):

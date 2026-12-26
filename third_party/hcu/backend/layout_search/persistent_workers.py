@@ -129,10 +129,12 @@ def _close_slots(slots):
 
 
 class NativeWorkerPool:
-    def __init__(self, directory, *, size=2, command=None, environment=None, max_requests=256):
+    def __init__(self, directory, *, size=2, command=None, environment=None, max_requests=256, preload=False):
         if type(size) is not int or size not in (1, 2):
             raise ValueError('Native worker count must be one or two')
         command = command or [sys.executable, '-B', '-m', 'triton.backends.hcu.layout_search.candidate_worker']
+        if preload:
+            command = [*command, '--preload']
         environment = environment or dict(os.environ, HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='',
                                            PYTHONDONTWRITEBYTECODE='1')
         self.slots = [WorkerSlot(command, Path(directory) / ('server-%d' % i), environment,
@@ -144,6 +146,15 @@ class NativeWorkerPool:
         self.closed = False
         self.lock = threading.Lock()
         self._finalizer=weakref.finalize(self,_close_slots,self.slots)
+
+    def start(self, deadline):
+        """Start the isolated interpreters without submitting candidate work."""
+        with self.lock:
+            if self.closed:
+                raise WorkerFailure('Native pool is closed')
+            for slot in self.slots:
+                check_deadline(deadline)
+                slot.prepare()
 
     def execute(self, request, response, log, *, deadline, preferred_pid=None):
         check_deadline(deadline)

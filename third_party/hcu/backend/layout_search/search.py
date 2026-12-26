@@ -1,6 +1,6 @@
 """Score final TTGIR and compile the selected whole-operator mapping."""
 from __future__ import annotations
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import asdict
 from .outcome import WinnerBundle, record_selection, terminal_report
@@ -22,15 +22,17 @@ SearchLimits=CandidateLimits
 
 def verify_scored_files(request, selected, graph, mapping):
     """Bind each scheduled occurrence to the precise TTGIR read by the model."""
+    from .stage_cache import read_stable, sha
     entries = [entry for entry in request['candidates'] if entry['id'] == selected]
     if len(entries) != 1:
         raise ContractError('Selected plan is absent or duplicated in the scoring request')
     ttgir = entries[0]['ttgir']
     contract = request['read_contract']
     upper = Path(ttgir['upper_ir'])
-    if contract.get(str(upper)) != file_sha256(upper):
+    data = read_stable(upper)
+    if contract.get(str(upper)) != sha(data):
         raise ContractError('Scored caller bindings changed')
-    calls = json.loads(upper.read_text())['operations']
+    calls = json.loads(data)['operations']
     kernels = ttgir['kernels']
     if len(calls) != len(kernels) or len(calls) != len(graph.calls):
         raise ContractError('Scored kernel count differs from the complete operator')
@@ -90,7 +92,8 @@ class OperatorSearch:
                         execution_status='timed_out' if isinstance(error, TimeoutError) else 'failed',
                         error_type=type(error).__name__, reason=str(error))
 
-    def _collect(self, graph, sources, directory, *, work_deadline, deadline, staged, report, lifetime):
+    def _collect(self, graph, sources, directory, *, work_deadline, deadline, staged, report, lifetime,
+                 native_pool=None):
         staged = (staged and self.collection_factory is CandidateCollection and
                   os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent')
         timings = report['timings_seconds']
@@ -101,6 +104,8 @@ class OperatorSearch:
             workspace = lifetime.enter_context(CandidateWorkspace(directory, enabled=staged))
             try:
                 options = {'workspace': workspace} if workspace.staged else {}
+                if native_pool is not None:
+                    options['native_pool'] = native_pool
                 collection = self.collection_factory(graph, sources, directory, self.limits,
                                                      deadline=work_deadline, **options)
                 close = getattr(collection, 'close', None)
@@ -127,6 +132,7 @@ class OperatorSearch:
                     raise
                 # Discard the failed scratch attempt and retry under the same deadline.
                 lifetime.close()
+                native_pool = None
                 staged = False
                 report['diagnostics'].append({'stage': 'candidate-workspace', 'reason': str(error)})
             finally:
@@ -184,6 +190,18 @@ class OperatorSearch:
                 from .model_inputs import resolve_input_facts
                 model.input_facts = resolve_input_facts(graph, directory, source=model.input_facts, deadline=work_deadline)
                 report['input_facts'] = {'sha256': model.input_facts.digest}
+            native_pool = None
+            if (captured_model and self.collection_factory is CandidateCollection
+                    and os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent'):
+                from .persistent_workers import NativeWorkerPool
+                native_pool = lifetime.enter_context(NativeWorkerPool(
+                    directory / 'candidate-worker-logs', size=self.lowering_jobs, preload=True))
+                try:
+                    native_pool.start(work_deadline)
+                except OSError as error:
+                    native_pool.close()
+                    native_pool = None
+                    diagnostics.append({'stage': 'native-startup', 'reason': str(error)})
             preflight = getattr(model, 'baseline_preflight', None)
             if official_artifacts and (captured_model or callable(preflight)):
                 # A timed-out gate must leave time to compile and measure ordinary variants.
@@ -202,7 +220,8 @@ class OperatorSearch:
                         status='fallback_baseline_unjudged' if baseline_ineligible else 'fallback_baseline_incomplete')
             check_deadline(work_deadline)
             collection, plans = self._collect(graph, sources, directory / 'candidates',
-                work_deadline=work_deadline, deadline=deadline, staged=captured_model, report=report, lifetime=lifetime)
+                work_deadline=work_deadline, deadline=deadline, staged=captured_model, report=report, lifetime=lifetime,
+                native_pool=native_pool)
             check_deadline(deadline)
             baseline_plan=None
             if not captured_model:
@@ -482,9 +501,11 @@ class OperatorSearch:
                 ensure_isa(tuple(dict.fromkeys(v for _, v in selected_plan.assignments)))
             selected={call:artifact_at(call,v) for call,v in selected_plan.assignments};binaries={};t=time.monotonic()
             if finalize:
-                # Do not launch multiple clangs at once; a single lazy worker
-                # uses the search deadline and stays alive across unique binaries.
-                with CandidateWorkers(deadline, directory / 'binary-finalization', worker_count=1) as workers:
+                # Linking is serial. The selected continuation has already
+                # promoted the collection's workers to the full deadline.
+                linker = (nullcontext(collection.workers) if isinstance(collection, CandidateCollection)
+                          else CandidateWorkers(deadline, directory / 'binary-finalization', worker_count=1))
+                with linker as workers:
                     def finalize_binaries(artifacts):
                         for artifact in {a.id: a for a in artifacts}.values():
                             check_deadline(deadline)

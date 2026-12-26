@@ -1,6 +1,7 @@
 """Explicit, CPU-only candidate construction. No winner and no model imports."""
 from __future__ import annotations
 from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -96,7 +97,7 @@ class CandidateLimits:
 
 class CandidateWorkers:
     """At most two reusable crash-isolated native processes per collection."""
-    def __init__(self, deadline, directory, *, task_seconds=120, worker_count=2, workspace=None):
+    def __init__(self, deadline, directory, *, task_seconds=120, worker_count=2, workspace=None, pool=None):
         self.deadline, self.directory = deadline, Path(directory)
         self.workspace = workspace
         # A warm server holds its log open across publication. Network file
@@ -104,10 +105,12 @@ class CandidateWorkers:
         self.server_directory = (workspace.directory.parent / 'candidate-worker-logs'
                                  if workspace is not None and workspace.staged else self.directory)
         self.task_seconds=task_seconds
-        self.worker_count = worker_count
+        self.worker_count = len(pool.slots) if pool is not None else worker_count
         self.ordinal = 0
         self.dispatch_lock = threading.Lock()
-        self.pool = None
+        self.pool = pool
+        self.in_flight = 0
+        self.verifier = None
         self.oneshot_processes = {}
         self.closed = False
         self.worker_mode = os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent')
@@ -119,11 +122,21 @@ class CandidateWorkers:
         check_deadline(self.deadline)
         with self.dispatch_lock:
             if self.closed: raise CandidateBudgetExceeded('Candidate worker collection is closed')
-            if self.workspace is not None:
+            # Relocate a staged directory only when no compiler can be
+            # publishing into it or waiting to read its response.
+            if self.workspace is not None and not self.in_flight:
                 self.workspace.check_capacity()
             self.ordinal += 1
             task = self.directory / ('task-%06d' % self.ordinal)
             task.mkdir(parents=True, exist_ok=False)
+            self.in_flight += 1
+        try:
+            return self._execute(request, task)
+        finally:
+            with self.dispatch_lock:
+                self.in_flight -= 1
+
+    def _execute(self, request, task):
         task_deadline=self.deadline
         task_deadline=min(task_deadline,time.monotonic()+self.task_seconds)
         request = dict(request, progress_path=str(task / 'progress.json'), partial_path=str(task/'partial.json'), deadline=task_deadline)
@@ -205,10 +218,26 @@ class CandidateWorkers:
         return result
 
 
+    def verify(self, request):
+        """Dispatch disjoint plan IDs, returning batches in proposal order."""
+        items = request['candidates']
+        if len(items) <= 4:
+            return [self.run(request)]
+        with self.dispatch_lock:
+            if self.closed:
+                raise CandidateBudgetExceeded('Candidate worker collection is closed')
+            if self.verifier is None:
+                self.verifier = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hcu-verify')
+            middle = (len(items) + 1) // 2
+            other = self.verifier.submit(self.run, dict(request, candidates=items[middle:]))
+        first = self.run(dict(request, candidates=items[:middle]))
+        return [first, other.result()]
+
     def close(self):
         with self.dispatch_lock:
             self.closed = True
             pool, self.pool = self.pool, None
+            verifier, self.verifier = self.verifier, None
             processes, self.oneshot_processes = self.oneshot_processes, {}
         if pool is not None:
             pool.close()
@@ -216,6 +245,8 @@ class CandidateWorkers:
             from .persistent_workers import terminate_process_group
             for process, start_identity in processes.items():
                 terminate_process_group(process, start_identity)
+        if verifier is not None:
+            verifier.shutdown(wait=True, cancel_futures=True)
 
     def __enter__(self): return self
     def __exit__(self, *args): self.close()
@@ -236,7 +267,7 @@ class CandidateVariant:
 
 
 class CandidateCollection:
-    def __init__(self, graph, sources, directory, limits=None, *, deadline=None, workspace=None):
+    def __init__(self, graph, sources, directory, limits=None, *, deadline=None, workspace=None, native_pool=None):
         self.limits = limits or CandidateLimits()
         self.deadline = time.monotonic() + self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(self.deadline)
@@ -259,7 +290,7 @@ class CandidateCollection:
                 raise ContractError('Candidate generation supports gfx936 only')
         self.directory.mkdir(parents=True, exist_ok=True)
         self.workers = CandidateWorkers(self.deadline, self.directory / 'workers',
-                                        task_seconds=self.limits.native_task_seconds, workspace=workspace)
+                                        task_seconds=self.limits.native_task_seconds, workspace=workspace, pool=native_pool)
         self.spaces = {}; self.variants = {}; self.originals = {}; self.exhausted = set()
         self.interface_changes = {}
         self._source_seen = {}; self._source_materializations = {}; self._recorded_intents = {}
@@ -718,7 +749,12 @@ class CandidateCollection:
             yield from ((variant, True) for variant in pending.values())
             return
         stream = iter(pending.values())
-        while batch := {variant.plan.id: variant for variant in islice(stream, 4)}:
+        # Dependent descriptor trials consume empty-factory proofs between
+        # batches. Only independent assignments use both native processes.
+        parallel = (getattr(context, 'sparse_verification', False) and getattr(context, 'shared', None) is None
+                    and self.workers.worker_mode == 'persistent' and self.workers.worker_count == 2)
+        width = 8 if parallel else 4
+        while batch := {variant.plan.id: variant for variant in islice(stream, width)}:
             checked = {}
             shared = getattr(context, 'shared', None)
             if shared is not None and context.structural_mode.startswith('shared-interfaces@'):
@@ -752,24 +788,26 @@ class CandidateCollection:
             else:
                 items = [dict(plan_id=v.plan.id, record=pack_candidate_record(v.plan, v.specification))
                          for v in batch.values()]
-            result = self.workers.run(self._request(source, options, 'verify-materializations',
+            results = self.workers.verify(self._request(source, options, 'verify-materializations',
                 late_pipeline=getattr(context, 'late_pipeline', False),
                 structural_mode=getattr(context, 'structural_mode', 'identity'),
                 preferred_worker_pid=getattr(context, 'worker_pid', None),
                 verification_root=str(self.directory / 'verified-materializations'),
                 candidates=items))
-            rows = result['verification']
-            if result.get('shared_input_reuses'):
-                self.structure_stats['shared:input-reused'] += result['shared_input_reuses']
-            self.report['native_verification_batches'].append(dict(
-                source_id=source.id, num_warps=options['num_warps'],
-                structural_mode=getattr(context, 'structural_mode', 'identity'),
-                late_pipeline=getattr(context, 'late_pipeline', False),
-                candidates=len(rows), timings=result.get('verification_timings', {}),
-                dispatch_seconds=result.get('dispatch_elapsed_seconds'),
-                worker_cpu_seconds=result.get('worker_cpu_seconds'),
-                response_bytes=result.get('response_bytes'),
-                request_bytes=result.get('request_bytes'), snapshot_counts=result.get('snapshot_counts')))
+            rows = []
+            for result in results:
+                rows.extend(result['verification'])
+                if result.get('shared_input_reuses'):
+                    self.structure_stats['shared:input-reused'] += result['shared_input_reuses']
+                self.report['native_verification_batches'].append(dict(
+                    source_id=source.id, num_warps=options['num_warps'],
+                    structural_mode=getattr(context, 'structural_mode', 'identity'),
+                    late_pipeline=getattr(context, 'late_pipeline', False),
+                    candidates=len(result['verification']), timings=result.get('verification_timings', {}),
+                    dispatch_seconds=result.get('dispatch_elapsed_seconds'),
+                    worker_cpu_seconds=result.get('worker_cpu_seconds'),
+                    response_bytes=result.get('response_bytes'),
+                    request_bytes=result.get('request_bytes'), snapshot_counts=result.get('snapshot_counts')))
             if len(rows) != len(batch) or {row['plan_id'] for row in rows} != set(batch):
                 raise ContractError('Native verification omitted a generated candidate')
             self.report['preverification_candidates'] += len(rows)

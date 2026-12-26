@@ -1,8 +1,23 @@
-"""Early candidate pipeline. Late snapshots use HIPBackend.make_ttgir."""
+"""Early planning, layout suffix and selected TTGIR conversion."""
+import json
 from triton import knobs
 from triton._C.libtriton import hcu, ir, passes, tle
 from triton.runtime._distributed import DistributedRtContext
 from triton.backends.hcu.compiler_hcu import HIPBackend, is_pingpong_schedule_enabled
+
+
+def run_verified_conversion(pm, mod, metadata):
+    """Only sealed IR can cross the worker boundary, never pending raw sources."""
+    from .audit import check_shared_allocations
+    from .contracts import UnsupportedScope
+
+    if metadata.get("hcu_tle_raw"):
+        raise UnsupportedScope("Raw source regions require the original JIT context")
+    allocations = metadata.get("layout_shared_allocations")
+    observe = hcu.layout.observe_lds(pm, list(allocations)) if allocations else None
+    pm.run(mod, 'make_llir')
+    if observe is not None:
+        metadata["layout_observed_lds"] = check_shared_allocations(allocations, json.loads(observe()))
 
 
 def _early_pipeline(mod, options):
