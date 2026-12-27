@@ -8,6 +8,7 @@ from collections import defaultdict
 from math import prod
 
 from .coordinates import integer_attribute
+from .loop_variants import INDICES, ORDERS
 from .layout_encodings import (BlockedSpec, LinearSpec, SliceSpec, blocked_encoding, is_power_of_two,
                                linear_encoding, parse_blocked, parse_linear, parse_slice)
 from .physical_layout import ordered_physical_key
@@ -680,7 +681,7 @@ def coordinated_replays(space, candidate):
         from .matrix_probes import operand_publications
         for role, requests in operand_publications(space, candidate):
             yield candidate.specification, role, requests
-    if strategy == 'memory-profile':
+    if strategy in ('memory-profile', 'collective:state-row-owners'):
         for role, requests in vector_replays(space, candidate):
             yield candidate.specification, role, requests
 
@@ -692,13 +693,14 @@ def vector_replays(space, candidate):
     to vary loop-invariant loads, or postpone replication past pure unary
     work. Only use relations already present in this discovery snapshot.
     """
-    if (candidate.intent.variant.strategy != 'memory-profile' or space.late_pipeline
-            or space.catalog.get('structural_mode') != 'identity' or not space.inference
+    rows = candidate.intent.variant.strategy == 'collective:state-row-owners'
+    if ((not rows and candidate.intent.variant.strategy != 'memory-profile') or space.late_pipeline
+            or space.catalog.get('structural_mode') not in ('identity', *ORDERS, *INDICES) or not space.inference
             or not {'collective', 'handoff', 'memory'} <= space.enabled):
         return
     graph = space.graph
     pins = candidate.intent.boundary.pins
-    if not pins or any(graph.port(*pin[:3])['encoding'] != pin[3] for pin in pins):
+    if not pins or (not rows and any(graph.port(*pin[:3])['encoding'] != pin[3] for pin in pins)):
         return
     scalar, tiled = set(), set()
     for op in graph.operations.values():
@@ -706,7 +708,7 @@ def vector_replays(space, candidate):
             shape = port['shape']
             dim = integer_attribute(op.get('attributes', {}).get('axis'))
             loop = _loop_body(graph, op)
-            if not loop or dim is None or not 0 <= dim < len(shape):
+            if dim is None or not 0 <= dim < len(shape):
                 continue
             if len(shape) == 1:
                 scalar.add((loop, shape[dim]))
@@ -723,12 +725,16 @@ def vector_replays(space, candidate):
     invariant = {key for key in values if not _loop_body(graph, graph.operations[key[0]]) and
                  space.dataflow.consumers(graph.port(*key)['value_id'],
                                           lambda node, *_: node.get('parent_id') == loop)}
-    if not invariant or not values - invariant:
+    if loop is not None and (not invariant or not values - invariant):
         return
+    if loop is None:
+        # A straight-line update shares scalar and tiled normalization but
+        # has no loop-invariant stream to permute.
+        invariant = set()
     fixed = {op['id']: op for op in candidate.specification['operations']}
     delay = []
     for op in graph.operations.values():
-        if (op.get('parent_id') != loop or op['id'] not in fixed or
+        if (_loop_body(graph, op) != loop or op['id'] not in fixed or
                 not op['name'].startswith(('arith.', 'math.')) or not op.get('memory_effect_free')):
             continue
         args = [(j, x) for j, x in enumerate(op['operands']) if x.get('tensor')]
@@ -754,6 +760,9 @@ def vector_replays(space, candidate):
             delay.append(request)
     if delay:
         yield 'defer-replication', tuple(delay)
+        if len(delay) > 1:
+            for request in delay:
+                yield 'single-vector-replication', (request,)
     alternatives = {}
     for action in space.heuristic_proposals:
         if action.reason not in ('ordered-lane', 'exchange-register') or len(action.roots) != 1:

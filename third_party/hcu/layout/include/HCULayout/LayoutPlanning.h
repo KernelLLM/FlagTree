@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <array>
 
 namespace mlir { class PassManager; }
 
@@ -15,6 +16,14 @@ namespace mlir::triton::gpu {
 llvm::Expected<std::vector<unsigned>> writtenHcuArguments(ModuleOp module);
 std::optional<unsigned> globalPointerArgument(Value pointer);
 bool isPrivateSharedWrite(Value pointer);
+std::vector<unsigned> activeProgramPrefix(ModuleOp module, std::array<unsigned, 3> grid, bool apply);
+bool remapHcuPrograms(ModuleOp module, std::array<unsigned, 3> grid,
+                      unsigned fast, unsigned slow, bool rotate, bool apply);
+std::vector<unsigned> groupReadIterations(ModuleOp module, unsigned waves, unsigned applyFactor);
+std::vector<std::vector<unsigned>> earlyReadPackets(
+    ModuleOp module, const std::vector<unsigned> &distinct, bool apply);
+std::vector<std::vector<unsigned>> scheduleIndexPackets(
+    ModuleOp module, const std::vector<unsigned> &distinct, bool early, bool apply);
 // A zero requested depth probes eligibility without changing the input.
 unsigned planMatrixFeed(ModuleOp module, unsigned stages, unsigned depth, bool widen);
 using StoreExtents = std::vector<std::pair<unsigned, int64_t>>;
@@ -23,6 +32,10 @@ StoreExtents forwardPrivateStores(ModuleOp module, unsigned programs, bool apply
 // partition and return the physical grid mapping and its storage requirements.
 llvm::Expected<std::string> partitionHcuCta(ModuleOp module, unsigned axis,
     unsigned maxTiles, unsigned instructionSize, ArrayRef<unsigned> disjoint, unsigned waves, bool apply);
+llvm::Expected<std::string> groupHcuPrograms(ModuleOp module, unsigned axis,
+    unsigned extent, unsigned count, ArrayRef<unsigned> disjoint, StringRef mapping, bool apply);
+llvm::Expected<std::string> partitionHcuWork(ModuleOp module, unsigned gridAxis,
+    unsigned factor, ArrayRef<unsigned> disjoint, unsigned waves, bool apply);
 void freezeHcuLayoutPorts(Operation *op);
 llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
 llvm::Error finishHcuLayoutCandidate(ModuleOp module);

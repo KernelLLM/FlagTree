@@ -10,6 +10,39 @@ from .structural_graph import matrix_tile_capacity
 from .structural_search import AllocationIndex
 
 
+def can_change_kpack(catalog, current):
+    """Reject alternate MMAC packets that duplicate part of a contraction.
+
+    getInstrShapeForOperand assigns kWidth consecutive elements to each
+    K group. With a wider packet than K, MMAC's small-K compensation scales
+    the entire accumulator, including any nonzero C or prior loop iterations.
+    A global kpack choice must be safe for *all* affected dots.
+    """
+    if current not in (1, 2):
+        return False
+    found = False
+    for op in catalog['operations']:
+        if op['name'] != 'tt.dot' or not any(p.get('instruction_operand') for p in op['operands']):
+            continue
+        found = True
+        shape = op['operands'][0].get('shape', ())
+        instruction = (op['results'][0].get('matrix_geometry') or {}).get('instruction_shape', ())
+        if not shape or len(instruction) != 3:
+            return False
+        m, n, k = instruction
+        lanes = catalog.get('wave_size', 64)
+        width = (op['operands'][0].get('instruction_operand') or {}).get('k_width', 0)
+        if min(m, n, k, width) <= 0 or lanes % min(m, n):
+            return False
+        if width % current:
+            return False
+        target = 2 if current == 1 else 1
+        packet = target * max(k, (width // current) * (lanes // min(m, n)))
+        if shape[-1] < packet or shape[-1] % packet:
+            return False
+    return found
+
+
 def _widen_strip(layout, shape, lanes):
     """Trade a high lane bit for a wave bit before growing the CTA span."""
     fast, other = layout.order

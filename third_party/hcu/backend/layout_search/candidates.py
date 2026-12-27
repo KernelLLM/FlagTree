@@ -13,11 +13,11 @@ import subprocess
 import sys
 import time
 import threading
-from .contracts import ContractError, KernelPlan, OperatorPlan, Topology
+from .contracts import CANDIDATE_POLICY, ContractError, KernelPlan, OperatorPlan, Topology
 from .compiler import SHARED_RECIPES, file_sha256, _file_identity
 from .sources import KernelSource
 from .launch_facts import common_launch_facts
-from . import cta_partition, loop_variants
+from . import cta_partition, loop_variants, program_packets, stream_trials
 from .heuristic_space import candidate_space_from_catalog
 from .propagation import LayoutClosure, InferenceMemo
 from .domains import _typed_plan
@@ -41,8 +41,7 @@ from .wave_layout import propose_wave_layouts
 from .trial_policy import TrialPolicy, describe
 from .trial_pairs import interface_sweeps
 from .joint_trials import JointTrials
-
-CANDIDATE_POLICY = 'layout-static.v13'
+from .matrix_probes import can_change_kpack
 
 
 def _compact_field_launch(analysis, wave, original, wave_size):
@@ -63,11 +62,17 @@ def _compact_field_launch(analysis, wave, original, wave_size):
 
 
 def _snapshot_rules(active, late_pipeline, structural_mode):
-    if structural_mode in loop_variants.ISOLATED:
+    if structural_mode in (*loop_variants.ORDERS, *loop_variants.INDICES):
+        return tuple(rule for rule in active if rule in ('memory', 'collective', 'handoff'))
+    if structural_mode == cta_partition.BRANCH_PAIR:
+        return tuple(rule for rule in active if rule in ('memory', 'record', 'collective', 'handoff'))
+    if structural_mode in program_packets.SCOPED:
+        return tuple(rule for rule in active if rule in ('memory', 'collective'))
+    if structural_mode in loop_variants.ISOLATED and structural_mode != cta_partition.ACTIVE:
         return ()
     if structural_mode in ('inputs', 'outputs', 'all'):
         compatible = {'record', 'handoff'}
-    elif structural_mode == cta_partition.MODE:
+    elif structural_mode in (cta_partition.MODE, cta_partition.ACTIVE):
         # Slicing changes alignment and ownership at both sides of the
         # matrix. Recompute load packets and conversion boundaries on the
         # actual sub-tile, without importing full-tile pins or wave moves.
@@ -384,7 +389,7 @@ class CandidateCollection:
                             original_num_warps=original,
                             dedicated_matrix=dedicated_matrix, shared_snapshot_key=shared.key,
                             controls_only=controls_only, candidate_policy=CANDIDATE_POLICY,
-                            catalog_seeds=bool(set(enabled) - {'shared'}),
+                            catalog_seeds=structural_mode not in program_packets.SCOPED and bool(set(enabled) - {'shared'}),
                             wave_requests=wave_requests.get((late_pipeline, wave), ()) if structural_mode == 'identity'
                                 or structural_mode.startswith('shared-') else (),
                             compact_discovery=True,
@@ -402,24 +407,14 @@ class CandidateCollection:
                         catalog = result['catalog']; raw = result['closure']
                         if not late_pipeline and structural_mode == 'identity' and not controls_only:
                             modes = tuple(result.get('structural_modes', ()))
-                            if len(set(modes)) != len(modes) or any(mode not in ('inputs', 'outputs', 'all', 'chains', 'use-ownership', 'scalar-views', cta_partition.MODE, *loop_variants.ISOLATED) for mode in modes):
+                            if len(set(modes)) != len(modes) or not set(modes) <= loop_variants.EARLY_MODES:
                                 raise ContractError('Malformed native structural-mode proposals')
-                            if 'matrix' in rules:
-                                for mode in modes:
-                                    if mode == cta_partition.MODE or (
-                                            mode in loop_variants.FEEDS and max(wave, original) <= 2 * min(wave, original)):
-                                        stages.append((False, mode))
                             compact = _compact_field_launch(result.get('structural_analysis'), wave, original,
                                                             catalog.get('wave_size'))
-                            stages.extend((False, mode) for mode in modes
-                                if mode not in loop_variants.MATRIX_MODES
-                                and ('handoff' if mode in {'use-ownership', 'scalar-views'} else 'record') in rules
-                                and (wave == original or mode in ('chains', 'scalar-views', 'use-ownership')
-                                     or (mode == 'all' and compact)))
+                            for mode in loop_variants.select(modes, rules, wave, original, compact):
+                                stages.append((False, mode))
                             if ('matrix' in rules and wave == original and source.stage == 'ttir'
-                                    and options.get('kpack', 1) in (1, 2)
-                                    and any(port.get('instruction_operand') for op in catalog['operations']
-                                            if op['name'] == 'tt.dot' for port in op['operands'])):
+                                    and can_change_kpack(catalog, options.get('kpack', 1))):
                                 stages.append((False, 'matrix-kpack'))
                             late_interfaces = any(
                                 op.get('kind') == 'coupled-compute' or op.get('layout_mutable')
@@ -557,13 +552,18 @@ class CandidateCollection:
                     # chain batching and padding contract. Choose that graph
                     # normal form BEFORE layout experiments; the mandatory
                     # original pipeline remains an explicit complete plan.
+                    # A different program traversal or physical grid is
+                    # not an alternate representation of a field chain.
+                    omitted = set()
                     for space, context in contexts:
-                        space.canonical_structural_mode = 'chains'
+                        if context.structural_mode not in loop_variants.CONTROLS:
+                            space.canonical_structural_mode = 'chains'
+                            if context.structural_mode != 'chains':
+                                omitted.add(context.structural_mode)
                     self.report['structural_source_normalizations'].append(dict(
                         source_id=source.id, num_warps=wave, canonical_mode='chains',
                         proof=chains[0].catalog['structural_proof'],
-                        omitted_modes=sorted({context.structural_mode for _, context in contexts
-                                              if context.structural_mode != 'chains'})))
+                        omitted_modes=sorted(omitted)))
         shared_sources = {src for src, spaces in discovered.items()
                           if any(ctx.structural_mode.startswith('shared-') for _, ctx, _ in spaces)}
         shared_calls = sum(src.id in shared_sources for src in sources.values()) > 1
@@ -765,8 +765,13 @@ class CandidateCollection:
         else:
             covered = set()
             if not space.late_pipeline and context.structural_mode == 'identity':
+                for reason, required, optional in stream_trials.control_trials(
+                        pending, self.trial_policy.edits, self._budget):
+                    covered.update(required | optional)
+                    yield reason, required, optional
+                available = {k: v for k, v in pending.items() if k not in covered} if covered else pending
                 for required, optional in handoff_trials(
-                        pending, self.recipe_aliases, self.typed_intents, space.graph, self._budget):
+                        available, self.recipe_aliases, self.typed_intents, space.graph, self._budget):
                     covered.update(required | optional)
                     yield 'handoff:dense-pairing', required, optional
             remaining = (k for k in pending if k not in covered)
@@ -1026,12 +1031,20 @@ class CandidateCollection:
 
     def _deferred_singletons(self, source, domain, baseline_id):
         representatives = dict.fromkeys(self.canonical_plan_ids[p.id] for p in domain)
-        variants = (self.variants[key] for key in representatives if key is not None and key != baseline_id)
+        variants = [self.variants[key] for key in representatives if key is not None and key != baseline_id]
         snapshots = {(options['num_warps'], context.structural_mode): context.shared
                      for _, context, options in self.spaces.get(source.id, ())
                      if getattr(context, 'shared', None) is not None}
-        return deferred_singletons(variants, self.recipe_aliases, self.typed_intents, self._budget,
-                                   shared_snapshots=snapshots)
+        deferred = deferred_singletons(variants, self.recipe_aliases, self.typed_intents, self._budget,
+                                       shared_snapshots=snapshots)
+        if len(self.graph.calls) == 1:
+            remaining = (v for v in variants if v.plan.id not in deferred)
+            partitions = {(context.structural_mode, options['num_warps']): proof
+                          for space, context, options in self.spaces.get(source.id, ())
+                          if (proof := space.catalog.get('structural_proof', {}).get('partition'))}
+            deferred.update(stream_trials.dispatch_controls(remaining, self.trial_policy.edits,
+                                                            self._budget, partitions))
+        return deferred
 
     def iter_operator_plans(self):
         self.discover()

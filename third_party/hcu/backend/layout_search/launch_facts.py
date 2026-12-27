@@ -38,7 +38,7 @@ def common_launch_facts(graph, sources):
         agreed = set.intersection(*[set(_integers(c, controls).items()) for c in calls])
         if any(grid) or agreed:
             result[key] = {'grid': grid, 'integers': [list(pair) for pair in sorted(agreed)]}
-            if cta_partition.request(grid):
+            if len(grid) == 3 and all(grid):
                 distinct = cta_partition.distinct_arguments(calls, graph.tensors)
                 if distinct:
                     result[key]['distinct_arguments'] = distinct
@@ -47,6 +47,10 @@ def common_launch_facts(graph, sources):
 
 def check_launch_facts(artifact, call, controls):
     facts = artifact.certificate.get('launch_facts')
+    if packet := index_packets(artifact):
+        ports = {a.index for a in call.arguments if a.tensor is not None}
+        if not ports.issuperset((*packet['read_arguments'], *packet['write_arguments'])):
+            raise ContractError('Scheduled index reads require tensor-backed arguments')
     if artifact.certificate.get('private_store_spans'):
         ports = {a.index for a in call.arguments if a.tensor is not None}
         if not all(index in ports for index, _ in private_spans(artifact)):
@@ -58,6 +62,22 @@ def check_launch_facts(artifact, call, controls):
             or any(bound and bound != value for bound, value in zip(facts['grid'], call.grid))
             or any(observed.get(index) != value for index, value in facts['integers'])):
         raise ContractError('Candidate specialization does not cover the captured launch')
+
+
+def index_packets(artifact):
+    packet = artifact.certificate.get('index_packets')
+    if packet is None:
+        return None
+    facts = artifact.certificate.get('launch_facts') or {}
+    distinct = facts.get('distinct_arguments', ())
+    if not isinstance(packet, dict) or not distinct or facts.get('preserve_iteration'):
+        raise ContractError('Missing indirect load schedule proof')
+    reads, writes = packet.get('read_arguments'), packet.get('write_arguments')
+    if (not isinstance(reads, list) or not isinstance(writes, list) or (writes and not reads)
+            or any(type(i) is not int or i < 0 for i in (*reads, *writes))
+            or len(set(reads + writes)) != len(reads) + len(writes) or not set(writes) <= set(distinct)):
+        raise ContractError('Unproved indirect load schedule')
+    return packet if writes else None
 
 
 def private_spans(artifact):

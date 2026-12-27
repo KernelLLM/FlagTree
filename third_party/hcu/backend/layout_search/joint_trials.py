@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from math import prod
 
 from .operator_trials import DOMAIN_SIZE
+from .cta_partition import COMPUTE_UNITS
 from .trial_frontier import OBJECTIVES
 
 
@@ -203,6 +204,47 @@ class JointTrials:
         self._family(selected, aligned(self.strong, 'baseline', 'direct'), 'storage_control')
         self._family(selected, aligned(self.pairs - self.strong, 'baseline', 'direct'), 'peer_control')
 
+    def _packet_peers(self):
+        """Match useful work per lane when adjacent streams share an input.
+
+        Equal wave counts need not give equal packet depth for different tile
+        shapes. Each sweep fixes just one efficient peer, so the number of
+        trials grows with the sum of the two domains, never their product.
+        """
+        def packets(site):
+            groups = defaultdict(list)
+            for key in self.keys[site]:
+                self.check()
+                edit = self.edits[key]
+                g = edit.geometry
+                if (edit.late or edit.mode != 'identity' or g.reductions or g.matrices or
+                        g.protocols or not edit.payload or not (edit.packet_local or edit.baseline)):
+                    continue
+                if any(b.replicas != 1 or not b.site.bits or not b.packet_span for b in edit.payload):
+                    continue
+                size = max(b.site.size * b.site.bits for b in edit.payload)
+                lanes = edit.waves * edit.wave_size
+                if size % lanes == 0 and size // lanes <= 128:
+                    groups[size // lanes].append(key)
+            return groups
+
+        for a, b in sorted(self.pairs - self.strong):
+            if (self._distance(a, b) != 1 or self.calls[a].grid != self.calls[b].grid or
+                    prod(self.calls[a].grid) >= COMPUTE_UNITS):
+                continue
+            left, right = packets(a), packets(b)
+            for depth in sorted(left.keys() & right.keys()):
+                xs, ys = left[depth], right[depth]
+                x0 = min(xs, key=lambda k: self.edits[k].preference(2))
+                y0 = min(ys, key=lambda k: self.edits[k].preference(2))
+                if self.edits[x0].waves == self.edits[y0].waves:
+                    continue
+                for x in xs:
+                    yield self._pins((a, x), (b, y0))
+                for y in ys:
+                    if y != y0:
+                        yield self._pins((a, x0), (b, y))
+
     def _cover(self, rows):
         """Vary each endpoint in turn. Keep witnesses from all directions."""
         selected = set()
@@ -255,7 +297,8 @@ class JointTrials:
         self._short_roles(covered)
         self._wave_controls(covered)
         selected = self._cover(covered)
-        offered = expanded | covered
+        self._family(selected, self._packet_peers(), 'packet_peers')
+        offered = expanded | covered | selected
         self.stats.update(seed=len(seed), added=len(offered - original), displaced=len(original - offered),
                           covered=len(offered - selected), eligible=len(selected))
         counts = Counter(min(3, len(p)) for p in selected)

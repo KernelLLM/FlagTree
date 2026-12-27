@@ -15,6 +15,10 @@ import math
 from typing import Any
 
 
+# All cache layers and isolated workers must agree on the candidate grammar.
+CANDIDATE_POLICY = 'layout-static.v13.1'
+
+
 class ContractError(ValueError):
     pass
 

@@ -30,6 +30,7 @@ def load_selected_variant(directory):
              'kernel.hsaco': str(binary)}
     proof = cta_partition.validated(lowered, None, module=source.module)
     spans = launch_facts.private_spans(lowered)
+    indices = launch_facts.index_packets(lowered)
     facts = lowered.certificate.get('launch_facts')
     if facts:
         class SpecializedKernel(SelectedKernel):
@@ -37,13 +38,15 @@ def load_selected_variant(directory):
                 logical = launch_facts.native_grid(facts, grid)
                 physical = cta_partition.physical_grid(proof, logical) if proof else logical
                 launch = super().__getitem__(physical)
-                if not facts['integers'] and not proof and not spans:
+                if not facts['integers'] and not proof and not spans and not indices:
                     return launch
 
                 def checked(*args, **kwargs):
                     launch_facts.check_native_integers(facts['integers'], args)
                     if proof:
                         cta_partition.check_storage(proof, args)
+                    if indices:
+                        cta_partition.check_storage(indices, args)
                     if spans:
                         launch_facts.check_private_storage(spans, args)
                     return launch(*args, **kwargs)

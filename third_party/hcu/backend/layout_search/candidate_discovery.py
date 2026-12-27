@@ -9,6 +9,7 @@ from .coordinates import coordinate_requests
 from .guidance import propose_from_arrivals
 from .heuristics import natural_roots, proposals
 from .proposal import Proposal, role_ports
+from . import program_packets
 from .propagation import GraphIndex, InferenceMemo, close_layout_candidates
 from .structural_graph import compute_ownership, restrict_compute_sources
 
@@ -97,8 +98,14 @@ def discover_closure(catalog, infer, request_cap, *, rules=HEURISTIC_RULES,
     requested = []
     if not natural.truncated:
         with checkpoint('heuristic-proposals'):
-            requested.extend(_sources(catalog, graph, natural, rules, guide))
-            requested.extend(proposals(catalog, graph, natural, rules, wave_requests=wave_requests, deadline=deadline))
+            if catalog.get('structural_mode') in program_packets.SCOPED:
+                requested.extend(program_packets.proposals(catalog, rules))
+            else:
+                requested.extend(_sources(catalog, graph, natural, rules, guide))
+                requested.extend(proposals(catalog, graph, natural, rules, wave_requests=wave_requests, deadline=deadline))
+                if {'collective', 'memory'} <= set(rules):
+                    from .reduction_order import state_row_owners
+                    requested.extend(state_row_owners(catalog))
         with checkpoint('heuristic-closure'):
             pins = {}
             for action in requested:

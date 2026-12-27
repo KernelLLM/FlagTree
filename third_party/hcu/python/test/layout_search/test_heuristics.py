@@ -385,3 +385,17 @@ def test_ordered_middle_slot_and_reverse_projection():
     parents = list(h._projected_parents((32, 128), 1, child))
     assert len(set(v for v, _ in parents)) == 3
     assert all('dim = 1' in v for v, _ in parents)
+
+
+def test_repeated_normalizations_keep_unrelated_state_controls():
+    src = memory('load', 'tt.load', port('state', shape=(16, 128)))
+    dst = memory('out', 'tt.store', port('next', shape=(16, 128)))
+    src['memory_access'] = dict(ACCESS, argument_index=0)
+    dst['memory_access'] = dict(ACCESS, argument_index=0)
+    reductions = [op('r' + str(i), 'tt.reduce', [port('v', shape=shape)], [],
+                     axis=len(shape)-1, kind='reduction-input', reduce_input=('operand', 0))
+                  for i, shape in enumerate(((128,), (128,), (16, 128), (16, 128)))]
+    data = dict(catalog(src, dst, *reductions), num_warps=1, wave_size=64)
+    assert h.loop_expansion(data) == ('feedback-vector-replication', 2)
+    dst['memory_access']['argument_index'] = 1
+    assert h.loop_expansion(data) is None

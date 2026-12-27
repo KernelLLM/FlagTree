@@ -51,8 +51,24 @@ void init_hcu_local_calendar(py::module &layout);
 void init_hcu_layout(py::module &m) {
   auto layout = m.def_submodule("layout");
   init_hcu_local_calendar(layout);
+  layout.def("remap_programs", &mlir::triton::gpu::remapHcuPrograms);
+  layout.def("active_program_prefix", &mlir::triton::gpu::activeProgramPrefix);
+  layout.def("early_read_packets", &mlir::triton::gpu::earlyReadPackets);
+  layout.def("schedule_index_packets", &mlir::triton::gpu::scheduleIndexPackets);
+  layout.def("group_read_iterations", &mlir::triton::gpu::groupReadIterations);
   layout.def("plan_matrix_feed", &mlir::triton::gpu::planMatrixFeed);
   layout.def("forward_private_stores", &mlir::triton::gpu::forwardPrivateStores);
+  layout.def("group_programs", [](mlir::ModuleOp module, unsigned axis, unsigned extent,
+                                  unsigned count, const std::vector<unsigned> &disjoint,
+                                  const std::string &mapping, bool apply) {
+    return PyPlanningSession::checked(mlir::triton::gpu::groupHcuPrograms(
+        module, axis, extent, count, disjoint, mapping, apply));
+  });
+  layout.def("partition_work", [](mlir::ModuleOp module, unsigned axis, unsigned factor,
+                                  const std::vector<unsigned> &disjoint, unsigned waves, bool apply) {
+    return PyPlanningSession::checked(mlir::triton::gpu::partitionHcuWork(
+        module, axis, factor, disjoint, waves, apply));
+  });
   layout.def("partition_cta", [](mlir::ModuleOp module, unsigned axis, unsigned tiles,
                                   unsigned minimum, const std::vector<unsigned> &disjoint,
                                   unsigned waves, bool apply) {

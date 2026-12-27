@@ -82,17 +82,24 @@ def loop_expansion(catalog):
     """Identify loops where more waves mostly replicate a recurring vector."""
     operations = catalog['operations']
     wave_size = catalog.get('wave_size')
-    if not wave_size or not any(op['name'] in ('scf.for', 'scf.while') for op in operations):
+    looping = any(op['name'] in ('scf.for', 'scf.while') for op in operations)
+    if not wave_size:
         return None
     if any(op['kind'] in ('coupled-compute', 'hard-atomic') or
            op['name'] in ('tt.scan', 'tt.call', 'func.call', 'ttg.local_alloc') for op in operations):
         return None
     reads, writes = [], []
+    read_tiles, written_tiles = set(), set()
     reductions = Counter()
     for op in operations:
         if global_memory(op):
             for key, port in data_ports(op):
-                (reads if key[1] == 'result' else writes).append(tuple(port['shape']))
+                read = key[1] == 'result'
+                shape = tuple(port['shape'])
+                (reads if read else writes).append(shape)
+                argument = (op.get('memory_access') or {}).get('argument_index')
+                if argument is not None and len(shape) == 2:
+                    (read_tiles if read else written_tiles).add((argument, shape))
         if op['name'] == 'tt.reduce':
             for _, port in role_ports(op, 'reduce-input'):
                 shape = tuple(port['shape'])
@@ -105,7 +112,7 @@ def loop_expansion(catalog):
     # independent work even if the visible tensor has only a few elements.
     shape = reads[0]
     original = catalog['num_warps']
-    if (len(reads) + len(writes) > 2 and len(shape) == 1 and
+    if (looping and len(reads) + len(writes) > 2 and len(shape) == 1 and
             all(s == shape for s in (*reads, *writes)) and
             1 < shape[0] <= wave_size * original and
             all(prod(p['shape']) <= shape[0] for op in operations
@@ -118,7 +125,14 @@ def loop_expansion(catalog):
     paired = [width for (rank, width), count in reductions.items()
               if rank == 1 and count > 1 and reductions[2, width] > 1 and width > wave_size]
     if paired:
-        return 'recurrent-reduction', 2 * max(original, (max(paired) + wave_size - 1) // wave_size)
+        coverage = max(original, (max(paired) + wave_size - 1) // wave_size)
+        # Both a single update and a recurrence may read and write the same
+        # state tile. Once every normalization element has a lane, another
+        # wave mostly duplicates the vector and its scalar reductions.
+        if any(shape[1] in paired for _, shape in read_tiles & written_tiles):
+            return 'feedback-vector-replication', coverage
+        if looping:
+            return 'recurrent-reduction', 2 * coverage
     return None
 
 

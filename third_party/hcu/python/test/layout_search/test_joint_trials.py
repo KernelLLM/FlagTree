@@ -66,3 +66,21 @@ def test_distinguish_consecutive_and_interleaved_write_read_paths():
     assert {pins[-1] for pins in early if len(pins) == 3} == {('c', 'C0'), ('c', 'C1')}
     assert {pins[-1] for pins in late if len(pins) == 3} == {('d', 'D0'), ('d', 'D1')}
     assert all(pins[:2] in early for pins in early | late)
+
+
+def test_short_read_peers_match_packet_depth_without_cartesian_product():
+    trial = compatible_pair(waves=2)
+    trial.strong.clear()
+    for site, keys in trial.keys.items():
+        trial.calls[site].grid = (7, 1, 1)
+        for key in keys:
+            e = trial.edits[key]
+            e.geometry = SimpleNamespace(matrices=(), reductions=(), protocols=())
+            e.wave_size, e.late, e.packet_local = 64, False, True
+            site_info = SimpleNamespace(size=128 * e.waves, bits=16)
+            e.payload = [SimpleNamespace(site=site_info, replicas=1, packet_span=32)]
+    pairs = {tuple(k for _, k in pins) for pins in trial._packet_peers()}
+    assert pairs == {('L0', 'R0'), ('L1', 'R0'), ('L2', 'R0'),
+                     ('L0', 'R1'), ('L0', 'R2'), ('L0', 'R3')}
+    trial.calls['b'].grid = (8, 1, 1)
+    assert not list(trial._packet_peers())

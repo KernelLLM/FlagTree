@@ -189,3 +189,85 @@ def reference_requests(compiler, catalog, aliases, forwarded=()):
                 result.append((view['id'], 'operand', 0, target))
             result.append((oid, 'operand', 0, target))
     return result
+
+
+def same_row_fold(shape, axis, before, after):
+    """A register permutation on the surviving axis can leave each sum intact.
+
+    Require exactly one full packet per lane along the reduction dimension.
+    Then neither the local operand order nor the low lane IDs participating
+    in the shuffle tree can depend on the mapping of independent rows.
+    """
+    if len(shape) != 2 or axis not in (0, 1):
+        return False
+    a, b = parse_blocked(before), parse_blocked(after)
+    if not a or not b or a.extra_fields or b.extra_fields or a.order != (axis, 1 - axis):
+        return False
+    if (replace(a, size_per_thread=b.size_per_thread) != b or
+            a.size_per_thread[axis] != b.size_per_thread[axis] or
+            a.warps_per_cta[axis] != 1 or a.size_per_thread[axis] * a.threads_per_warp[axis] != shape[axis]):
+        return False
+    row = 1 - axis
+    return all(shape[row] % (layout.size_per_thread[row] * layout.threads_per_warp[row]
+                             * layout.warps_per_cta[row]) == 0 for layout in (a, b))
+
+
+def state_row_owners(catalog):
+    """Vary whole-row ownership of a read/modify/write tile in one CTA."""
+    from .proposal import Proposal
+
+    if catalog.get('structural_mode') != 'identity' or catalog.get('wave_size') != 64:
+        return
+    order = {tuple(pin[:3]): pin[3] for pin in catalog.get('reduction_order_pins', ())}
+    if not order:
+        return
+    sums = defaultdict(list)
+    for op, (shape, axis, _) in _sums(catalog):
+        key = (op['id'], 'operand', 0)
+        if key in order and len(shape) == 2:
+            sums[shape, axis, order[key]].append(key)
+    ports = tuple(access_ports(catalog))
+    for (shape, axis, reference), reducers in sums.items():
+        if len(reducers) < 2 or not same_row_fold(shape, axis, reference, reference):
+            continue
+        sources = {a for a, role, _, p in ports if role == 'load-value' and tuple(p['shape']) == shape}
+        state = {a for a, role, _, p in ports if role == 'store-value' and a in sources and tuple(p['shape']) == shape}
+        if not state:
+            continue
+        endpoints = [k for a, _, k, p in ports if a in state and tuple(p['shape']) == shape]
+        layout = parse_blocked(reference)
+        row = 1 - axis
+        max_rows = shape[row] // (layout.threads_per_warp[row] * layout.warps_per_cta[row])
+        group = 1
+        while group <= max_rows:
+            sizes = list(layout.size_per_thread)
+            sizes[row] = group
+            proposed = blocked_encoding(replace(layout, size_per_thread=tuple(sizes)))
+            group *= 2
+            if proposed == reference or not same_row_fold(shape, axis, reference, proposed):
+                continue
+            roots = tuple((*key, proposed) for key in (*reducers, *endpoints))
+            compact = tuple((*k, p['encoding']) for _, kind, k, p in ports
+                            if kind == 'load-value' and tuple(p['shape']) == (shape[axis],))
+            for context in dict.fromkeys(((), compact)):
+                yield Proposal(roots + context, 'collective', 'state-row-owners', isolate=True,
+                               contributors=('memory',), witness=(axis, reference, proposed))
+
+
+def ordered_frontier(graph, specification, requested):
+    """Keep an actual independent-row move, preserving all other pins."""
+    if not requested:
+        return ()
+    assignments = {op['id']: op for op in specification['operations']}
+    pending = []
+    for pin in requested:
+        operation, side, index, target = pin
+        op = graph.operations[operation]
+        if op['name'] == 'tt.reduce' and side == 'operand':
+            shape = op['operands'][index]['shape']
+            axis = integer_attribute(op['attributes']['axis'])
+            actual = assignments[operation]['operands'][index]
+            if actual != target and same_row_fold(shape, axis, target, actual):
+                continue
+        pending.append(pin)
+    return tuple(pending)

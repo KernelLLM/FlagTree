@@ -386,3 +386,34 @@ def test_direct_launch_checks_folded_integer_slots_before_dispatch():
     for args in [(None, 32), (None, 33, 1), (None, 32, True), (None, 32., 1)]:
         with pytest.raises(contracts.ContractError):
             launch.check_native_integers(facts['integers'], args)
+
+
+@native
+@pytest.mark.parametrize('origin,end,limit,complete', [
+    (0, 4096, 4096, True), (0, 4095, 4095, False), (7, 391, 391, True),
+    (7, 392, 392, False), (7, 391, 390, False), (7, 8, 135, True)])
+def test_launch_proves_the_last_reachable_tile(tmp_path, origin, end, limit, complete):
+    layout, mod, pm = parse_kernel(tmp_path, f"""
+    module {{
+      tt.func public @tiles(%out: !tt.ptr<i32>) {{
+        %start = arith.constant {origin} : i32
+        %end = arith.constant {end} : i32
+        %step = arith.constant 128 : i32
+        %limit = arith.constant dense<{limit}> : tensor<128xi32>
+        %lane = tt.make_range {{start = 0 : i32, end = 128 : i32}} : tensor<128xi32>
+        %a = tt.splat %out : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
+        scf.for %iv = %start to %end step %step : i32 {{
+          %base = tt.splat %iv : i32 -> tensor<128xi32>
+          %offset = arith.addi %base, %lane : tensor<128xi32>
+          %mask = arith.cmpi slt, %offset, %limit : tensor<128xi32>
+          %p = tt.addptr %a, %offset : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
+          tt.store %p, %offset, %mask : tensor<128x!tt.ptr<i32>>
+        }}
+        tt.return
+      }}
+    }}
+    """)
+    layout.add_specialize_launch(pm, [1, 1, 1], [])
+    pm.run(mod, 'specialize_launch')
+    assert mod.verify()
+    assert ('arith.cmpi' not in mod.str()) == complete

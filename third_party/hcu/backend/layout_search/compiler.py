@@ -16,7 +16,7 @@ import re
 import os
 from pathlib import Path
 import time
-from .contracts import ContractError, identity, canonical_value
+from .contracts import CANDIDATE_POLICY, ContractError, identity, canonical_value
 from . import cta_partition, loop_variants
 from .audit import PRIMARY_ROLES, capture_expectations, audit_lowered_anchors, edited_anchor_roles
 
@@ -52,7 +52,7 @@ def check_search_scope(text):
 def pipeline_identity():
     """Bind compiler sessions and cached artifacts to the HCU lowering settings."""
     from triton import knobs
-    return {'policy': 'layout-static.v13', 'launch_specialization': 2,
+    return {'policy': CANDIDATE_POLICY, 'launch_specialization': 3,
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
                 'use_block_pingpong', 'use_in_thread_transpose', 'use_async_copy',
@@ -397,7 +397,7 @@ class KernelCompiler:
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):
             raise ContractError('Unknown private allocation for shared layout')
-        if recipe not in ('identity', 'inputs', 'outputs', 'all', 'chains', *loop_variants.MATRIX_MODES, loop_variants.FORWARD, *POST_PREFIX_RECIPES):
+        if recipe not in ('identity', *loop_variants.FIELD_MODES, *loop_variants.CONTROLS, *POST_PREFIX_RECIPES):
             raise ContractError('Unknown candidate recipe')
         if structural_mode != 'identity' and (original_pipeline or not candidate_mode or
                                               (late_pipeline and recipe not in SHARED_RECIPES)):
@@ -524,7 +524,7 @@ class KernelCompiler:
                     hcu.layout, module, self.options, self.launch_facts))
             elif structural_mode in (*loop_variants.ISOLATED, cta_partition.MODE):
                 loop_variants.transform(self, module)
-            if structural_mode in loop_variants.FEEDS:
+            if structural_mode in loop_variants.ORDERED_TTIR:
                 # These controls have no layout pins. Let the official
                 # backend schedule the loop and finalize its encodings once.
                 module = hcu.layout.mark_lineage(module)
@@ -853,7 +853,7 @@ class KernelCompiler:
         times['materialize'] = times['native_materialize'] + times['materialized_facts']
         begin = time.monotonic()
         if (not self.original_pipeline and not getattr(self, 'late_pipeline', False)
-                and getattr(self, 'structural_mode', None) not in loop_variants.FEEDS
+                and getattr(self, 'structural_mode', None) not in loop_variants.ORDERED_TTIR
                 and getattr(self, 'source_stage', 'ttir') == 'ttir'):
             try:
                 from .pipeline import make_layout_suffix
@@ -922,10 +922,14 @@ class KernelCompiler:
             certificate['frozen_assignment'] = identity(specification)
             if self.launch_facts:
                 certificate['launch_facts'] = self.launch_facts
-            if self.structural_mode == cta_partition.MODE:
+            if self.structural_proof and self.structural_proof.get('partition'):
                 cta_partition.annotate(self, module, metadata, certificate)
-            elif self.structural_mode == loop_variants.FORWARD:
+            if self.structural_mode == loop_variants.FORWARD:
                 certificate['private_store_spans'] = self.structural_proof['private_store_spans']
+            elif self.structural_mode in loop_variants.INDICES:
+                certificate['index_packets'] = self.structural_proof['index_packets']
+            elif self.structural_mode in loop_variants.READ_GROUPS:
+                certificate['layout_read_group'] = self.structural_proof['read_group']
             elif self.structural_mode in loop_variants.FEEDS:
                 certificate['matrix_feed'] = self.structural_mode
             certificate['pipeline'] = pipeline_identity()

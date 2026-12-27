@@ -14,9 +14,9 @@ import shutil
 import stat
 import tempfile
 import time
-from .contracts import ContractError
+from .contracts import CANDIDATE_POLICY, ContractError
 
-SCHEMA = 'hcu-layout-stage-cache.layout-static.v13'
+SCHEMA = 'hcu-layout-stage-cache.' + CANDIDATE_POLICY
 
 
 def sha(data): return hashlib.sha256(data).hexdigest()

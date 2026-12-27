@@ -213,12 +213,12 @@ class PreparedCacheTests(unittest.TestCase):
                     self.load(specs, root)
 
     def test_policy_is_mandatory_even_when_manifest_hash_is_valid(self):
-        for policy in (None, 'layout-static.v12'):
+        for policy in (None, 'layout-static.v12', 'layout-static.v13'):
             with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root:
                 specs, _ = self.fixture(root)
                 path = Path(root) / 'prepared.json'
                 record = json.loads(path.read_text())
-                self.assertEqual(record.pop('policy'), 'layout-static.v13')
+                self.assertEqual(record.pop('policy'), 'layout-static.v13.1')
                 if policy is not None:
                     record['policy'] = policy
                 record.pop('manifest_identity')

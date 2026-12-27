@@ -239,8 +239,7 @@ class OperatorModelAdapter:
                 if partition:
                     if not set(partition['write_arguments']) <= set(cta_partition.distinct_arguments([call], graph.tensors)):
                         raise ContractError('CTA partition has no disjoint output in the captured graph')
-                    operations[-1]['layout_partition'] = {
-                        'axis': partition['grid_axis'], 'tiles': partition['tiles']}
+                    operations[-1]['layout_partition'] = cta_partition.mapping(partition)
                 path = artifact.directory / 'final.ttgir'
                 record = {'ttgir': str(path)}
                 contract[str(path)] = snapshot.digest(path)

@@ -8,7 +8,9 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from functools import cached_property
 from .contracts import ContractError, identity
-from .loop_variants import MATRIX_MODES
+from .loop_variants import EARLY_ROTATE, INDICES, MATRIX_MODES, ORDERS, READ_GROUPS
+from .cta_partition import WORK_MODES
+from .program_packets import SCOPED
 from .budget import check_deadline
 from .physical_layout import ordered_physical_key
 from .configurations import configuration_key
@@ -1656,6 +1658,31 @@ class LocalCandidateSpace(CandidateSpace):
                        (('structured:packing-endpoints', PropagationPolicy(preserve_other_anchors=True)),),
                        kind=TemplateKind.STRUCTURAL, strategy='packing', parameters=(label,))
 
+    def _memory_profile(self, family, roots, *, fallback):
+        recipes = ('coherent:memory-profile:' + family, *tuple(sorted({
+            'coherent:' + recipe for root in roots for recipe in self.root_recipes[root]})))
+        return self._proposal(roots[0], tuple(roots[1:]), recipes,
+                              (('structured:memory-profile', PropagationPolicy(preserve_other_anchors=True)),),
+                              strategy='memory-profile', closed=True, fallback=fallback,
+                              parameters=(adapt_family(family),))
+
+    def _ordered_profiles(self):
+        # A new grid order can change the value of keeping a vector compact.
+        # Rebuild one joint memory control per SSA component. Do not multiply
+        # the complete independent per-port sweep by each permutation.
+        if self.ownership['matrix_roots'] or 'memory' not in self.enabled:
+            return
+        groups = {}
+        for root, _ in self.roots:
+            if self.graph.operations[root[0]]['kind'] != 'soft-memory':
+                continue
+            if 'natural-anchor' in self._source_families(root):
+                region = self.facts.transport_region(self.graph.port(*root[:3]).get('value_id'))
+                groups.setdefault(region, []).append(root)
+        for roots in groups.values():
+            if len(roots) > 1:
+                yield self._memory_profile('natural-anchor', roots, fallback=False)
+
     def _templates(self):
         if self.inference is None: return
         # The finite frontier alternatives express actual compromises.  The
@@ -1835,8 +1862,6 @@ class LocalCandidateSpace(CandidateSpace):
             # corridor, even when its fields have different shapes/dtypes.
             # Each site keeps its OWN native encoding; compute/collective
             # anchors retain their contracts. No physical layouts are aliased.
-            recipes = ('coherent:memory-profile:' + family, *tuple(sorted({
-                'coherent:' + recipe for root in roots for recipe in self.root_recipes[root]})))
             extension = next((proposal for proposal in (*typed_stage_proposals, *collective_proposals)
                 if proposal.intent.variant.strategy in {'scalar-stage-uniform-grain', 'collective-transport'} and
                 set(roots) <= set(proposal.intent.boundary.pins)), None)
@@ -1845,9 +1870,7 @@ class LocalCandidateSpace(CandidateSpace):
                     omitted=[list(root) for root in roots], replacement=asdict(extension.intent),
                     proof='finite-template-domain policy; not physical equality'))
                 continue
-            proposals.append(self._proposal(roots[0], tuple(roots[1:]), recipes,
-                (('structured:memory-profile', PropagationPolicy(preserve_other_anchors=True)),),
-                strategy='memory-profile', closed=True, fallback=True, parameters=(adapt_family(family),)))
+            proposals.append(self._memory_profile(family, roots, fallback=True))
         if not protocol and not typed_view:
             proposals.extend(self._joint_producer_roots())
             proposals.extend(self._packing_joint_roots())
@@ -1894,8 +1917,11 @@ class LocalCandidateSpace(CandidateSpace):
             for root in natural_roots(self.catalog):
                 if root in self.inference.cache:
                     yield Proposal((root,), 'natural', 'natural-anchor')
+        if self.catalog.get('structural_mode') in (*ORDERS, *INDICES):
+            yield from self._ordered_profiles()
+            return
         yield from self.heuristic_proposals
-        if self.enabled - {'shared'}:
+        if self.enabled - {'shared'} and self.catalog.get('structural_mode') not in SCOPED:
             yield from self._templates()
 
     def _actions(self, template):
@@ -2470,7 +2496,7 @@ class LocalCandidateSpace(CandidateSpace):
         if specification is None: return None
         return self._replay_frontier(specification, self.index_requests)
 
-    def _has_scalar_view_boundary(self, specification):
+    def _scalar_view_boundaries(self, specification):
         """Applicability of the deferred graph rewrite, from native evidence."""
         assignments = {op['id']: op for op in specification['operations']}
         threads = 64 * specification['num_warps']
@@ -2503,8 +2529,7 @@ class LocalCandidateSpace(CandidateSpace):
             grain = lane[0][0] if lane else 0
             count = p['shape'][0]
             if grain > 1 and count >= threads * grain and count % (threads * grain) == 0:
-                return True
-        return False
+                yield op['id']
 
     def iter_specifications(self):
         seen = {}
@@ -2514,6 +2539,10 @@ class LocalCandidateSpace(CandidateSpace):
             baseline_rule = Rule.SHARED
         elif mode in MATRIX_MODES:
             baseline_rule = Rule.MATRIX
+        elif mode in WORK_MODES or mode in ORDERS:
+            baseline_rule = Rule.WAVE
+        elif mode in READ_GROUPS or mode in INDICES:
+            baseline_rule = Rule.MEMORY
         elif mode in ('scalar-views', 'use-ownership'):
             baseline_rule = Rule.HANDOFF
         elif mode != 'identity':
@@ -2595,12 +2624,16 @@ class LocalCandidateSpace(CandidateSpace):
                     self.statistics['invalid_links'] += 1
                 continue
             if (mode == 'scalar-views' and candidate.intent.variant.kind == TemplateKind.COLLECTIVE
-                    and not self._has_scalar_view_boundary(spec)):
+                    and not any(self._scalar_view_boundaries(spec))):
                 continue
             from .matrix_probes import publication_repairs
             repairs = publication_repairs(spec, self.catalog.get('masked_matrix_stores'))
             ownership = ownership_requests(loops, spec, self.inference)
-            boundaries = (('state-reduction-order', self.catalog.get('reduction_order_pins'), Rule.COLLECTIVE),
+            orders = self.catalog.get('reduction_order_pins')
+            if orders and candidate.intent.variant.strategy == 'collective:state-row-owners':
+                from .reduction_order import ordered_frontier
+                orders = ordered_frontier(self.graph, spec, orders)
+            boundaries = (('state-reduction-order', orders, Rule.COLLECTIVE),
                           ('masked-matrix-publication', repairs, Rule.MATRIX),
                           ('loop-carried-ownership', ownership, Rule.HANDOFF))
             for role, requests, rule in boundaries:
@@ -2610,10 +2643,28 @@ class LocalCandidateSpace(CandidateSpace):
                 if restored is not None and restored is not spec:
                     candidate = candidate.frontier(restored, role, rule=rule)
                     spec, families = candidate
+            # A scalar digit view reorders the logical input before a full
+            # sum. Restoring the reducer's encoding alone does not restore
+            # the order in its registers. Recheck the producer *after* all
+            # frontiers, on the actual specification sent to materialization.
+            if mode == 'scalar-views':
+                protected = {tuple(pin[:3]): pin[3] for pin in self.catalog.get('reduction_order_pins', ())
+                             if len(self.graph.port(*pin[:3]).get('shape', ())) == 1}
+                # A conflicting root can leave its producer in a packed
+                # layout even after the consumer is restored to the pin.
+                conflict = any(root[:3] in protected and root[3] != protected[root[:3]]
+                               for root in candidate.intent.boundary.pins)
+                if conflict or (protected and not {key[0] for key in protected}.isdisjoint(
+                        self._scalar_view_boundaries(spec))):
+                    self.statistics['protected_scalar_views'] = self.statistics.get('protected_scalar_views', 0) + 1
+                    continue
             physical_key = self.physical.local_specification_key(spec)
             attribution = candidate.attribution or RuleAttribution.only(Rule.UNCLASSIFIED)
             if mode != 'identity' or baseline_rule == Rule.WAVE:
                 attribution = attribution.via(baseline_rule, primary=False)
+            if mode == EARLY_ROTATE or (mode in READ_GROUPS and
+                                         self.catalog.get('structural_proof', {}).get('partition')):
+                attribution = attribution.via(Rule.WAVE, primary=False)
             attribution = attribution.trace(attribution.primary, candidate.intent.variant.strategy,
                                             candidate.intent.boundary.pins, (families[0],))
             existing = seen.get(physical_key)

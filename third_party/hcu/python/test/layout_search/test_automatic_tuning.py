@@ -105,7 +105,7 @@ def test_concurrent_first_use_and_markers(monkeypatch, tmp_path):
     assert len(manifests) == 2
     for path in manifests:
         record = json.loads(path.read_text())
-        assert record['policy'] == 'layout-static.v13'
+        assert record['policy'] == 'layout-static.v13.1'
         assert set(record['artifacts']) == {'call0', 'call1'}
         summary = json.loads((path.parent / 'search/report.json').read_text())
         assert summary['mappings'] > 0 and 'candidate_pool' not in summary

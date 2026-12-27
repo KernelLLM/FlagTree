@@ -19,6 +19,7 @@ int64_t activeTilePrefix(Value mask, unsigned axis, int64_t extent);
 // other values must have a single projection covering every consumer.
 class LayoutTileProjection {
   unsigned extent;
+  bool allowExternal;
   DenseMap<Value, unsigned> dimensions;
   DenseSet<OpOperand *> projected;
   SmallVector<std::pair<OpOperand *, unsigned>> leaves;
@@ -96,7 +97,9 @@ class LayoutTileProjection {
       return cast<RankedTensorType>(bcast.getSrc().getType()).getDimSize(axis) == 1 ||
              input(0, axis);
     auto dialect = op->getName().getDialectNamespace();
-    if (!isa<tt::LoadOp, tt::AddPtrOp, tt::BitcastOp, tt::FpToFpOp, tt::ClampFOp>(op) &&
+    auto external = dyn_cast<tt::ExternElementwiseOp>(op);
+    if (!(allowExternal && external && external.getPure()) &&
+        !isa<tt::LoadOp, tt::AddPtrOp, tt::BitcastOp, tt::FpToFpOp, tt::ClampFOp>(op) &&
         !((dialect == "arith" || dialect == "math") && op->hasTrait<OpTrait::Elementwise>()))
       return false;
     return llvm::all_of(op->getOpOperands(), [&](OpOperand &operand) {
@@ -105,7 +108,8 @@ class LayoutTileProjection {
   }
 
 public:
-  explicit LayoutTileProjection(unsigned extent) : extent(extent) {}
+  explicit LayoutTileProjection(unsigned extent, bool allowExternal = false)
+      : extent(extent), allowExternal(allowExternal) {}
 
   bool addStore(tt::StoreOp store, unsigned axis) {
     if (!store.getBoundaryCheck().empty())

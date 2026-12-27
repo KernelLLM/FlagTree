@@ -12,8 +12,9 @@ facts = importlib.import_module(PACKAGE_NAME + '.launch_facts')
 
 def test_rate_preserves_work_per_iteration(monkeypatch):
     variants = importlib.import_module(PACKAGE_NAME + '.loop_variants')
-    native = SimpleNamespace(plan_matrix_feed=lambda *args: 1)
-    options = SimpleNamespace(num_stages=3)
+    native = SimpleNamespace(plan_matrix_feed=lambda *args: 1, group_read_iterations=lambda *args: [],
+                             active_program_prefix=lambda *args: [])
+    options = SimpleNamespace(num_stages=3, num_warps=1, allow_flush_denorm=False)
     monkeypatch.setattr(variants, '_scheduling_allowed', lambda _: True)
     monkeypatch.setattr(variants.cta_partition, 'propose', lambda *args, **kwargs: {'tiles': 2})
     facts = {'grid': [1, 2, 1]}

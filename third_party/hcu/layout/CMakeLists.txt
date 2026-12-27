@@ -7,7 +7,11 @@ add_triton_library(TritonHCULayout
   lib/LayoutSpecializeLaunch.cpp
   lib/LayoutActiveTile.cpp
   lib/LayoutCtaPartition.cpp
+  lib/LayoutProgramGroup.cpp
+  lib/LayoutProgramOrder.cpp
   lib/LayoutRepeatedReads.cpp
+  lib/LayoutIndexPackets.cpp
+  lib/LayoutReadGroups.cpp
   lib/LayoutMatrixFeeds.cpp
   lib/LayoutPrivateStores.cpp
   lib/LayoutReductionPayload.cpp

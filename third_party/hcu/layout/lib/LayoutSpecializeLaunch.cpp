@@ -1,6 +1,8 @@
 // Only the candidate's private TTIR receives these launch-domain facts.
 // All argument slots, including folded integers, remain part of the JIT ABI.
 #include "HCULayout/Passes.h"
+#include "HCULayout/LayoutPlanning.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
@@ -39,12 +41,16 @@ class LaunchRanges {
         !start->slt(*end) || !step->isStrictlyPositive())
       return;
     // Nonnegative endpoints agree for signed and unsigned loop tests.
-    // Require even the largest possible increment to fit.
+    // A tile uses [iv, iv + width), so end - 1 is too loose to prove
+    // that its final load is fully in bounds. Compute the last reachable
+    // iv by rounding down relative to start, also for nonzero origins.
+    APInt limit = *end - 1;
+    APInt last = limit - (limit - *start).urem(*step);
     bool overflow;
-    (void)(*end - 1).sadd_ov(*step, overflow);
+    (void)last.sadd_ov(*step, overflow);
     if (!overflow)
       facts.try_emplace(loop.getInductionVar(),
-                        ConstantIntRanges::fromSigned(*start, *end - 1));
+                        ConstantIntRanges::fromSigned(*start, last));
   }
 
   // tt.addptr sign-extends its index to the pointer width. Rebuild only
@@ -160,7 +166,8 @@ class LaunchRanges {
     return {};
   }
 
-  void analyze(tt::FuncOp kernel, const std::array<unsigned, 3> &grid) {
+  void analyze(tt::FuncOp kernel, const std::array<unsigned, 3> &grid,
+               std::array<unsigned, 3> lower = {}) {
     kernel.walk<WalkOrder::PreOrder>([&](Operation *op) {
       if (auto loop = dyn_cast<scf::ForOp>(op))
         return visitLoop(loop);
@@ -172,7 +179,7 @@ class LaunchRanges {
       if (auto id = dyn_cast<tt::GetProgramIdOp>(op)) {
         if (unsigned size = grid[id.getAxisAsInt()])
           facts.try_emplace(out, ConstantIntRanges::fromUnsigned(
-                                     APInt(32, 0), APInt(32, size - 1)));
+                                     APInt(32, lower[id.getAxisAsInt()]), APInt(32, size - 1)));
         return;
       }
       if (auto range = dyn_cast<tt::MakeRangeOp>(op)) {
@@ -224,7 +231,32 @@ class LaunchRanges {
     });
   }
 
+  bool disabled(Value mask) const {
+    if (!mask)
+      return false;
+    if (auto value = literal(mask))
+      return value->isZero();
+    auto *op = mask.getDefiningOp();
+    if (!op)
+      return false;
+    if (isa<tt::SplatOp, tt::BroadcastOp, tt::ExpandDimsOp, tt::TransOp, tt::ReshapeOp>(op))
+      return disabled(op->getOperand(0));
+    if (auto both = dyn_cast<arith::AndIOp>(op))
+      return disabled(both.getLhs()) || disabled(both.getRhs());
+    if (auto either = dyn_cast<arith::OrIOp>(op))
+      return disabled(either.getLhs()) && disabled(either.getRhs());
+    return false;
+  }
+
 public:
+  bool deadSuffix(tt::FuncOp fn, const std::array<unsigned, 3> &grid,
+                  unsigned axis, unsigned first, ArrayRef<Value> masks) {
+    std::array<unsigned, 3> lower{};
+    lower[axis] = first;
+    analyze(fn, grid, lower);
+    return llvm::all_of(masks, [&](Value mask) { return disabled(mask); });
+  }
+
   void simplify(tt::FuncOp kernel, const std::array<unsigned, 3> &grid) {
     analyze(kernel, grid);
     IRRewriter b(kernel.getContext());
@@ -357,4 +389,68 @@ std::unique_ptr<Pass> mlir::createHCULayoutSpecializeLaunchPass(
     std::array<unsigned, 3> grid,
     const std::vector<std::pair<unsigned, int64_t>> &integers) {
   return std::make_unique<SpecializeLaunch>(grid, integers);
+}
+
+// Prove a suffix of logical programs has no observable effects. The query
+// covers the whole Cartesian suffix, including every lane and every other
+// launch coordinate. A candidate bound may only come from a successful
+// proof, independent of whether range inference is tight or monotone.
+std::vector<unsigned> mlir::triton::gpu::activeProgramPrefix(
+    ModuleOp module, std::array<unsigned, 3> grid, bool apply) {
+  auto kernels = module.getOps<tt::FuncOp>();
+  if (!llvm::hasSingleElement(kernels) ||
+      llvm::any_of(grid, [](unsigned n) { return !n || n > INT32_MAX; }))
+    return {};
+  auto kernel = *kernels.begin();
+  if (!tt::isKernel(kernel) || !llvm::hasSingleElement(kernel.getBody()))
+    return {};
+  SmallVector<Value> masks;
+  std::array<bool, 3> used{};
+  auto check = kernel.walk([&](Operation *op) {
+    if (auto id = dyn_cast<tt::GetProgramIdOp>(op)) {
+      used[id.getAxisAsInt()] = true;
+    } else if (auto store = dyn_cast<tt::StoreOp>(op)) {
+      if (!store.getMask() || !store.getBoundaryCheck().empty())
+        return WalkResult::interrupt();
+      masks.push_back(store.getMask());
+    } else if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      if (load.getIsVolatile())
+        return WalkResult::interrupt();
+    } else if (!isa<tt::FuncOp, tt::ReturnOp, scf::YieldOp, scf::ForOp, scf::IfOp>(op) &&
+               (!isMemoryEffectFree(op) ||
+                isa<tt::GetNumProgramsOp, tt::ElementwiseInlineAsmOp, scf::WhileOp>(op))) {
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (check.wasInterrupted() || masks.empty())
+    return {};
+  unsigned chosen = 0, keep = 0;
+  for (unsigned axis = 0; axis < grid.size(); ++axis) {
+    unsigned n = grid[axis];
+    auto dead = [&](unsigned first) {
+      return LaunchRanges().deadSuffix(kernel, grid, axis, first, masks);
+    };
+    if (!used[axis] || n <= 1 || !dead(n - 1))
+      continue;
+    unsigned lo = 1, hi = n - 1;
+    while (lo < hi) {
+      unsigned mid = lo + (hi - lo) / 2;
+      if (dead(mid))
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+    if (!keep || uint64_t(hi) * grid[chosen] < uint64_t(keep) * n) {
+      chosen = axis;
+      keep = hi;
+    }
+  }
+  if (!keep)
+    return {};
+  if (apply) {
+    grid[chosen] = keep;
+    LaunchRanges().simplify(kernel, grid);
+  }
+  return {chosen, keep};
 }
