@@ -3,6 +3,12 @@ add_triton_library(TritonHCULayout
   lib/LayoutMaterializer.cpp
   lib/LayoutVerification.cpp
   lib/LayoutAccelerateMatmul.cpp
+  lib/LayoutFp8Conversions.cpp
+  lib/LayoutSpecializeLaunch.cpp
+  lib/LayoutActiveTile.cpp
+  lib/LayoutCtaPartition.cpp
+  lib/LayoutRepeatedReads.cpp
+  lib/LayoutReductionPayload.cpp
 
   DEPENDS
   TritonHCUGPUTransformsIncGen

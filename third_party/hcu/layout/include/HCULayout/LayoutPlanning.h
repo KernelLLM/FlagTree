@@ -7,11 +7,18 @@
 #include <vector>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace mlir { class PassManager; }
 
 namespace mlir::triton::gpu {
 llvm::Expected<std::vector<unsigned>> writtenHcuArguments(ModuleOp module);
+std::optional<unsigned> globalPointerArgument(Value pointer);
+bool isPrivateSharedWrite(Value pointer);
+// Inspect a private, launch-specialized TTIR. When requested, apply the proved
+// partition and return the physical grid mapping and its storage requirements.
+llvm::Expected<std::string> partitionHcuCta(ModuleOp module, unsigned axis,
+    unsigned maxTiles, unsigned instructionSize, ArrayRef<unsigned> disjoint, unsigned waves, bool apply);
 void freezeHcuLayoutPorts(Operation *op);
 llvm::Error checkFrozenHcuLayoutPorts(Operation *root);
 llvm::Error finishHcuLayoutCandidate(ModuleOp module);

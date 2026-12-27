@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import time
 from .contracts import ContractError, identity, canonical_value
+from . import cta_partition
 from .audit import PRIMARY_ROLES, capture_expectations, audit_lowered_anchors, edited_anchor_roles
 
 
@@ -355,7 +356,10 @@ class KernelCompiler:
     candidate_normalization_supported = True
 
     def __init__(self, source_ttir, options=None, *, candidate_cap=64, candidate_mode=False, original_pipeline=False, late_pipeline=False,
-                 structural_mode='identity', source_stage='ttir', heuristic_facts=False, prefix=None):
+                 structural_mode='identity', source_stage='ttir', heuristic_facts=False, prefix=None, launch_facts=None):
+        if launch_facts and (original_pipeline or late_pipeline or source_stage != 'ttir' or not candidate_mode):
+            raise ContractError('Launch facts require a captured early TTIR candidate')
+        self.launch_facts = deepcopy(launch_facts)
         if source_stage not in ('ttir', 'ttgir'):
             raise ContractError('Unknown kernel source stage')
         if source_stage == 'ttgir' and (late_pipeline or structural_mode != 'identity'):
@@ -393,7 +397,7 @@ class KernelCompiler:
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):
             raise ContractError('Unknown private allocation for shared layout')
-        if recipe not in ('identity', 'inputs', 'outputs', 'all', 'chains', 'matrix-kpack', *POST_PREFIX_RECIPES):
+        if recipe not in ('identity', 'inputs', 'outputs', 'all', 'chains', 'matrix-kpack', cta_partition.MODE, *POST_PREFIX_RECIPES):
             raise ContractError('Unknown candidate recipe')
         if structural_mode != 'identity' and (original_pipeline or not candidate_mode or
                                               (late_pipeline and recipe not in SHARED_RECIPES)):
@@ -408,7 +412,8 @@ class KernelCompiler:
             if (recipe not in POST_PREFIX_RECIPES or source_stage != 'ttir' or
                     prefix.structural_mode != 'identity' or prefix.source != self.source or
                     prefix.source_identity != self.source_identity or prefix.options != self.options or
-                    prefix.original_pipeline or prefix.late_pipeline != late_pipeline):
+                    prefix.original_pipeline or prefix.late_pipeline != late_pipeline or
+                    prefix.launch_facts != self.launch_facts):
                 raise ContractError('Candidate prefix belongs to a different compilation')
             self.context = prefix.context
         self.structural_mode = structural_mode
@@ -439,7 +444,7 @@ class KernelCompiler:
                 # Later structural proofs start from this canonical TTIR,
                 # while the original ABI/source identity remains unchanged.
                 self.structural_source_ir = self.observable_state_ttir
-        if structural_mode not in ('identity', 'matrix-kpack') and not post_structure and not self.deferred_scalar_views and not self.deferred_shared_interfaces:
+        if structural_mode not in ('identity', 'matrix-kpack', cta_partition.MODE) and not post_structure and not self.deferred_scalar_views and not self.deferred_shared_interfaces:
             module, raw = hcu.layout.pack_static_fields(module, structural_mode)
             module.context = self.context
             self.structural_proof = json.loads(raw)
@@ -511,7 +516,19 @@ class KernelCompiler:
         elif late_pipeline or original_pipeline:
             self.planning = self.backend.make_ttgir(module, initial_metadata, self.options)
         else:
-            from .pipeline import make_layout_planning_ttgir
+            from .pipeline import make_layout_planning_ttgir, specialize_launch
+            if self.launch_facts:
+                specialize_launch(module, self.options, self.launch_facts)
+            if structural_mode in ('identity', cta_partition.MODE):
+                apply = structural_mode == cta_partition.MODE
+                before = module.str() if apply else None
+                partition = cta_partition.propose(hcu.layout, module, self.options, self.launch_facts, apply=apply)
+                if apply:
+                    if not partition:
+                        raise ContractError('CTA tile partition could not be reproduced')
+                    cta_partition.record(self, module, partition, before)
+                elif partition:
+                    self.structural_modes += (cta_partition.MODE,)
             self.planning = make_layout_planning_ttgir(module, initial_metadata, self.options)
         self.planning.context = self.context
         if post_structure:
@@ -630,6 +647,8 @@ class KernelCompiler:
             structural_fingerprint=(self.structural_proof or {}).get('transformed_fingerprint'),
             observable_state_fingerprint=(self.observable_state_proof or {}).get('transformed_fingerprint'))
         if source_stage != 'ttir': compilation_inputs['source_stage'] = source_stage
+        if self.launch_facts:
+            compilation_inputs['launch_facts'] = self.launch_facts
         self.compilation_identity = identity(compilation_inputs)
         self.constructor_times['strong_identity']=time.monotonic()-begin
         self.constructor_seconds = time.monotonic() - self.constructor_started
@@ -898,10 +917,26 @@ class KernelCompiler:
             metadata['layout_shared_allocations'] = expected_shared
         if not self.original_pipeline:
             certificate['frozen_assignment'] = identity(specification)
+            if self.launch_facts:
+                certificate['launch_facts'] = self.launch_facts
+            if self.structural_mode == cta_partition.MODE:
+                cta_partition.annotate(self, module, metadata, certificate)
             certificate['pipeline'] = pipeline_identity()
             if not certificate['decisions'] and not certificate.get('shared_allocations'):
                 raise CandidateLoweringError('No execution anchor survived the complete layout plan')
         final_ir = module.str()
+        if not self.original_pipeline and certificate['passed']:
+            from .pipeline import candidate_shared_bytes
+            preflight_started = time.monotonic()
+            try:
+                size = candidate_shared_bytes(module, self.options)
+            except RuntimeError as error:
+                if str(error) != 'PassManager::run failed':
+                    raise
+                raise CandidateLoweringError('Candidate shared allocation failed') from error
+            check_lds_capacity({'shared': size})
+            certificate['shared_bytes'] = size
+            times['shared_allocation'] = time.monotonic() - preflight_started
         if directory is not None:
             (directory / 'final.ttgir').write_text(final_ir)
             (directory / 'kernel-abi.json').write_text(json.dumps(lowered['arguments'], indent=2))

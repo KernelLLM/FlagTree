@@ -2116,26 +2116,77 @@ llvm::Expected<std::string> exportHcuKernelArguments(ModuleOp module) {
 
 // The base pointer follows only pointer-preserving operations. Offset SSA may
 // itself read other arguments (e.g. a page table) and is not a memory base.
-static std::optional<unsigned> globalPointerArgument(Value pointer) {
+static Value pointerOrigin(Value pointer) {
   while (pointer) {
-    if (auto arg = dyn_cast<BlockArgument>(pointer)) {
-      auto fn = dyn_cast<triton::FuncOp>(arg.getOwner()->getParentOp());
-      auto type = dyn_cast<triton::PointerType>(arg.getType());
-      if (fn && triton::isKernel(fn) && arg.getOwner() == &fn.getBody().front() &&
-          type && type.getAddressSpace() == 1)
-        return arg.getArgNumber();
-      return std::nullopt;
-    }
     Operation *producer = pointer.getDefiningOp();
     if (auto add = dyn_cast_or_null<AddPtrOp>(producer))
       pointer = add.getPtr();
-    else if (isa_and_nonnull<SplatOp, BroadcastOp, ExpandDimsOp, TransOp,
-                             ReshapeOp, ConvertLayoutOp>(producer))
+    else if (auto view = dyn_cast_or_null<triton::BitcastOp>(producer)) {
+      // Reinterpreting the element type preserves the storage owner, but
+      // neither a pointer reconstructed from an integer nor an address-space
+      // change can be justified by this proof.
+      Value source = view->getOperand(0);
+      auto src = dyn_cast<triton::PointerType>(getElementTypeOrSelf(source.getType()));
+      auto dst = dyn_cast<triton::PointerType>(getElementTypeOrSelf(pointer.getType()));
+      if (!src || !dst || src.getAddressSpace() != dst.getAddressSpace())
+        return {};
+      pointer = source;
+    } else if (isa_and_nonnull<SplatOp, BroadcastOp, ExpandDimsOp, TransOp,
+                               ReshapeOp, ConvertLayoutOp>(producer))
       pointer = producer->getOperand(0);
     else
-      return std::nullopt;
+      break;
   }
+  return pointer;
+}
+
+std::optional<unsigned> globalPointerArgument(Value pointer) {
+  Value root = pointerOrigin(pointer);
+  while (root) {
+    // A loop may advance each matrix pointer along K. A carried pointer
+    // keeps its initial allocation only if the backedge comes from that
+    // very same field. Switching bases or swapping two fields is not proof.
+    scf::ForOp loop;
+    unsigned field;
+    if (auto result = dyn_cast<OpResult>(root)) {
+      loop = dyn_cast<scf::ForOp>(result.getOwner());
+      if (!loop)
+        return std::nullopt;
+      field = result.getResultNumber();
+    } else {
+      auto arg = cast<BlockArgument>(root);
+      loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+      if (!loop || !arg.getArgNumber())
+        break;
+      field = arg.getArgNumber() - 1;
+    }
+    if (pointerOrigin(loop.getBody()->getTerminator()->getOperand(field)) !=
+        loop.getRegionIterArgs()[field])
+      return std::nullopt;
+    root = pointerOrigin(loop.getInitArgs()[field]);
+  }
+  auto arg = dyn_cast_or_null<BlockArgument>(root);
+  if (!arg)
+    return std::nullopt;
+  auto fn = dyn_cast<triton::FuncOp>(arg.getOwner()->getParentOp());
+  auto type = dyn_cast<triton::PointerType>(arg.getType());
+  if (fn && triton::isKernel(fn) && arg.getOwner() == &fn.getBody().front() &&
+      type && type.getAddressSpace() == 1)
+    return arg.getArgNumber();
   return std::nullopt;
+}
+
+bool isPrivateSharedWrite(Value pointer) {
+  // A TLE pointer into a private workgroup allocation cannot alias any
+  // public storage. Require the actual allocation, not just a numeric
+  // address-space tag or an unbound descriptor.
+  auto type = dyn_cast<triton::PointerType>(getElementTypeOrSelf(pointer.getType()));
+  if (!type || type.getAddressSpace() != 3)
+    return false;
+  auto origin = pointerOrigin(pointer);
+  auto *op = origin ? origin.getDefiningOp() : nullptr;
+  return op && op->getName().getStringRef() == "tle.local_pointers" &&
+         op->getNumOperands() && op->getOperand(0).getDefiningOp<LocalAllocOp>();
 }
 
 // Follow only the pointer operand of a write. Index expressions can read
@@ -2154,6 +2205,8 @@ llvm::Expected<std::vector<unsigned>> writtenHcuArguments(ModuleOp module) {
              op->getName().getStringRef() == "tt.call")
       return WalkResult::interrupt();
     else
+      return WalkResult::advance();
+    if (isPrivateSharedWrite(pointer))
       return WalkResult::advance();
     auto argument = globalPointerArgument(pointer);
     if (!argument)

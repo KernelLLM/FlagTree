@@ -51,6 +51,12 @@ void init_hcu_local_calendar(py::module &layout);
 void init_hcu_layout(py::module &m) {
   auto layout = m.def_submodule("layout");
   init_hcu_local_calendar(layout);
+  layout.def("partition_cta", [](mlir::ModuleOp module, unsigned axis, unsigned tiles,
+                                  unsigned minimum, const std::vector<unsigned> &disjoint,
+                                  unsigned waves, bool apply) {
+    return PyPlanningSession::checked(mlir::triton::gpu::partitionHcuCta(
+        module, axis, tiles, minimum, disjoint, waves, apply));
+  });
   layout.def("written_arguments", [](mlir::ModuleOp module) {
     return PyPlanningSession::checked(mlir::triton::gpu::writtenHcuArguments(module));
   });
@@ -207,5 +213,22 @@ void init_hcu_layout(py::module &m) {
              [](mlir::PassManager &pm, const std::string &arch, int instr,
                 int kpack, int force) {
     pm.addPass(mlir::createHCULayoutAccelerateMatmulPass(arch, instr, kpack, force));
+  });
+  layout.def("add_fp8_conversions", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::createHCULayoutFp8ConversionsPass());
+  });
+  layout.def("add_specialize_launch",
+             [](mlir::PassManager &pm, std::array<unsigned, 3> grid,
+                const std::vector<std::pair<unsigned, int64_t>> &integers) {
+    pm.addPass(mlir::createHCULayoutSpecializeLaunchPass(grid, integers));
+  });
+  layout.def("add_repeated_reads", [](mlir::PassManager &pm, unsigned waves) {
+    pm.addPass(mlir::createHCULayoutRepeatedReadsPass(waves));
+  });
+  layout.def("add_reduction_payload", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::createHCULayoutReductionPayloadPass());
+  });
+  layout.def("add_active_tile", [](mlir::PassManager &pm, int instructionSize) {
+    pm.addPass(mlir::createHCULayoutActiveTilePass(instructionSize));
   });
 }

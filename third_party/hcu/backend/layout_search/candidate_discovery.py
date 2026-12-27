@@ -87,6 +87,13 @@ def discover_closure(catalog, infer, request_cap, *, rules=HEURISTIC_RULES,
     with checkpoint('natural-closure'):
         natural = extend(None, ((root, 'natural-anchor') for root in natural_roots(catalog)))
     closure = natural
+    from .matrix_probes import masked_publications
+    frontiers = (('reduction_order_pins', 'collective', catalog.get('reduction_order_requests', ())),
+                 ('masked_matrix_stores', 'matrix', tuple(masked_publications(catalog))))
+    for key, rule, requests in frontiers:
+        if requests and not closure.truncated:
+            closure = extend(closure, ((tuple(pin), rule) for pin in requests))
+            catalog[key] = [tuple(pin) for pin in requests if tuple(pin) in memo.cache]
     requested = []
     if not natural.truncated:
         with checkpoint('heuristic-proposals'):
@@ -98,7 +105,7 @@ def discover_closure(catalog, infer, request_cap, *, rules=HEURISTIC_RULES,
                 for pin in action.roots:
                     pins.setdefault(pin, action.rule)
             if pins:
-                closure = extend(natural, pins.items())
+                closure = extend(closure, pins.items())
         if 'record' in rules and not closure.truncated:
             with checkpoint('coordinate-closure'):
                 projected = coordinate_requests(catalog, closure, coordinates=graph.coordinates)

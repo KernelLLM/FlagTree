@@ -17,6 +17,8 @@ from .budget import check_deadline
 
 def make_compiler(request, *, original=False, prefix=None):
     source = {'source_stage': request['source_stage']} if request.get('source_stage', 'ttir') != 'ttir' else {}
+    if not original and request.get('launch_facts'):
+        source['launch_facts'] = request['launch_facts']
     return KernelCompiler(request['source'], request['options'], candidate_mode=not original,
                           candidate_cap=1 if original else 0, original_pipeline=original,
                           late_pipeline=request.get('late_pipeline', False) and not original,
@@ -119,6 +121,12 @@ def run(request, *, compiler_factory=None, continuation_session=None):
             representation=request.get('structural_mode', 'identity'))
         catalog['heuristic_original_topology'] = request.get('original_num_warps')
         catalog['heuristic_dedicated_matrix'] = request.get('dedicated_matrix', False)
+        if 'storage_aliases' in request and isinstance(compiler, KernelCompiler):
+            from .reduction_order import reference_requests
+            orders = reference_requests(compiler, catalog, request['storage_aliases'],
+                                        request.get('forwarded_arguments', ()))
+            if orders:
+                catalog['reduction_order_requests'] = orders
         closure, memo, heuristic_report = discover_closure(
             catalog, compiler.infer, request['request_cap'], rules=rules,
             guide=getattr(compiler, 'guide', None),
@@ -199,7 +207,10 @@ class CompilerSession:
                         request.get('late_pipeline', False) and not original,
                         'identity' if original else request.get('structural_mode', 'identity'))
         if request.get('source_stage', 'ttir') != 'ttir': inputs += (request['source_stage'],)
-        key = identity(inputs)
+        launch = request.get('launch_facts') if not original else None
+        def cache_key(parts):
+            return identity((*parts, launch) if launch else parts)
+        key = cache_key(inputs)
         if key in self.compilers:
             self.hits += 1
             self.compilers.move_to_end(key)
@@ -207,7 +218,7 @@ class CompilerSession:
             from .compiler import POST_PREFIX_RECIPES, SHARED_RECIPES
             prefix = None
             if not original and inputs[-1].partition('@')[0] in POST_PREFIX_RECIPES and len(inputs) == 6:
-                prefix_key = identity((*inputs[:-1], 'identity'))
+                prefix_key = cache_key((*inputs[:-1], 'identity'))
                 prefix = self.compilers.get(prefix_key)
                 if prefix is not None:
                     self.compilers.move_to_end(prefix_key)

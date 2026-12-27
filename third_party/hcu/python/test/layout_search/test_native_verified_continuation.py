@@ -9,6 +9,33 @@ from unittest.mock import patch
 
 @unittest.skipUnless(os.environ.get('HCU_LAYOUT_NATIVE_TESTS')=='1','requires matching Native build')
 class VerifiedContinuationTests(unittest.TestCase):
+    def test_official_allocation_preflight_keeps_the_scored_module(self):
+        import test_native_backend_capabilities as fixtures
+        from triton.backends.hcu.layout_search.compiler import check_lds_capacity, LDSCapacityError
+        from triton.backends.hcu.layout_search.pipeline import candidate_shared_bytes
+
+        fixtures.BackendCapabilityTests.setUpClass()
+        fixture = fixtures.BackendCapabilityTests()
+        module = fixture.parse('''
+        #b = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+        #s = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 4, order = [1, 0]}>
+        #sm = #ttg.shared_memory
+        module attributes {"ttg.target" = "hip:gfx936", "ttg.num-warps" = 4 : i32,
+                           "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+          tt.func public @probe(%x: tensor<128x512xf16, #b>, %out: tensor<128x512x!tt.ptr<f16>, #b>) {
+            %a = ttg.local_alloc %x : (tensor<128x512xf16, #b>) -> !ttg.memdesc<128x512xf16, #s, #sm>
+            %v = ttg.local_load %a : !ttg.memdesc<128x512xf16, #s, #sm> -> tensor<128x512xf16, #b>
+            tt.store %out, %v : tensor<128x512x!tt.ptr<f16>, #b>
+            tt.return
+          }
+        }''')
+        before = module.str()
+        size = candidate_shared_bytes(module, fixture.options)
+        self.assertEqual(module.str(), before)
+        self.assertGreaterEqual(size, 128 * 512 * 2)
+        with self.assertRaises(LDSCapacityError):
+            check_lds_capacity({'shared': size})
+
     def test_assert_locations_survive_the_final_semantic_key(self):
         import json
         import test_native_backend_capabilities as fixtures
@@ -102,6 +129,7 @@ class VerifiedContinuationTests(unittest.TestCase):
                 self.assertEqual((repeated.directory/'kernel.amdgcn').read_bytes(),
                                  (finished.directory/'kernel.amdgcn').read_bytes())
             self.assertEqual(finished.stage,'isa')
+            self.assertEqual(artifact.certificate['shared_bytes'], finished.metadata['shared'])
             self.assertNotEqual(finished.directory,artifact.directory)
             self.assertEqual((artifact.directory/'final.ttgir').read_bytes(),original)
             self.assertEqual(read_verified_variant(artifact.directory,stage='ttgir').stage,'ttgir')

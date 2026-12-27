@@ -13,6 +13,8 @@ from pathlib import Path
 from .contracts import ContractError, OperatorGraph, identity
 from .compiler import write_hashed_file, LoweredVariant
 from .resources import create_predictor
+from .launch_facts import check_launch_facts
+from . import cta_partition
 from .budget import check_deadline, remaining
 
 
@@ -197,6 +199,7 @@ class OperatorModelAdapter:
                 abi = snapshot.abis[str(supplied.directory)]
                 binding_key=(callsite,artifact.id)
                 if binding_key not in binding_cache:
+                    check_launch_facts(artifact, call, controls)
                     bindings = sorted(call.arguments, key=lambda binding: binding.index)
                     if [binding.index for binding in bindings] != list(range(len(abi))):
                         raise ContractError('Every public native argument needs an exporter binding')
@@ -224,6 +227,12 @@ class OperatorModelAdapter:
                                    'kernel_symbol': artifact.metadata['name'], 'grid': list(call.grid),
                                    'grid_provenance': call.grid_provenance,
                                    'compiler_argument_bindings': arguments})
+                partition = cta_partition.validated(artifact, call.grid)
+                if partition:
+                    if not set(partition['write_arguments']) <= set(cta_partition.distinct_arguments([call], graph.tensors)):
+                        raise ContractError('CTA partition has no disjoint output in the captured graph')
+                    operations[-1]['layout_partition'] = {
+                        'axis': partition['grid_axis'], 'tiles': partition['tiles']}
                 path = artifact.directory / 'final.ttgir'
                 record = {'ttgir': str(path)}
                 contract[str(path)] = snapshot.digest(path)
@@ -255,6 +264,30 @@ class OperatorModelAdapter:
         (directory / 'request.json').write_bytes(request_data)
         if deadline is not None:check_deadline(deadline)
         return request
+
+    def extend_request(self, graph, request, plan, mapping, directory, *, deadline):
+        """Seal an immutable superset while retaining each original caller proof."""
+        if graph.requires_common_prefix or self.input_facts is not None:
+            raise ContractError('Serial composition requires a fixed compiler call graph')
+        directory = Path(directory)
+        directory.mkdir()
+        extra = self.export_request(graph, {plan.id: mapping}, directory / 'addition',
+                                    origin='compiler_region', deadline=deadline)
+        old = request['candidates']
+        entry, = extra['candidates']
+        if any(candidate['id'] == plan.id or candidate['layout_identity'] == entry['layout_identity']
+               for candidate in old):
+            raise ContractError('Composed plan is already present')
+        combined = [*old, entry]
+        proof = dict(request['read_contract'])
+        for path, digest in extra['read_contract'].items():
+            if proof.setdefault(path, digest) != digest:
+                raise ContractError('Serial composition changed a frozen input')
+        self.artifact_snapshot.check()
+        expanded = dict(request, read_contract=proof, candidates=combined,
+                        id=identity((graph.id, tuple(row['id'] for row in combined))))
+        (directory / 'request.json').write_bytes(json.dumps(expanded, separators=(',', ':')).encode())
+        return expanded
 
     def predict(self, request):
         # Direct CPU API for supplied immutable plans. Production uses isolation below.

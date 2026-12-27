@@ -4,8 +4,10 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -26,6 +28,17 @@ struct Program {
   std::vector<int> slots;
   std::vector<int> joins;
   std::string publish;
+  // A factored join can notify several different weighted maxima. Only
+  // their parent IDs are common. Keep the original double-precision lag
+  // at each position, including the final bit of a rounded shift.
+  struct Shift {
+    int basis = -1;
+    std::vector<double> lags;
+  };
+  std::vector<std::vector<int>> bases;
+  std::vector<Shift> shifts;
+  size_t stampCount = 0;
+  size_t firstShift = 0;
 
   explicit Program(py::handle spec)
       : links(spec.attr("links").cast<Rows>()),
@@ -41,6 +54,34 @@ struct Program {
       for (const auto &edge : row)
         if (edge.first < 0 || edge.first >= static_cast<int>(links.size()))
           throw std::invalid_argument("Invalid successor clock");
+    auto shifted = py::getattr(spec, "shifted", py::none());
+    if (shifted.is_none())
+      return;
+    for (const auto &terms : shifted.attr("bases").cast<Rows>()) {
+      auto &parents = bases.emplace_back();
+      for (auto [parent, lag] : terms) {
+        if (parent < 0 || !std::isfinite(lag))
+          throw std::invalid_argument("Invalid shifted clock parent");
+        parents.push_back(parent);
+        stampCount = std::max(stampCount, size_t(parent) + 1);
+      }
+    }
+    firstShift = links.size();
+    for (py::handle action : shifted.attr("actions")) {
+      auto &shift = shifts.emplace_back();
+      if (action.is_none())
+        continue;
+      firstShift = std::min(firstShift, shifts.size() - 1);
+      shift.basis = action.attr("basis").cast<int>();
+      shift.lags = action.attr("lags").cast<std::vector<double>>();
+      if (shift.basis < 0 || size_t(shift.basis) >= bases.size() ||
+          shift.lags.empty() || bases[shift.basis].size() != shift.lags.size() ||
+          !std::all_of(shift.lags.begin(), shift.lags.end(),
+                       [](double lag) { return std::isfinite(lag); }))
+        throw std::invalid_argument("Invalid shifted clock weights");
+    }
+    if (shifts.size() != links.size())
+      throw std::invalid_argument("Invalid shifted clock dimensions");
   }
 };
 
@@ -57,11 +98,13 @@ struct Resident {
   double origin;
   std::vector<int> pending;
   std::vector<double> arrivals;
+  std::vector<double> stamps;
 
   Resident(int cu, const Family &family, int rotation, double origin)
       : cu(cu), family(family), ports(*family.rotations.at(rotation)),
         origin(origin), pending(family.program->joins),
-        arrivals(pending.size(), origin) {}
+        arrivals(pending.size(), origin),
+        stamps(family.program->stampCount, std::numeric_limits<double>::quiet_NaN()) {}
 };
 
 struct Event {
@@ -99,6 +142,22 @@ class LocalCalendar {
     // A pure join never contends for a resource. Propagate it at the
     // final incoming edge, preserving the model's stack and addition order.
     while (true) {
+      if (!program.shifts.empty()) {
+        if (size_t(index) < state.stamps.size()) {
+          state.stamps[index] = tick;
+        } else if (const auto &shift = program.shifts.at(index); shift.basis >= 0) {
+          // The Python interpreter can use a certified winner cache.
+          // Here the exact scan is inexpensive and needs no gap estimate.
+          const auto &parents = program.bases[shift.basis];
+          tick = state.origin;
+          for (size_t i = 0; i < parents.size(); ++i) {
+            double stamp = state.stamps[parents[i]];
+            if (std::isnan(stamp))
+              throw std::invalid_argument("Shifted join precedes a source");
+            tick = std::max(tick, stamp + shift.lags[i]);
+          }
+        }
+      }
       for (auto [child, lag] : program.links.at(index)) {
         double arrival = tick + lag;
         int slot = program.slots[child];
@@ -191,6 +250,10 @@ public:
       if (family.requests.empty() || family.requests.back() ||
           family.requests.size() > program->links.size())
         throw std::invalid_argument("Invalid retirement event");
+      if (!program->shifts.empty() &&
+          (program->stampCount > family.requests.size() ||
+           program->firstShift < family.requests.size()))
+        throw std::invalid_argument("Shifted join overlaps a physical event");
       for (py::handle graph : variants[i]) {
         py::object services = graph.cast<py::tuple>()[2];
         auto &table = tables[services.ptr()];
@@ -288,4 +351,5 @@ void init_hcu_local_calendar(py::module &layout) {
       .def("advance", &LocalCalendar::advance)
       .def("resume", &LocalCalendar::resume)
       .def("tail", &LocalCalendar::tail);
+  layout.attr("LocalCalendar").attr("supports_shifted") = py::bool_(true);
 }

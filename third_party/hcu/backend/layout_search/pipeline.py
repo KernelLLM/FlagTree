@@ -13,6 +13,19 @@ def validate_layout_search_options(options):
         raise ValueError("Unsupported HCU layout search configuration")
 
 
+def candidate_shared_bytes(mod, options):
+    """Query the official allocator without consuming the scored TTGIR.
+
+    The backend can rewrite conversions to make them fit. Only its actual
+    allocation after that optimization includes overlapping scratch lifetimes.
+    """
+    probe = hcu.layout.clone(mod)
+    probe.context = mod.context
+    pm = HIPBackend._prepare_llir(probe, options)
+    pm.run(probe, 'hcu_layout_shared_capacity')
+    return probe.get_int_attr('ttg.shared')
+
+
 def make_verified_llir(mod, metadata, options):
     """Only sealed IR can cross the worker boundary, never pending raw sources."""
     from .audit import check_shared_allocations
@@ -30,6 +43,20 @@ def make_verified_llir(mod, metadata, options):
     HIPBackend._extract_debug_variables(mod)
     hcu.layout.reconcile_casts(mod)
     return HIPBackend._translate_llvm(mod, metadata, options, kernel_name)
+
+
+def specialize_launch(mod, options, launch_facts):
+    validate_layout_search_options(options)
+    if launch_facts:
+        # Constant masks, strides and loop bounds affect vectorization and
+        # the choice of layout. Expose them before the first TTGIR encoding.
+        pm = ir.pass_manager(mod.context)
+        hcu.layout.add_specialize_launch(pm, launch_facts['grid'], launch_facts['integers'])
+        hcu.layout.add_reduction_payload(pm)
+        passes.common.add_canonicalizer(pm)
+        hcu.layout.add_repeated_reads(pm, options.num_warps)
+        hcu.layout.add_active_tile(pm, options.matrix_instr_nonkdim)
+        pm.run(mod, 'hcu_layout_specialize_launch')
 
 
 def make_layout_planning_ttgir(mod, metadata, options):
@@ -73,6 +100,9 @@ def make_layout_suffix(mod, metadata, options):
     passes.common.add_canonicalizer(pm)
     passes.common.add_symbol_dce(pm)
     hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
+    # Packet ownership is fixed after dot and loop scheduling. Keep the
+    # conversion arithmetic visible to the TTGIR scorer and anchor audit.
+    hcu.layout.add_fp8_conversions(pm)
     pm.run(mod, "hcu_layout_selected_suffix")
     hcu.layout.cse_in_place(mod)
     return HIPBackend._ttgir_metadata(mod, metadata)

@@ -24,6 +24,7 @@ _request_token=None
 _analysis_session=None
 _device_calendar=None
 _score_seeds={}
+_previous_serial_pool={}
 
 def completed_score(row):
     """An interrupted execution cannot publish a provisional finite price."""
@@ -154,11 +155,12 @@ def score_in_batches(candidates, score_group, size, on_batch):
 
 def run_request(a, executor):
     """Score one immutable TTGIR request with bounded CPU concurrency."""
+    global _previous_serial_pool
     from _hcu_ttgir_model_task.budget import check_deadline, remaining
     from _hcu_ttgir_model_task.search import _write_json
     from _hcu_ttgir_model_task.recording import ProgressWriter
     from _hcu_ttgir_model_task.model_adapter import prepared_ttgir_payloads
-    from _hcu_ttgir_model_task.operator_trials import SCORE_BATCH_SIZE
+    from _hcu_ttgir_model_task.operator_trials import SCORE_BATCH_SIZE, DOMAIN_SIZE
     from cost_model_ttgir.execution import execution_scope, fast_prediction
     from cost_model_ttgir.storage import identity
     check_deadline(a.deadline)
@@ -173,6 +175,16 @@ def run_request(a, executor):
             'stage_cache':str(stage_root.resolve()), 'output_mode':a.output_mode,
             'request_token':(os.getpid(),time.monotonic_ns()), 'deadline':score_deadline}
     payloads = prepared_ttgir_payloads(request, deadline=a.deadline)
+    # At most one adjacent extension of an immutable serial pool. Keep
+    # pre-refinement scores, never an earlier comparison or a winner. A
+    # restart or interleaved request simply re-prices the entire superset.
+    ids = tuple(row['id'] for row in request['candidates'])
+    serial = (a.output_mode == 'fast' and 1 < len(ids) <= DOMAIN_SIZE
+              and request.get('comparison_kind') == 'complete_compiler_operator_plan'
+              and len(request['candidates'][0]['ttgir'].get('kernels', ())) > 1)
+    previous, _previous_serial_pool = _previous_serial_pool, {}
+    prior = previous.get(ids[:-1], {}) if serial else {}
+    retained = {}
 
     def seed_key(candidate):
         payload = payloads[candidate['id']]
@@ -209,11 +221,15 @@ def run_request(a, executor):
             cid=candidate['id'];key,knowledge=seed_key(candidate)
             keys[cid] = key
             cached=_score_seeds.get(key)
+            source='baseline-preflight'
+            if cached is None and prior:
+                cached=prior.get((cid,candidate['layout_identity'],key))
+                source='serial-pool'
             if cached is not None and a.output_mode=='fast':
                 from _hcu_ttgir_model_task.compiler import file_sha256
                 declared = knowledge['contract']
                 if all(file_sha256(path)==digest for path,digest in declared.items()):
-                    rows[cid]=dict(cached,cache_hit=True,analysis_invoked=False,analysis_source='baseline-preflight')
+                    rows[cid]=dict(cached,cache_hit=True,analysis_invoked=False,analysis_source=source)
                     completed[cid]=rows[cid]
                     continue
             candidates.append(candidate)
@@ -240,6 +256,10 @@ def run_request(a, executor):
         for future,cid in pending.items(): future.cancel()
         for candidate in requested:
             rows.setdefault(candidate['id'],unavailable('Search score budget exhausted'))
+            if serial and not prior:
+                cid = candidate['id']
+                if rows[cid].get('execution_status') == 'completed':
+                    retained[cid, candidate['layout_identity'], keys[cid]] = copy.deepcopy(rows[cid])
         return rows
 
     batches = []
@@ -256,6 +276,8 @@ def run_request(a, executor):
         with execution_scope(a.output_mode, selection_only=True):
             result=predictor._predict(request,score_batch=score_batch)
         selected=result.get('selected_candidate')
+        if selected and len(retained) == len(ids) and len(ids) < DOMAIN_SIZE:
+            _previous_serial_pool[ids] = retained
         if a.output_mode=='fast': result=fast_prediction(result)
         if selected is not None:
             result['selected_layout_identity']=next(c['layout_identity'] for c in request['candidates'] if c['id']==selected)

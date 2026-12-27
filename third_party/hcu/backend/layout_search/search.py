@@ -104,6 +104,8 @@ class OperatorSearch:
                 options = {'workspace': workspace} if workspace.staged else {}
                 if self.collection_factory is CandidateCollection:
                     options.update(native_pool=native_pool, worker_count=self.lowering_jobs)
+                    if report.get('origin') == 'compiler_region':
+                        options['bind_launch'] = True
                 collection = self.collection_factory(graph, sources, directory, self.limits,
                                                      deadline=work_deadline, **options)
                 close = getattr(collection, 'close', None)
@@ -393,14 +395,39 @@ class OperatorSearch:
                     if not callable(bounded):raise ContractError('Search models must support predict_bounded with the shared deadline')
                     with stage_timing(timings, 'model_export'):
                         request=model.export_request(graph,candidates,directory/'model',prefix_certificate=prefix_certificate,origin=origin,deadline=work_deadline)
-                    report['progress']={'phase':'model','candidate_count':len(candidates)};progress(report['progress'])
-                    with stage_timing(timings, 'model_service'):
-                        prediction=bounded(request,deadline=work_deadline,progress=directory/'model/progress.json')
+                    def compare(request, folder):
+                        report['progress']={'phase':'model','candidate_count':len(candidates)}
+                        progress(report['progress'])
+                        with stage_timing(timings, 'model_service'):
+                            result=bounded(request,deadline=work_deadline,progress=folder/'progress.json')
+                        adapter = result.get('compiler_scoring_adapter', {})
+                        report['scoring_batches'] = adapter.get('batches', [])
+                        if adapter.get('unfinished_scores') or adapter.get('budget_exhausted'):
+                            raise ContractError('Incomplete model batches')
+                        return result
+
+                    prediction = compare(request, directory/'model')
+                    if (captured_model and len(graph.calls) > 1 and self.collection_factory is CandidateCollection
+                            and callable(getattr(model, 'extend_request', None)) and model.input_facts is None):
+                        from . import serial_composition
+                        select_prediction(tuple(candidates), prediction)
+                        seed = {cid: plan_by_id[cid] for cid in candidates}
+                        trial = serial_composition.propose(graph, seed, prediction,
+                            report['baseline_preflight']['comparability_key'], pool_size=len(plans))
+                        if trial:
+                            plan, parents = trial
+                            signature = identity((graph.id, tuple((c, keys[v]) for c, v in plan.assignments)))
+                            if signature not in signatures:
+                                plan.validate(graph, {v: collection.variants[v].plan for _, v in plan.assignments})
+                                mapping = {c: artifact_at(c, v) for c, v in plan.assignments}
+                                folder = directory/'model-composed'
+                                with stage_timing(timings, 'model_export'):
+                                    request = model.extend_request(graph, request, plan, mapping, folder,
+                                                                   deadline=work_deadline)
+                                candidates[plan.id], plan_by_id[plan.id] = mapping, plan
+                                serial_composition.record(collection, report, plan, plans[0], parents)
+                                prediction = compare(request, folder)
                     if not captured_model:check_deadline(deadline)
-                    adapter = prediction.get('compiler_scoring_adapter', {})
-                    report['scoring_batches'] = adapter.get('batches', [])
-                    if adapter.get('unfinished_scores') or adapter.get('budget_exhausted'):
-                        raise ContractError('Incomplete model batches')
                 except Exception as error:
                     check_deadline(deadline)
                     diagnostics.append({'stage':'model','error_type':type(error).__name__,'reason':str(error)});prediction=None

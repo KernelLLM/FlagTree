@@ -212,3 +212,37 @@ def operand_publications(space, candidate):
                     restore.append(request)
         if restore:
             yield role, tuple(restore)
+
+
+def masked_publications(catalog):
+    """Return coalesced store interfaces for masked wave-level matrix results.
+
+    On gfx936 the backend can sink the last MMACs into the partial EXEC of
+    a predicated global store when it consumes the accumulator layout directly.
+    End that dependence with an explicit distribution to ordinary store owners.
+    Keep unmasked stores and the buffer OOB protocol unchanged.
+    """
+    if not catalog.get('source_ownership', {}).get('matrix_roots'):
+        return
+    for op in catalog['operations']:
+        if op['name'] != 'tt.store' or not global_memory(op) or len(op['operands']) < 3:
+            continue
+        for key, port in role_ports(op, 'store-value'):
+            if len(port['shape']) != 2:
+                continue
+            for target in dict.fromkeys((port['encoding'], port.get('terminal_canonical'))):
+                if parse_blocked(target):
+                    yield (*key, target)
+
+
+def publication_repairs(specification, interfaces):
+    """Keep each matrix supply/compute plan. Change only its unsafe terminal."""
+    if not interfaces:
+        return ()
+    assigned = {op['id']: op for op in specification['operations']}
+    needed = {}
+    for request in interfaces:
+        op, _, index, target = request
+        if op not in needed and parse_mfma(assigned[op]['operands'][index]):
+            needed[op] = tuple(request)
+    return tuple(needed.values())

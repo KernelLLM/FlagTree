@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from functools import cached_property
 from .contracts import ContractError, identity
+from . import cta_partition
 from .budget import check_deadline
 from .physical_layout import ordered_physical_key
 from .configurations import configuration_key
@@ -22,6 +23,7 @@ from .candidate_rules import BY_CODE, HEURISTIC_RULES, Rule, RuleAttribution, so
 from .proposal import Proposal
 from .heuristics import natural_roots
 from .cohort_probes import coordinated_replays
+from .loop_ownership import pointwise_regions, ownership_requests
 
 _CONTROL = {'scf.for', 'scf.if', 'scf.while', 'scf.yield', 'scf.condition'}
 
@@ -2506,10 +2508,11 @@ class LocalCandidateSpace(CandidateSpace):
 
     def iter_specifications(self):
         seen = {}
+        loops = tuple(pointwise_regions(self.graph))
         mode = self.catalog.get('structural_mode', 'identity')
         if mode.startswith('shared-'):
             baseline_rule = Rule.SHARED
-        elif mode == 'matrix-kpack':
+        elif mode in ('matrix-kpack', cta_partition.MODE):
             baseline_rule = Rule.MATRIX
         elif mode in ('scalar-views', 'use-ownership'):
             baseline_rule = Rule.HANDOFF
@@ -2594,6 +2597,19 @@ class LocalCandidateSpace(CandidateSpace):
             if (mode == 'scalar-views' and candidate.intent.variant.kind == TemplateKind.COLLECTIVE
                     and not self._has_scalar_view_boundary(spec)):
                 continue
+            from .matrix_probes import publication_repairs
+            repairs = publication_repairs(spec, self.catalog.get('masked_matrix_stores'))
+            ownership = ownership_requests(loops, spec, self.inference)
+            boundaries = (('state-reduction-order', self.catalog.get('reduction_order_pins'), Rule.COLLECTIVE),
+                          ('masked-matrix-publication', repairs, Rule.MATRIX),
+                          ('loop-carried-ownership', ownership, Rule.HANDOFF))
+            for role, requests, rule in boundaries:
+                if not requests:
+                    continue
+                restored = self._replay_frontier(spec, (tuple(pin) for pin in requests), freeze_others=True)
+                if restored is not None and restored is not spec:
+                    candidate = candidate.frontier(restored, role, rule=rule)
+                    spec, families = candidate
             physical_key = self.physical.local_specification_key(spec)
             attribution = candidate.attribution or RuleAttribution.only(Rule.UNCLASSIFIED)
             if mode != 'identity' or baseline_rule == Rule.WAVE:

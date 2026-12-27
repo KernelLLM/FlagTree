@@ -4,6 +4,7 @@ import json
 
 from .artifacts import finalize_selected_binary, read_verified_variant
 from .contracts import ContractError
+from . import cta_partition, launch_facts
 
 
 def load_selected_variant(directory):
@@ -27,7 +28,28 @@ def load_selected_variant(directory):
              'kernel.llir': str(lowered.directory / 'kernel.llir'),
              'kernel.amdgcn': str(lowered.directory / 'kernel.amdgcn'),
              'kernel.hsaco': str(binary)}
-    kernel = SelectedKernel(source, group, lowered.id)
+    proof = cta_partition.validated(lowered, None, module=source.module)
+    facts = lowered.certificate.get('launch_facts')
+    if facts:
+        class SpecializedKernel(SelectedKernel):
+            def __getitem__(self, grid):
+                logical = launch_facts.native_grid(facts, grid)
+                physical = cta_partition.physical_grid(proof, logical) if proof else logical
+                launch = super().__getitem__(physical)
+                if not facts['integers'] and not proof:
+                    return launch
+
+                def checked(*args, **kwargs):
+                    launch_facts.check_native_integers(facts['integers'], args)
+                    if proof:
+                        cta_partition.check_storage(proof, args)
+                    return launch(*args, **kwargs)
+
+                return checked
+
+        kernel = SpecializedKernel(source, group, lowered.id)
+    else:
+        kernel = SelectedKernel(source, group, lowered.id)
     kernel._init_handles()  # Resource/loading preflight, not kernel execution.
     return kernel
 

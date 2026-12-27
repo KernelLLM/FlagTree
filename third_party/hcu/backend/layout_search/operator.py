@@ -256,6 +256,10 @@ class PreparedOperator:
             if device not in self._loaded:
                 unique={};kernels={};abis={}
                 exports={call.id:export for call,export in zip(self.extraction.graph.calls,self.extraction.exports)}
+                from .launch_facts import check_launch_facts
+                controls = {c.name: c for c in self.extraction.graph.controls}
+                for site in self.extraction.graph.calls:
+                    check_launch_facts(self.bundle.artifacts[site.id], site, controls)
                 for call,artifact in self.bundle.artifacts.items():
                     official=self.extraction.sources[call].ttir.parent/'official'
                     if artifact.directory.resolve()==official.resolve():

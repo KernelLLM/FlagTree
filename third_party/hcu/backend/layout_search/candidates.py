@@ -16,6 +16,8 @@ import threading
 from .contracts import ContractError, KernelPlan, OperatorPlan, Topology
 from .compiler import SHARED_RECIPES, file_sha256, _file_identity
 from .sources import KernelSource
+from .launch_facts import common_launch_facts
+from . import cta_partition
 from .heuristic_space import candidate_space_from_catalog
 from .propagation import LayoutClosure, InferenceMemo
 from .domains import _typed_plan
@@ -63,6 +65,11 @@ def _compact_field_launch(analysis, wave, original, wave_size):
 def _snapshot_rules(active, late_pipeline, structural_mode):
     if structural_mode in ('inputs', 'outputs', 'all'):
         compatible = {'record', 'handoff'}
+    elif structural_mode == cta_partition.MODE:
+        # Slicing changes alignment and ownership at both sides of the
+        # matrix. Recompute load packets and conversion boundaries on the
+        # actual sub-tile, without importing full-tile pins or wave moves.
+        compatible = {'matrix', 'memory', 'handoff'}
     elif structural_mode == 'matrix-kpack':
         compatible = {'matrix'}
     elif structural_mode in ('scalar-views', 'use-ownership'):
@@ -266,7 +273,7 @@ class CandidateVariant:
 
 class CandidateCollection:
     def __init__(self, graph, sources, directory, limits=None, *, deadline=None, workspace=None, native_pool=None,
-                 worker_count=2):
+                 worker_count=2, bind_launch=False):
         self.limits = limits or CandidateLimits()
         self.deadline = time.monotonic() + self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(self.deadline)
@@ -287,6 +294,10 @@ class CandidateCollection:
                 raise ContractError('Kernel source differs from the call specialization')
             if sources[call.id].options.get('arch', 'gfx936') != 'gfx936':
                 raise ContractError('Candidate generation supports gfx936 only')
+        self.launch_facts = common_launch_facts(graph, sources) if bind_launch else {}
+        from .reduction_order import forwarded_arguments, storage_aliases
+        self.storage_aliases = storage_aliases(graph, sources) if bind_launch else None
+        self.forwarded = forwarded_arguments(graph, sources) if bind_launch else {}
         self.directory.mkdir(parents=True, exist_ok=True)
         self.workers = CandidateWorkers(self.deadline, self.directory / 'workers', worker_count=worker_count,
                                         task_seconds=self.limits.native_task_seconds, workspace=workspace, pool=native_pool)
@@ -384,12 +395,15 @@ class CandidateCollection:
                         catalog = result['catalog']; raw = result['closure']
                         if not late_pipeline and structural_mode == 'identity' and not controls_only:
                             modes = tuple(result.get('structural_modes', ()))
-                            if len(set(modes)) != len(modes) or any(mode not in ('inputs', 'outputs', 'all', 'chains', 'use-ownership', 'scalar-views') for mode in modes):
+                            if len(set(modes)) != len(modes) or any(mode not in ('inputs', 'outputs', 'all', 'chains', 'use-ownership', 'scalar-views', cta_partition.MODE) for mode in modes):
                                 raise ContractError('Malformed native structural-mode proposals')
+                            if cta_partition.MODE in modes and 'matrix' in rules:
+                                stages.append((False, cta_partition.MODE))
                             compact = _compact_field_launch(result.get('structural_analysis'), wave, original,
                                                             catalog.get('wave_size'))
                             stages.extend((False, mode) for mode in modes
-                                if ('handoff' if mode in {'use-ownership', 'scalar-views'} else 'record') in rules
+                                if mode != cta_partition.MODE
+                                and ('handoff' if mode in {'use-ownership', 'scalar-views'} else 'record') in rules
                                 and (wave == original or mode in ('chains', 'scalar-views', 'use-ownership')
                                      or (mode == 'all' and compact)))
                             if ('matrix' in rules and wave == original and source.stage == 'ttir'
@@ -552,8 +566,14 @@ class CandidateCollection:
                 self.trial_policy.scope(space, self._budget)
         self._discovered = True
 
-    @staticmethod
-    def _request(source, options, phase, **extra):
+    def _request(self, source, options, phase, **extra):
+        if phase == 'discover' and self.storage_aliases is not None:
+            extra['storage_aliases'] = self.storage_aliases.get(source.id, ())
+            extra['forwarded_arguments'] = self.forwarded.get(source.id, ())
+        if self.launch_facts and not extra.get('late_pipeline'):
+            facts = self.launch_facts.get(source.id)
+            if facts:
+                extra['launch_facts'] = facts
         return {'schema': 'hcu-candidate-worker.v1', 'phase': phase,
                 'source': str(source.ttir.resolve()), 'source_sha256': call_hash(source),
                 'options': options,
