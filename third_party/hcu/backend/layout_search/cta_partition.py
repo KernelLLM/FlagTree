@@ -8,7 +8,7 @@ from collections import Counter
 import json
 from math import prod
 
-from .contracts import ContractError, identity
+from .contracts import ContractError
 
 
 # Fill up to one CTA per gfx936 CU. Limit operand replication when
@@ -58,15 +58,6 @@ def propose(native, module, options, facts, *, apply):
     if not detail or detail['waves'] != options.num_warps:
         return None
     return dict(detail, logical_grid=grid)
-
-
-def record(compiler, module, proof, before):
-    compiler.structural_source_ir = before
-    compiler.structural_ttir = module.str()
-    compiler.structural_proof = {
-        'schema': 'hcu-layout-cta-tiles.v2', 'partition': proof,
-        'transformed_fingerprint': identity((proof, compiler.structural_ttir)),
-    }
 
 
 def annotate(compiler, module, metadata, certificate):

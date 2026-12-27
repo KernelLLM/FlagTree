@@ -159,7 +159,7 @@ def run_request(a, executor):
     from _hcu_ttgir_model_task.budget import check_deadline, remaining
     from _hcu_ttgir_model_task.search import _write_json
     from _hcu_ttgir_model_task.recording import ProgressWriter
-    from _hcu_ttgir_model_task.model_adapter import prepared_ttgir_payloads
+    from _hcu_ttgir_model_task.model_adapter import comparison_scope, prepared_ttgir_payloads
     from _hcu_ttgir_model_task.operator_trials import SCORE_BATCH_SIZE, DOMAIN_SIZE
     from cost_model_ttgir.execution import execution_scope, fast_prediction
     from cost_model_ttgir.storage import identity
@@ -276,13 +276,14 @@ def run_request(a, executor):
         with execution_scope(a.output_mode, selection_only=True):
             result=predictor._predict(request,score_batch=score_batch)
         selected=result.get('selected_candidate')
-        if selected and len(retained) == len(ids) and len(ids) < DOMAIN_SIZE:
+        if (selected and result.get('winner_scope') == 'full_pool_model_evidence'
+                and len(retained) == len(ids) and len(ids) < DOMAIN_SIZE):
             _previous_serial_pool[ids] = retained
         if a.output_mode=='fast': result=fast_prediction(result)
         if selected is not None:
             result['selected_layout_identity']=next(c['layout_identity'] for c in request['candidates'] if c['id']==selected)
         result['compiler_operator_scope']=request.get('comparison_kind')=='complete_compiler_operator_plan'
-        result['inter_kernel_state_model']='serial_stage_sum_with_verified_bindings; no cache-state simulation'
+        result['inter_kernel_state_model'] = comparison_scope(result)
         result['compiler_scoring_adapter']={'version':'ttgir-batches.v1','workers':a.jobs,
             'batches':batches,
             'source_selection_unchanged':True,'completed_scores':len(completed),'output_mode':a.output_mode,

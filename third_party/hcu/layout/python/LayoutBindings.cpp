@@ -51,6 +51,8 @@ void init_hcu_local_calendar(py::module &layout);
 void init_hcu_layout(py::module &m) {
   auto layout = m.def_submodule("layout");
   init_hcu_local_calendar(layout);
+  layout.def("plan_matrix_feed", &mlir::triton::gpu::planMatrixFeed);
+  layout.def("forward_private_stores", &mlir::triton::gpu::forwardPrivateStores);
   layout.def("partition_cta", [](mlir::ModuleOp module, unsigned axis, unsigned tiles,
                                   unsigned minimum, const std::vector<unsigned> &disjoint,
                                   unsigned waves, bool apply) {

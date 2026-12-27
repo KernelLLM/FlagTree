@@ -70,6 +70,13 @@ def prepared_ttgir_payloads(request, *, deadline=None):
     return result
 
 
+def comparison_scope(prediction):
+    scope = prediction.get('winner_scope')
+    if scope in ('sustained_loop_service', 'parametric_loop_service', 'incompatible_loop_service'):
+        return scope
+    return 'serial_stage_sum_with_verified_bindings; no cache-state simulation'
+
+
 def score_official(model, graph, baseline, mapping, directory, *, deadline, origin, prefix_certificate=None):
     """Score only the ordinary mapping, including repeated occurrences."""
     directory = Path(directory)
@@ -87,7 +94,8 @@ def score_official(model, graph, baseline, mapping, directory, *, deadline, orig
               ('status', 'execution_status', 'reason_code', 'reason', 'comparability_key')}
     if not valid and not result['reason']:
         result['reason'] = row.get('reason_code') or prediction.get('winner_scope') or 'Missing valid official score or domain'
-    result.update(known_unscorable=completed and row.get('status') == 'unscorable',
+    result.update(winner_scope=prediction.get('winner_scope'),
+                  known_unscorable=completed and row.get('status') == 'unscorable',
                   reference_available=valid, score=score if valid else None, plan_id=baseline,
                   disposition=prediction.get('candidate_dispositions', {}).get(baseline, {}))
     return result, request
@@ -295,7 +303,7 @@ class OperatorModelAdapter:
             self.predictor = create_predictor()
         result = self.predictor.predict(request, output_mode=self.output_mode)
         result['compiler_operator_scope'] = True
-        result['inter_kernel_state_model'] = 'serial_stage_sum_with_verified_bindings; no cache-state simulation'
+        result['inter_kernel_state_model'] = comparison_scope(result)
         return result
 
     def predict_bounded(self, request, *, deadline, progress):

@@ -772,6 +772,10 @@ class JITFunction(JITCallable, KernelInterface[T]):
         assert grid is not None
         if callable(grid):
             grid = grid(bound_args)
+        if knobs.enable_layout_tuning and knobs.layout_launches and not self.pre_run_hooks and not internal_launch.get():
+            from triton.backends.hcu.layout_search.serving import dispatch
+            if dispatch(self, kernel, grid, bound_args, kwargs, stream):
+                return kernel
         return self._launch_bound(kernel, grid, bound_args, specialization, stream)
 
     def _bind_launch(self, args, kwargs, *, warmup):

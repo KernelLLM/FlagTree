@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 import time
 from .contracts import ContractError, identity, canonical_value
-from . import cta_partition
+from . import cta_partition, loop_variants
 from .audit import PRIMARY_ROLES, capture_expectations, audit_lowered_anchors, edited_anchor_roles
 
 
@@ -52,7 +52,7 @@ def check_search_scope(text):
 def pipeline_identity():
     """Bind compiler sessions and cached artifacts to the HCU lowering settings."""
     from triton import knobs
-    return {'policy': 'layout-static.v13',
+    return {'policy': 'layout-static.v13', 'launch_specialization': 2,
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
                 'use_block_pingpong', 'use_in_thread_transpose', 'use_async_copy',
@@ -397,7 +397,7 @@ class KernelCompiler:
         recipe, separator, allocation = structural_mode.partition('@')
         if separator and (recipe not in SHARED_RECIPES or not re.fullmatch(r'op[0-9]+', allocation)):
             raise ContractError('Unknown private allocation for shared layout')
-        if recipe not in ('identity', 'inputs', 'outputs', 'all', 'chains', 'matrix-kpack', cta_partition.MODE, *POST_PREFIX_RECIPES):
+        if recipe not in ('identity', 'inputs', 'outputs', 'all', 'chains', *loop_variants.MATRIX_MODES, loop_variants.FORWARD, *POST_PREFIX_RECIPES):
             raise ContractError('Unknown candidate recipe')
         if structural_mode != 'identity' and (original_pipeline or not candidate_mode or
                                               (late_pipeline and recipe not in SHARED_RECIPES)):
@@ -444,7 +444,7 @@ class KernelCompiler:
                 # Later structural proofs start from this canonical TTIR,
                 # while the original ABI/source identity remains unchanged.
                 self.structural_source_ir = self.observable_state_ttir
-        if structural_mode not in ('identity', 'matrix-kpack', cta_partition.MODE) and not post_structure and not self.deferred_scalar_views and not self.deferred_shared_interfaces:
+        if structural_mode in ('inputs', 'outputs', 'all', 'chains'):
             module, raw = hcu.layout.pack_static_fields(module, structural_mode)
             module.context = self.context
             self.structural_proof = json.loads(raw)
@@ -519,17 +519,19 @@ class KernelCompiler:
             from .pipeline import make_layout_planning_ttgir, specialize_launch
             if self.launch_facts:
                 specialize_launch(module, self.options, self.launch_facts)
-            if structural_mode in ('identity', cta_partition.MODE):
-                apply = structural_mode == cta_partition.MODE
-                before = module.str() if apply else None
-                partition = cta_partition.propose(hcu.layout, module, self.options, self.launch_facts, apply=apply)
-                if apply:
-                    if not partition:
-                        raise ContractError('CTA tile partition could not be reproduced')
-                    cta_partition.record(self, module, partition, before)
-                elif partition:
-                    self.structural_modes += (cta_partition.MODE,)
-            self.planning = make_layout_planning_ttgir(module, initial_metadata, self.options)
+            if structural_mode == 'identity':
+                self.structural_modes += tuple(loop_variants.discover(
+                    hcu.layout, module, self.options, self.launch_facts))
+            elif structural_mode in (*loop_variants.ISOLATED, cta_partition.MODE):
+                loop_variants.transform(self, module)
+            if structural_mode in loop_variants.FEEDS:
+                # These controls have no layout pins. Let the official
+                # backend schedule the loop and finalize its encodings once.
+                module = hcu.layout.mark_lineage(module)
+                module.context = self.context
+                self.planning = self.backend.make_ttgir(module, initial_metadata, self.options)
+            else:
+                self.planning = make_layout_planning_ttgir(module, initial_metadata, self.options)
         self.planning.context = self.context
         if post_structure:
             self.structural_source_ir = self.planning.str()
@@ -826,12 +828,12 @@ class KernelCompiler:
                               else self.hcu.layout.facts(current, PRIMARY_ROLES))
 
         edited = edited_anchor_roles(self.catalog, specification)
-        if getattr(self, 'structural_mode', None) == 'matrix-kpack':
+        if getattr(self, 'structural_mode', None) in ('matrix-kpack', *loop_variants.FEEDS):
             matrix = {op['id']: set(op['semantic_roles']) & set(PRIMARY_ROLES)
                       for op in self.catalog['operations'] if op['name'] == 'tt.dot'
                       and any(port.get('matrix_geometry') for port in op['results'])}
             if not matrix:
-                raise CandidateLoweringError('Alternate instruction packing produced no matrix contract')
+                raise CandidateLoweringError('Matrix scheduling produced no matrix contract')
             edited.update(matrix)
         if not self.original_pipeline:
             # Materialization validated *all* requested tensor ports in C++
@@ -850,8 +852,9 @@ class KernelCompiler:
             (directory / 'materialized-expectations.json').write_text(json.dumps(expected, indent=2))
         times['materialize'] = times['native_materialize'] + times['materialized_facts']
         begin = time.monotonic()
-        if not self.original_pipeline and not getattr(self, 'late_pipeline', False) and \
-                getattr(self, 'source_stage', 'ttir') == 'ttir':
+        if (not self.original_pipeline and not getattr(self, 'late_pipeline', False)
+                and getattr(self, 'structural_mode', None) not in loop_variants.FEEDS
+                and getattr(self, 'source_stage', 'ttir') == 'ttir'):
             try:
                 from .pipeline import make_layout_suffix
                 module = make_layout_suffix(module, metadata, self.options)
@@ -921,6 +924,10 @@ class KernelCompiler:
                 certificate['launch_facts'] = self.launch_facts
             if self.structural_mode == cta_partition.MODE:
                 cta_partition.annotate(self, module, metadata, certificate)
+            elif self.structural_mode == loop_variants.FORWARD:
+                certificate['private_store_spans'] = self.structural_proof['private_store_spans']
+            elif self.structural_mode in loop_variants.FEEDS:
+                certificate['matrix_feed'] = self.structural_mode
             certificate['pipeline'] = pipeline_identity()
             if not certificate['decisions'] and not certificate.get('shared_allocations'):
                 raise CandidateLoweringError('No execution anchor survived the complete layout plan')

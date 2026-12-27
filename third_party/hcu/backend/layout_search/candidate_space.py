@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from functools import cached_property
 from .contracts import ContractError, identity
-from . import cta_partition
+from .loop_variants import MATRIX_MODES
 from .budget import check_deadline
 from .physical_layout import ordered_physical_key
 from .configurations import configuration_key
@@ -2512,7 +2512,7 @@ class LocalCandidateSpace(CandidateSpace):
         mode = self.catalog.get('structural_mode', 'identity')
         if mode.startswith('shared-'):
             baseline_rule = Rule.SHARED
-        elif mode in ('matrix-kpack', cta_partition.MODE):
+        elif mode in MATRIX_MODES:
             baseline_rule = Rule.MATRIX
         elif mode in ('scalar-views', 'use-ownership'):
             baseline_rule = Rule.HANDOFF

@@ -92,6 +92,9 @@ class SerialCompositionTests(unittest.TestCase):
                 self.assertIsNone(self.trial())
                 row.clear()
                 row.update(original)
+        row['stage_replay'][0]['loop_rate'] = {'fixed_ticks': 3, 'iteration_ticks': 5}
+        self.assertIsNone(self.trial())
+        del row['stage_replay'][0]['loop_rate']
         self.prediction['winner_scope'] = 'judged_subset'
         self.assertIsNone(self.trial())
 

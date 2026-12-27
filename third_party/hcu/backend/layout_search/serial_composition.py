@@ -32,6 +32,7 @@ def propose(graph, plans, prediction, domain, *, pool_size):
         stages = score.get('stage_replay') or ()
         if (score.get('status') != 'scored' or score.get('execution_status') != 'completed'
                 or score.get('comparability_key') != domain or len(stages) != len(order)
+                or any(stage and 'loop_rate' in stage for stage in stages)
                 or score.get('inter_stage_cache', {}).get('priced_cache_credit')):
             return None
         values = [(stage or {}).get('point_ticks') for stage in stages]

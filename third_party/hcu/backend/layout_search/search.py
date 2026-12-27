@@ -106,6 +106,8 @@ class OperatorSearch:
                     options.update(native_pool=native_pool, worker_count=self.lowering_jobs)
                     if report.get('origin') == 'compiler_region':
                         options['bind_launch'] = True
+                        if report.get('baseline_preflight', {}).get('winner_scope') == 'sustained_loop_service':
+                            options['preserve_iteration'] = True
                 collection = self.collection_factory(graph, sources, directory, self.limits,
                                                      deadline=work_deadline, **options)
                 close = getattr(collection, 'close', None)

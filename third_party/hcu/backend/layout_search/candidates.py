@@ -17,7 +17,7 @@ from .contracts import ContractError, KernelPlan, OperatorPlan, Topology
 from .compiler import SHARED_RECIPES, file_sha256, _file_identity
 from .sources import KernelSource
 from .launch_facts import common_launch_facts
-from . import cta_partition
+from . import cta_partition, loop_variants
 from .heuristic_space import candidate_space_from_catalog
 from .propagation import LayoutClosure, InferenceMemo
 from .domains import _typed_plan
@@ -63,6 +63,8 @@ def _compact_field_launch(analysis, wave, original, wave_size):
 
 
 def _snapshot_rules(active, late_pipeline, structural_mode):
+    if structural_mode in loop_variants.ISOLATED:
+        return ()
     if structural_mode in ('inputs', 'outputs', 'all'):
         compatible = {'record', 'handoff'}
     elif structural_mode == cta_partition.MODE:
@@ -273,7 +275,7 @@ class CandidateVariant:
 
 class CandidateCollection:
     def __init__(self, graph, sources, directory, limits=None, *, deadline=None, workspace=None, native_pool=None,
-                 worker_count=2, bind_launch=False):
+                 worker_count=2, bind_launch=False, preserve_iteration=False):
         self.limits = limits or CandidateLimits()
         self.deadline = time.monotonic() + self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(self.deadline)
@@ -295,6 +297,11 @@ class CandidateCollection:
             if sources[call.id].options.get('arch', 'gfx936') != 'gfx936':
                 raise ContractError('Candidate generation supports gfx936 only')
         self.launch_facts = common_launch_facts(graph, sources) if bind_launch else {}
+        if preserve_iteration:
+            # A rate compares the same contraction per CTA. Changing the
+            # grid or either tile axis changes the unit of work itself.
+            for facts in self.launch_facts.values():
+                facts['preserve_iteration'] = True
         from .reduction_order import forwarded_arguments, storage_aliases
         self.storage_aliases = storage_aliases(graph, sources) if bind_launch else None
         self.forwarded = forwarded_arguments(graph, sources) if bind_launch else {}
@@ -395,14 +402,17 @@ class CandidateCollection:
                         catalog = result['catalog']; raw = result['closure']
                         if not late_pipeline and structural_mode == 'identity' and not controls_only:
                             modes = tuple(result.get('structural_modes', ()))
-                            if len(set(modes)) != len(modes) or any(mode not in ('inputs', 'outputs', 'all', 'chains', 'use-ownership', 'scalar-views', cta_partition.MODE) for mode in modes):
+                            if len(set(modes)) != len(modes) or any(mode not in ('inputs', 'outputs', 'all', 'chains', 'use-ownership', 'scalar-views', cta_partition.MODE, *loop_variants.ISOLATED) for mode in modes):
                                 raise ContractError('Malformed native structural-mode proposals')
-                            if cta_partition.MODE in modes and 'matrix' in rules:
-                                stages.append((False, cta_partition.MODE))
+                            if 'matrix' in rules:
+                                for mode in modes:
+                                    if mode == cta_partition.MODE or (
+                                            mode in loop_variants.FEEDS and max(wave, original) <= 2 * min(wave, original)):
+                                        stages.append((False, mode))
                             compact = _compact_field_launch(result.get('structural_analysis'), wave, original,
                                                             catalog.get('wave_size'))
                             stages.extend((False, mode) for mode in modes
-                                if mode != cta_partition.MODE
+                                if mode not in loop_variants.MATRIX_MODES
                                 and ('handoff' if mode in {'use-ownership', 'scalar-views'} else 'record') in rules
                                 and (wave == original or mode in ('chains', 'scalar-views', 'use-ownership')
                                      or (mode == 'all' and compact)))

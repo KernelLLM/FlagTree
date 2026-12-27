@@ -22,6 +22,7 @@ class LaunchRanges {
   DenseMap<Value, Value> offsets;
   SmallVector<std::pair<arith::CmpIOp, bool>> masks;
   SmallVector<Operation *> quotients;
+  SmallVector<std::pair<Value, APInt>> folded;
 
   std::optional<APInt> literal(Value v) const {
     auto it = facts.find(v);
@@ -213,8 +214,12 @@ class LaunchRanges {
       if (op->getName().getDialectNamespace() == "arith")
         if (auto infer = dyn_cast<InferIntRangeInterface>(op))
           infer.inferResultRanges(inputs, [&](Value v, const ConstantIntRanges &r) {
-            if (v == out && r.umin().getBitWidth())
-              facts.try_emplace(v, r);
+            if (v != out || !r.umin().getBitWidth())
+              return;
+            facts.try_emplace(v, r);
+            if (!isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(op))
+              if (auto number = r.getConstantValue())
+                folded.emplace_back(v, *number);
           });
     });
   }
@@ -257,6 +262,14 @@ public:
         constant = SplatElementsAttr::get(shape, constant);
       b.replaceOpWithNewOp<arith::ConstantOp>(cmp, constant);
     }
+    for (auto &[value, number] : llvm::reverse(folded)) {
+      auto type = value.getType();
+      TypedAttr literal = b.getIntegerAttr(getElementTypeOrSelf(type), number);
+      if (auto tile = dyn_cast<RankedTensorType>(type))
+        literal = SplatElementsAttr::get(tile, literal);
+      b.setInsertionPoint(value.getDefiningOp());
+      b.replaceOpWithNewOp<arith::ConstantOp>(value.getDefiningOp(), literal);
+    }
     // Narrow the simplified addresses. Rebuilding the old expression first
     // would reintroduce a folded modulo and its spurious PID period.
     SmallVector<tt::AddPtrOp> wide;
@@ -266,7 +279,8 @@ public:
     });
     if (wide.empty())
       return;
-    if (!masks.empty() || !quotients.empty()) {
+    if (!masks.empty() || !quotients.empty() || !folded.empty()) {
+      folded.clear();
       facts.clear();
       masks.clear();
       quotients.clear();

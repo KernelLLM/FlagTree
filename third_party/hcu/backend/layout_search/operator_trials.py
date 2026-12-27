@@ -6,6 +6,7 @@ import hashlib
 import json
 
 from .contracts import ContractError
+from .loop_variants import MATRIX_MODES
 from .trial_frontier import Edit, GOALS, OBJECTIVES
 
 SCORE_BATCH_SIZE = 800
@@ -149,6 +150,10 @@ class SearchDomain:
 
         def compress(row):
             edit = row.edit
+            # A different buffer rotation or strip length changes the schedule
+            # even when all visible operand encodings are identical.
+            if edit.baseline and edit.mode in MATRIX_MODES:
+                return False
             if not (edit.geometry.memory or edit.geometry.matrices or edit.geometry.reductions):
                 return False
             if not row.peers and edit.packet_local:

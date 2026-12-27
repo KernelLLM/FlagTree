@@ -5,6 +5,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "HCULayout/LayoutPlanning.h"
@@ -230,6 +231,54 @@ llvm::Error checkHcuLayoutCapabilities(ModuleOp module) {
 }
 
 
+// A divergent store can let the backend sink an MMAC past the EXEC
+// update. Register-only conversions do not force a cross-lane exchange.
+// Inspect the scheduled IR, including zero-trip and loop-carried paths.
+static bool mayPredicateMatrix(StoreOp store) {
+  auto mask = store.getMask();
+  if (!mask || mask.getDefiningOp<SplatOp>())
+    return false;
+  if (auto literal = mask.getDefiningOp<arith::ConstantOp>())
+    if (isa<SplatElementsAttr>(literal.getValue()))
+      return false;
+
+  DenseSet<Value> seen;
+  SmallVector<Value> work{store.getValue()};
+  auto visitCarry = [&](scf::ForOp loop, unsigned field) {
+    work.push_back(loop.getInitArgs()[field]);
+    work.push_back(loop.getBody()->getTerminator()->getOperand(field));
+  };
+  while (!work.empty()) {
+    Value value = work.pop_back_val();
+    auto ty = dyn_cast<RankedTensorType>(value.getType());
+    if (!ty || !seen.insert(value).second)
+      continue;
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      if (auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()))
+        if (arg.getArgNumber())
+          visitCarry(loop, arg.getArgNumber() - 1);
+      continue;
+    }
+    Operation *def = value.getDefiningOp();
+    unsigned field = cast<OpResult>(value).getResultNumber();
+    if (isa<DotOp, DotScaledOp>(def) && isa_and_nonnull<AMDMfmaEncodingAttr>(ty.getEncoding()))
+      return true;
+    if (auto loop = dyn_cast<scf::ForOp>(def)) {
+      visitCarry(loop, field);
+    } else if (auto branch = dyn_cast<scf::IfOp>(def)) {
+      work.push_back(branch.thenYield()->getOperand(field));
+      work.push_back(branch.elseYield()->getOperand(field));
+    } else if (auto cvt = dyn_cast<ConvertLayoutOp>(def)) {
+      if (cvtReordersRegisters(cvt.getSrc().getType(), ty))
+        work.push_back(cvt.getSrc());
+    } else if (def->hasTrait<OpTrait::Elementwise>() ||
+               isa<FpToFpOp, BitcastOp, ReshapeOp, TransOp, ExpandDimsOp>(def)) {
+      llvm::append_range(work, def->getOperands());
+    }
+  }
+  return false;
+}
+
 llvm::Error finishHcuLayoutCandidate(ModuleOp module) {
   auto reject = [](const char *message) {
     return llvm::createStringError(llvm::inconvertibleErrorCode(), "%s", message);
@@ -243,9 +292,15 @@ llvm::Error finishHcuLayoutCandidate(ModuleOp module) {
   if (!HCU::checkFrozenAsyncCopies(module))
     return reject("Unsupported direct-to-LDS transfer");
   bool waits = false;
-  module.walk([&](Operation *op) {
+  auto status = module.walk([&](Operation *op) {
     waits |= op->getName().getStringRef().contains("async_wait");
+    if (auto store = dyn_cast<StoreOp>(op))
+      if (mayPredicateMatrix(store))
+        return WalkResult::interrupt();
+    return WalkResult::advance();
   });
+  if (status.wasInterrupted())
+    return reject("Divergent write-back may predicate a wave-cooperative MMAC");
   if (waits) {
     OwningOpRef<ModuleOp> probe(cast<ModuleOp>(module->clone()));
     auto before = hcuLayoutModuleFingerprint(*probe);

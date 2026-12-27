@@ -5,7 +5,9 @@
 #include "HCULayout/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/Dominance.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
@@ -127,6 +129,35 @@ std::optional<Phase> candidate(scf::ForOp loop, unsigned threads) {
   return Phase{loop, read, unsigned(count.getZExtValue())};
 }
 
+// Run after sibling reuse. Expanding the loops earlier would destroy
+// the equivalence between induction variables used by SameRead.
+static unsigned shortStream(scf::ForOp loop) {
+  APInt bound, step;
+  if (loop->hasAttr("tt.loop_unroll_factor") || loop->hasAttr(tt::kNumStagesAttrName) ||
+      !matchPattern(loop.getLowerBound(), m_Zero()) ||
+      !matchPattern(loop.getStep(), m_ConstantInt(&step)) || !step.isOne() ||
+      !matchPattern(loop.getUpperBound(), m_ConstantInt(&bound)) ||
+      bound.ult(2) || bound.ugt(8))
+    return 0;
+  unsigned trips = bound.getZExtValue();
+  unsigned operations = 0;
+  int64_t bytes = 0;
+  for (auto &op : loop.getBody()->without_terminator()) {
+    if (++operations * trips > 128 || op.getNumRegions() ||
+        isa<tt::DotOp, tt::DotScaledOp, tt::ElementwiseInlineAsmOp>(op))
+      return 0;
+    if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      auto ty = dyn_cast<RankedTensorType>(load.getType());
+      if (load.getIsVolatile() || !ty || !ty.getElementType().isIntOrFloat())
+        return 0;
+      bytes += ty.getNumElements() * ((ty.getElementTypeBitWidth() + 7) / 8);
+    } else if (!isPure(&op)) {
+      return 0;
+    }
+  }
+  return bytes && bytes <= 16384 / trips ? trips : 0;
+}
+
 struct RepeatedReads : PassWrapper<RepeatedReads, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RepeatedReads)
   explicit RepeatedReads(unsigned waves) : threads(waves * 64) {}
@@ -167,6 +198,13 @@ struct RepeatedReads : PassWrapper<RepeatedReads, OperationPass<ModuleOp>> {
         }
       }
       flush();
+      SmallVector<std::pair<scf::ForOp, unsigned>> streams;
+      fn.walk([&](scf::ForOp loop) {
+        if (unsigned trips = shortStream(loop))
+          streams.emplace_back(loop, trips);
+      });
+      for (auto [loop, trips] : streams)
+        changed |= succeeded(loopUnrollByFactor(loop, trips));
     }
     if (changed) {
       DominanceInfo dom(getOperation());

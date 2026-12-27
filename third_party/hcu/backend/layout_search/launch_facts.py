@@ -47,6 +47,10 @@ def common_launch_facts(graph, sources):
 
 def check_launch_facts(artifact, call, controls):
     facts = artifact.certificate.get('launch_facts')
+    if artifact.certificate.get('private_store_spans'):
+        ports = {a.index for a in call.arguments if a.tensor is not None}
+        if not all(index in ports for index, _ in private_spans(artifact)):
+            raise ContractError('Forwarding requires tensor-backed destinations')
     if facts is None:
         return
     observed = _integers(call, controls)
@@ -54,6 +58,39 @@ def check_launch_facts(artifact, call, controls):
             or any(bound and bound != value for bound, value in zip(facts['grid'], call.grid))
             or any(observed.get(index) != value for index, value in facts['integers'])):
         raise ContractError('Candidate specialization does not cover the captured launch')
+
+
+def private_spans(artifact):
+    cert = artifact.certificate
+    spans = cert.get('private_store_spans')
+    if spans is None:
+        return ()
+    grid = cert.get('launch_facts', {}).get('grid', ())
+    if (cert.get('layout_partition') or len(grid) != 3 or not grid[0] or grid[1:] != [1, 1]
+            or not spans or any(type(i) is not int or i < 0 or type(n) is not int or n <= 0
+                                for i, n in spans)
+            or len({i for i, _ in spans}) != len(spans)):
+        raise ContractError('Invalid forwarding footprint for this launch')
+    return tuple(spans)
+
+
+def check_private_storage(spans, args):
+    """Validate byte intervals on live views, including direct and graph launches."""
+    intervals = []
+    for index, length in spans:
+        try:
+            tensor = args[index]
+            storage = tensor.untyped_storage()
+            start = tensor.data_ptr()
+            end = start + length
+        except (AttributeError, IndexError, TypeError) as error:
+            raise ContractError('Forwarding requires a storage-backed argument') from error
+        if not start or start < storage.data_ptr() or end > storage.data_ptr() + storage.nbytes():
+            raise ContractError('Forwarded strip exceeds its allocation')
+        intervals.append((start, end))
+    intervals.sort()
+    if any(end > start for (_, end), (start, _) in zip(intervals, intervals[1:])):
+        raise ContractError('Forwarded strips overlap')
 
 
 def native_grid(facts, grid):

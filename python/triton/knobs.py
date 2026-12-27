@@ -635,6 +635,7 @@ class amd_knobs(base_knobs):
 enable_layout_tuning = os.environ.get(
     "TRITON_HCU_ENABLE_LAYOUT_TUNING", os.environ.get("TRITON_HCU_LAYOUT_SEARCH", "0")
 ) == "1"
+layout_launches = os.environ.get("TRITON_HCU_LAYOUT_LAUNCHES") if enable_layout_tuning else None
 
 
 class hcu_knobs(base_knobs):

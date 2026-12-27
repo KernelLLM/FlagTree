@@ -55,7 +55,8 @@ def specialize_launch(mod, options, launch_facts):
         hcu.layout.add_reduction_payload(pm)
         passes.common.add_canonicalizer(pm)
         hcu.layout.add_repeated_reads(pm, options.num_warps)
-        hcu.layout.add_active_tile(pm, options.matrix_instr_nonkdim)
+        if not launch_facts.get('preserve_iteration'):
+            hcu.layout.add_active_tile(pm, options.matrix_instr_nonkdim)
         pm.run(mod, 'hcu_layout_specialize_launch')
 
 

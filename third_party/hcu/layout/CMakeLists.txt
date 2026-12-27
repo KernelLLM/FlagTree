@@ -8,6 +8,8 @@ add_triton_library(TritonHCULayout
   lib/LayoutActiveTile.cpp
   lib/LayoutCtaPartition.cpp
   lib/LayoutRepeatedReads.cpp
+  lib/LayoutMatrixFeeds.cpp
+  lib/LayoutPrivateStores.cpp
   lib/LayoutReductionPayload.cpp
 
   DEPENDS

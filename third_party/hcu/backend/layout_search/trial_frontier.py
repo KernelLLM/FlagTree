@@ -8,6 +8,7 @@ from functools import cached_property
 from math import prod
 
 from .layout_encodings import parse_mfma
+from .loop_variants import MATRIX_MODES
 from .trial_geometry import Binding, Geometry
 
 OBJECTIVES = ('transactions', 'parallelism', 'exchange', 'registers')
@@ -85,7 +86,7 @@ def _hardware_costs(g, waves, wave_size):
 def _goal(geometry, mode, rule):
     if mode.startswith('shared-'):
         return 'shared'
-    if mode == 'matrix-kpack' or any(b.changed for b in geometry.matrices):
+    if mode in MATRIX_MODES or any(b.changed for b in geometry.matrices):
         return 'matrix'
     if mode in ('inputs', 'outputs', 'all', 'chains'):
         return 'record'

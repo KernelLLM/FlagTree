@@ -42,7 +42,11 @@ def select_prediction(plan_ids, prediction, *, baseline=None):
     if not isinstance(row,dict) or row.get('status')!='scored' or row.get('execution_status', 'completed') != 'completed' or not isinstance(value,(int,float)) or isinstance(value,bool) or not math.isfinite(value) or value < 0:
         raise ContractError('Selected candidate has no finite TTGIR score')
     traffic = prediction.get('opaque_traffic_comparison') or {}
+    scope = prediction.get('winner_scope', 'full_pool_model_evidence')
+    evidence = 'judged subset' if unknown else 'full-pool model evidence'
+    if scope in ('sustained_loop_service', 'parametric_loop_service'):
+        evidence = scope.replace('_', ' ')
     return Choice(selected,'selected',
-        'TTGIR execution representative; '+('judged subset' if unknown else 'full-pool model evidence')+
+        'TTGIR execution representative; '+evidence+
         ('; minimax backing regret' if traffic.get('policy') == 'minimax_regret' else '')+
         ('; tied best set' if len(best)>1 else ''),tuple(sorted(unknown)))
