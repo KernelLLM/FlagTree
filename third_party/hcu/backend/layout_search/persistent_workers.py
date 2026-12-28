@@ -17,6 +17,7 @@ import sys
 import threading
 import traceback
 from .budget import check_deadline, remaining
+from .parallelism import MAX_NATIVE_JOBS
 
 
 class WorkerFailure(RuntimeError):
@@ -128,10 +129,23 @@ def _close_slots(slots):
         except Exception:pass
 
 
+def prewarm(lifetime, directory, size, deadline):
+    if os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') != 'persistent':
+        return None
+    pool = lifetime.enter_context(NativeWorkerPool(directory, size=size, preload=True))
+    try:
+        pool.start(deadline)
+    except OSError:
+        # The search may retry with its smaller ordinary pool.
+        pool.close()
+        return None
+    return pool
+
+
 class NativeWorkerPool:
     def __init__(self, directory, *, size=2, command=None, environment=None, max_requests=256, preload=False):
-        if type(size) is not int or size not in (1, 2):
-            raise ValueError('Native worker count must be one or two')
+        if type(size) is not int or not 1 <= size <= MAX_NATIVE_JOBS:
+            raise ValueError(f'Native worker count must be between 1 and {MAX_NATIVE_JOBS}')
         command = command or [sys.executable, '-B', '-m', 'triton.backends.hcu.layout_search.candidate_worker']
         if preload:
             command = [*command, '--preload']

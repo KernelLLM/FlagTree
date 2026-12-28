@@ -1,5 +1,6 @@
 """Synchronous first-call HCU operator preparation and atomic deployment."""
 import ast
+from contextlib import ExitStack
 from dataclasses import replace
 import fcntl
 from functools import lru_cache
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import tempfile
 import textwrap
+import time
 from types import ModuleType
 
 from triton import knobs
@@ -18,10 +20,10 @@ from triton.runtime.driver import driver
 from triton.runtime.jit import JITFunction
 
 from .automatic_fixture import AutomaticFixture
-from .candidates import CANDIDATE_POLICY
+from .candidates import CANDIDATE_POLICY, CandidateLimits
 from .contracts import ContractError, identity
 from .frontend import TensorRegistry
-from .operator import check_source_guards, prepare_operator
+from .operator import check_source_guards, prepare_operator, start_search_workers
 from .outcome import dispatch_mode
 from .prepared_cache import deployment_identity, load_prepared_operator_isolated, save_prepared_operator
 from .recording import write_record
@@ -104,13 +106,17 @@ def _operator_source(function):
     return source, dependencies
 
 
-def _input_key(function, arguments):
+def _input_fields(function, arguments):
     source, dependencies = _operator_source(function)
     registry = TensorRegistry()
     specs = registry.convert(arguments)
     sizes = [v.untyped_storage().nbytes() for v in registry.objects]
+    return source, dependencies, specs, sizes
+
+
+def _input_key(function, fields):
     return identity((CANDIDATE_POLICY, deployment_identity(), driver.active.get_current_device(),
-                     function.__module__, function.__qualname__, source, dependencies, specs, sizes))
+                     function.__module__, function.__qualname__, *fields))
 
 
 def _publish(prepared, temporary, destination, report):
@@ -125,6 +131,9 @@ def _publish(prepared, temporary, destination, report):
         'admission': pool.get('structure_admission', {}),
         'variants': pool.get('local_variants'),
         'mappings': len(pool.get('plans', ())),
+        'worker_limits': {'verification': report.get('verification_jobs'),
+                          'scoring': report.get('scoring_jobs'),
+                          'winner_codegen': report.get('lowering_jobs')},
         'joint_trials': pool.get('search_domain', {}).get('joint_trials', {}),
         'scored': lowering.get('model_candidate_count'),
         'batches': report.get('scoring_batches', ()),
@@ -176,7 +185,7 @@ def _publish(prepared, temporary, destination, report):
     prepared.extraction = replace(prepared.extraction, sources=sources, exports=exports)
 
 
-def _prepare(function, arguments, root, key):
+def _prepare(function, arguments, root, key, workers):
     destination = root / key
     if (destination / 'prepared.json').is_file():
         try:
@@ -193,7 +202,9 @@ def _prepare(function, arguments, root, key):
     with tempfile.TemporaryDirectory(prefix='prepare-', dir=root) as work:
         temporary = Path(work)
         report = {}
-        prepared = prepare_operator(function, arguments, temporary / 'search-run', report=report)
+        model, pool = workers
+        prepared = prepare_operator(function, arguments, temporary / 'search-run', report=report,
+                                    model=model, native_pool=pool)
         if prepared.extraction is None:
             _LOG.info("HCU layout official fallback %s", prepared.bundle.choice.reason)
             return prepared
@@ -220,19 +231,27 @@ def _memory_hit(cache, key):
     return prepared
 
 
-def call_operator(function, args, kwargs, cache):
-    target = driver.active.get_current_target()
-    if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
-        raise LayoutTuneError("HCU layout tuning requires gfx936 and Wave64")
-    bound = inspect.signature(function).bind(*args, **kwargs)
-    bound.apply_defaults()
-    arguments = dict(bound.arguments)
-    key = _input_key(function, arguments)
+def _resolve(function, arguments, cache, resources):
+    fields = _input_fields(function, arguments)
+    workers = None, None
+    if not cache:
+        # Only the creator of a new cache root knows that no disk hit is
+        # possible before computing the full compiler and model fingerprint.
+        # Other callers use the ordinary per-key lock and reload path.
+        root = Path(knobs.cache.dir) / 'hcu-layout-v13'
+        try:
+            root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            logs = resources.enter_context(tempfile.TemporaryDirectory(prefix='startup-', dir=root))
+            workers = start_search_workers(resources, Path(logs), time.monotonic() + CandidateLimits().wall_time_seconds)
+    key = _input_key(function, fields)
     # A loaded deployment owns its handles. The interprocess lock protects
     # preparation and disk publication, never a launch on the caller's stream.
     prepared = _memory_hit(cache, key)
     if prepared is not None:
-        return prepared(*args, **kwargs)
+        return prepared
     root = Path(knobs.cache.dir) / 'hcu-layout-v13'
     root.mkdir(parents=True, exist_ok=True)
     with (root / (key + '.lock')).open('a+b') as lock:
@@ -240,10 +259,21 @@ def call_operator(function, args, kwargs, cache):
         prepared = _memory_hit(cache, key)
         if prepared is None:
             cache.pop(key, None)
-            prepared = _prepare(function, arguments, root, key)
+            prepared = _prepare(function, arguments, root, key, workers)
             if prepared.extraction is not None:
                 cache[key] = prepared
                 if len(cache) > 32:
                     cache.popitem(last=False)
+    return prepared
+
+
+def call_operator(function, args, kwargs, cache):
+    target = driver.active.get_current_target()
+    if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
+        raise LayoutTuneError("HCU layout tuning requires gfx936 and Wave64")
+    bound = inspect.signature(function).bind(*args, **kwargs)
+    bound.apply_defaults()
+    with ExitStack() as resources:
+        prepared = _resolve(function, dict(bound.arguments), cache, resources)
     # No fallback or retry is legal after entering the real function.
     return prepared(*args, **kwargs)

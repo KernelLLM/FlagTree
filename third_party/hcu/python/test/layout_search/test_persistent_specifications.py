@@ -12,6 +12,24 @@ from test_candidate_collection import fixture
 
 
 class PersistentSpecificationTests(unittest.TestCase):
+    def test_seed_keeps_assignment_edits_private_and_tracks_changed_bases(self):
+        catalog, _, _ = fixture(3)
+        graph = p.GraphIndex(catalog)
+        canonical = graph.canonical_specification
+        first = graph.seed_assignments(canonical)
+        second = graph.seed_assignments(canonical)
+        original = first.pop('op0')
+        self.assertIs(second['op0'], original)
+        canonical['operations'][0]['operands'][0] = '#changed'
+        fresh = graph.seed_assignments(canonical)
+        self.assertEqual(fresh['op0']['operands'], ['#changed'])
+        self.assertEqual(original['operands'], ['#base'])
+        alternate = p.clone_specification(canonical)
+        alternate['operations'][0]['extra'] = {'items': [1]}
+        foreign = graph.seed_assignments(alternate)
+        foreign['op0']['extra']['items'].append(2)
+        self.assertEqual(alternate['operations'][0]['extra']['items'], [1])
+
     def test_shared_and_legacy_results_have_identical_complete_contracts(self):
         catalog, memo, _ = fixture(4)
         graph = p.GraphIndex(catalog)

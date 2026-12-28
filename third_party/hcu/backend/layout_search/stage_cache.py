@@ -23,9 +23,10 @@ def sha(data): return hashlib.sha256(data).hexdigest()
 
 
 def token(path):
-    path = Path(path)
-    if path.is_symlink(): raise ContractError('Symlink compiler evidence is not accepted: ' + str(path))
-    st = path.stat()
+    # One non-following stat supplies both the type and the generation.
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise ContractError('Symlink compiler evidence is not accepted: ' + str(path))
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 

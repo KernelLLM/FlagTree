@@ -149,8 +149,10 @@ class PersistentPoolTests(unittest.TestCase):
             self.assertEqual(path.read_text(),'native-buffered-without-newline')
 
     def test_invalid_concurrency(self):
-        for value in (0,3,True):
+        for value in (0, workers.MAX_NATIVE_JOBS + 1, True):
             with self.assertRaises(ValueError):workers.NativeWorkerPool('/unused',size=value)
+        with workers.NativeWorkerPool('/unused', size=workers.MAX_NATIVE_JOBS) as pool:
+            self.assertEqual(len(pool.slots), workers.MAX_NATIVE_JOBS)
 
 
 class StrongStageCacheTests(unittest.TestCase):

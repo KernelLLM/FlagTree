@@ -311,12 +311,17 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root',type=Path,required=True)
     for key in ('request','output','progress'):parser.add_argument('--'+key,type=Path)
-    parser.add_argument('--jobs',type=int,choices=range(1,9),default=8)
+    # The entry point is a script. Resolve capacity through the same package
+    # loader as the predictor instead of importing the compiler front end.
+    parser.add_argument('--jobs',type=int,default=8)
     parser.add_argument('--output-mode',choices=('fast','evidence'),default='evidence')
     parser.add_argument('--deadline',type=float)
     parser.add_argument('--server-fd',type=int)
     parser.add_argument('--request-digest')
     a=parser.parse_args();load_package(a.root)
+    from _hcu_ttgir_model_task.parallelism import MAX_SCORING_JOBS
+    if not 1 <= a.jobs <= MAX_SCORING_JOBS:
+        parser.error(f'--jobs must be between 1 and {MAX_SCORING_JOBS}')
     initialize_scorer(a.root)
     import threading
     fork_safe='fork' in multiprocessing.get_all_start_methods() and threading.active_count()==1

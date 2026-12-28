@@ -2,6 +2,8 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,6 +13,40 @@ import triton.language as tl
 from triton.backends.hcu.layout_search import automatic
 from triton.backends.hcu.layout_search.automatic_fixture import private_inputs
 from triton.backends.hcu.layout_search.benchmark_state import NumericalError, StorageSnapshot
+
+
+def test_cold_start_has_one_owner_and_cleans_up_after_a_key_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv('TRITON_CACHE_DIR', str(tmp_path))
+    starts = []
+    closed = []
+
+    def preload(stack, logs, deadline):
+        assert logs.is_dir()
+        starts.append(logs)
+        stack.callback(closed.append, logs)
+        return 'model', 'native'
+
+    monkeypatch.setattr(automatic, 'start_search_workers', preload)
+    monkeypatch.setattr(automatic, '_input_fields', lambda *_: ())
+    def fail(*args):
+        assert starts
+        raise RuntimeError('fingerprint failure')
+    monkeypatch.setattr(automatic, '_input_key', fail)
+    with pytest.raises(RuntimeError, match='fingerprint failure'), ExitStack() as stack:
+        automatic._resolve(None, {}, {}, stack)
+    assert len(starts) == 1 and closed == starts and not starts[0].exists()
+
+    # A pre-existing root can contain a valid on-disk deployment. Lookup
+    # must not start a second pool before it checks the actual key.
+    monkeypatch.setattr(automatic, '_input_key', lambda *_: 'key')
+    seen = []
+    def prepare(fn, args, root, key, workers):
+        seen.append(workers)
+        return SimpleNamespace(extraction=None)
+    monkeypatch.setattr(automatic, '_prepare', prepare)
+    with ExitStack() as stack:
+        automatic._resolve(None, {}, {}, stack)
+    assert seen == [(None, None)] and len(starts) == 1
 
 
 def test_private_storage_preserves_repeated_tensors_and_partial_views():

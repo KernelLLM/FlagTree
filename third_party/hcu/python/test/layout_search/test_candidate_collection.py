@@ -375,6 +375,41 @@ class CandidateCollectionTests(unittest.TestCase):
                     self.assertEqual(calls, [4])
                     self.assertEqual(len(list(collection.iter_kernel_plans())), 1)
 
+    def test_source_identity_is_bound_throughout_verification(self):
+        with tempfile.TemporaryDirectory() as root, self.make(root) as pool:
+            source = pool.sources['call0']
+            stream = pool.iter_kernel_plans()
+            next(stream)
+            source.options['num_stages'] = 7
+            with self.assertRaisesRegex(c.ContractError, 'changed during candidate verification'):
+                list(stream)
+            self.assertNotIn(pool._source_key(source), pool.exhausted)
+
+    def test_matrix_trials_use_physical_order_before_acceptance(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root, self.make(root) as pool:
+            plan = next(iter(pool.iter_kernel_plans()))
+            original = pool.variants[plan.id]
+            context = SimpleNamespace(structural_mode='identity', normalization_supported=True)
+            space = SimpleNamespace(late_pipeline=True)
+            pending = {}
+            for revision in ('build-one', 'build-two'):
+                variant = replace(original, plan=replace(plan, compilation_identity=revision))
+                key = variant.plan.id
+                pending[key] = variant
+                edit = a.describe(variant)
+                pool.trial_policy.edits[key] = replace(edit, geometry=replace(edit.geometry, matrices=(object(),)))
+            self.assertEqual(len(pending), 2)
+            observed = []
+            def capture(keys, check):
+                observed.extend(pool.trial_policy.edits[k].order for k in keys)
+                return ()
+            with patch.object(pool.trial_policy, 'local_trials', side_effect=capture):
+                self.assertEqual(list(pool._verification_trials(pending, space, context, None)), [])
+            order = a.assignment_order(a.pack_candidate_record(plan, original.specification))
+            self.assertTrue(order)
+            self.assertEqual(observed, [order, order])
+            self.assertTrue(set(pending).isdisjoint(pool.variants))
 
     def test_repeated_sources_have_both_single_and_coordinated_assignments(self):
         with tempfile.TemporaryDirectory() as root:

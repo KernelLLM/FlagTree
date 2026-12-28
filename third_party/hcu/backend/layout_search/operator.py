@@ -1,6 +1,6 @@
 """Explicit source-based HCU operator preparation and selected-only JIT replay."""
 from __future__ import annotations
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
 import inspect
 from pathlib import Path
@@ -315,7 +315,20 @@ class PreparedOperator:
             active_layout_region.reset(token)
 
 
-def prepare_operator(function, arguments, directory, *, limits=None, model=None, report=None):
+def start_search_workers(resources, directory, deadline):
+    """Preload CPU services. Only the search may issue requests after capture."""
+    from .model_adapter import OperatorModelAdapter
+    from .parallelism import scoring_jobs, verification_jobs
+    from .persistent_workers import prewarm
+    from .resources import model_runtime_options
+
+    model = OperatorModelAdapter(model_jobs=scoring_jobs(), **model_runtime_options())
+    model.preload(deadline)
+    pool = prewarm(resources, directory, verification_jobs(), deadline)
+    return model, pool
+
+
+def prepare_operator(function, arguments, directory, *, limits=None, model=None, report=None, native_pool=None):
     """Capture once on disposable inputs, then select and verify a deployment."""
     from .automatic_fixture import AutomaticFixture
     from .benchmark import BenchmarkConfig
@@ -330,13 +343,10 @@ def prepare_operator(function, arguments, directory, *, limits=None, model=None,
     benchmark = BenchmarkConfig(warmup_runs=5, sample_runs=100)
     # Automatic deployment consumes the report in memory and writes its summary once.
     reporting = terminal_report(directory / 'search/report.json') if report is None else nullcontext(report)
-    with reporting as report:
+    with reporting as report, ExitStack() as resources:
         fixture = AutomaticFixture(arguments)
         if model is None:
-            from .model_adapter import OperatorModelAdapter
-            from .resources import model_runtime_options
-            model = OperatorModelAdapter(**model_runtime_options())
-            model.preload(deadline)
+            model, native_pool = start_search_workers(resources, directory / 'candidate-worker-logs', deadline)
         extractor = JITHostExtractor(directory / 'frontend', deadline=deadline, fixture=fixture)
         try:
             extraction = extractor.extract(function, fixture.inputs)
@@ -353,7 +363,7 @@ def prepare_operator(function, arguments, directory, *, limits=None, model=None,
             return PreparedOperator(function, {}, None, bundle)
 
         bundle = _search_captured_operator(extraction, directory / 'search', report, limits=limits,
-                                           model=model, prefix_certificate=None, deadline=deadline)
+                                           model=model, prefix_certificate=None, deadline=deadline, native_pool=native_pool)
         return _measure(function, extractor, extraction, bundle, snapshot, fixture, benchmark, deadline, report)
 
 
@@ -397,7 +407,7 @@ def ordinary_host_bundle(path, error, report):
 
 
 def _search_captured_operator(extraction, directory, report, *, limits, model, prefix_certificate,
-                              deadline):
+                              deadline, native_pool=None):
     _require_enabled()
     directory=Path(directory)
     if getattr(extraction,'unmodeled_host_ops',()):
@@ -410,5 +420,5 @@ def _search_captured_operator(extraction, directory, report, *, limits, model, p
     else:
         bundle = OperatorSearch(limits=limits,model=model).compile(
             extraction.graph, extraction.sources, directory, report, origin='compiler_region',
-            prefix_certificate=prefix_certificate, deadline=deadline)
+            prefix_certificate=prefix_certificate, deadline=deadline, native_pool=native_pool)
     return record_selection(report, bundle)

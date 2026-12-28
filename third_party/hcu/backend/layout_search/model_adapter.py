@@ -16,6 +16,7 @@ from .resources import create_predictor
 from .launch_facts import check_launch_facts
 from . import cta_partition
 from .budget import check_deadline, remaining
+from .parallelism import MAX_SCORING_JOBS
 
 
 def prepared_ttgir_payloads(request, *, deadline=None):
@@ -106,8 +107,8 @@ class OperatorModelAdapter:
         # Optional trusted source-initializer sidecar for this exact graph, not
         # tensor data, a profile, or a promise inferred from a runtime value.
         self.input_facts = Path(input_facts).resolve() if input_facts is not None else None
-        if type(model_jobs) is not int or not 1 <= model_jobs <= 8:
-            raise ContractError('Model scoring concurrency must be between 1 and 8')
+        if type(model_jobs) is not int or not 1 <= model_jobs <= MAX_SCORING_JOBS:
+            raise ContractError(f'Model scoring concurrency must be between 1 and {MAX_SCORING_JOBS}')
         if output_mode not in ('fast','evidence'):raise ContractError('Output mode must be fast or evidence')
         self.output_mode=output_mode;self.persistent=persistent
         self.model_jobs = model_jobs

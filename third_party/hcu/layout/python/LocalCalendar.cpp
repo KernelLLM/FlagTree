@@ -1,5 +1,6 @@
 // CPU-only execution of a lowered max-plus clock program. Memory routing,
 // ingress, cache state, retirement and CTA refill remain in the model.
+#include "SingleCtaGraph.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -39,6 +40,19 @@ struct Program {
   std::vector<Shift> shifts;
   size_t stampCount = 0;
   size_t firstShift = 0;
+
+  explicit Program(hcu_layout::SingleCtaGraph &graph)
+      : links(std::move(graph.links)), slots(links.size(), -1),
+        publish(links.size(), 0) {
+    for (size_t i = 0; i < graph.incoming.size(); ++i) {
+      if (graph.incoming[i] > 1) {
+        slots[i] = joins.size();
+        joins.push_back(graph.incoming[i]);
+      }
+    }
+    for (size_t i = 0; i < graph.services.size(); ++i)
+      publish[i] = !graph.services[i].empty() || i + 1 == graph.services.size();
+  }
 
   explicit Program(py::handle spec)
       : links(spec.attr("links").cast<Rows>()),
@@ -213,6 +227,11 @@ class LocalCalendar {
         heap.push({port.free, -1, sequence++, key});
       return true;
     }
+    return reserveReady(base, cta, index, services, ready);
+  }
+
+  bool reserveReady(int base, int cta, int index,
+                    const std::vector<Edge> &services, double &ready) {
     for (const auto &service : services)
       ready = std::max(ready, ports[base + service.first].free);
     // The current event has already been popped. Only an earlier heap
@@ -226,7 +245,38 @@ class LocalCalendar {
     return true;
   }
 
+  explicit LocalCalendar(hcu_layout::SingleCtaGraph &graph)
+      : portCount(graph.portCount), ports(portCount) {
+    auto &family = families.emplace_back();
+    family.program = std::make_shared<Program>(graph);
+    family.rotations.push_back(std::make_shared<Rows>(std::move(graph.services)));
+  }
+
 public:
+  // The isolated CU replay retries *all* blocked reservations by ready
+  // time, including single-port events. Device replay below still queues
+  // single-port clients in FIFO order. A lone CTA uses the initial slot
+  // and requires neither a refill policy nor a device wire table.
+  static double replaySingle(py::tuple rows, py::tuple ids, py::sequence ports) {
+    hcu_layout::SingleCtaGraph graph(rows, ids, ports);
+    LocalCalendar calendar(graph);
+    calendar.launch(0, 0, 0, 0, 0.);
+    Resident &state = calendar.active.at(0);
+    unsigned steps = 0;
+    while (!calendar.heap.empty()) {
+      if (++steps % 1024 == 0 && PyErr_CheckSignals() < 0)
+        throw py::error_already_set();
+      auto event = calendar.heap.top();
+      calendar.heap.pop();
+      int index = event.index;
+      if (static_cast<size_t>(index) + 1 == state.ports.size())
+        return std::max(event.time, calendar.tail());
+      if (calendar.reserveReady(0, 0, index, state.ports.at(index), event.time))
+        calendar.publish(0, state, index, event.time, std::nullopt);
+    }
+    throw std::invalid_argument("Single CTA clock did not retire");
+  }
+
   LocalCalendar(py::sequence variants, py::sequence programs,
                 py::sequence requests, int units, int portCount)
       : portCount(portCount) {
@@ -344,6 +394,7 @@ public:
 
 void init_hcu_local_calendar(py::module &layout) {
   py::class_<LocalCalendar>(layout, "LocalCalendar")
+      .def_static("replay_single", &LocalCalendar::replaySingle)
       .def(py::init<py::sequence, py::sequence, py::sequence, int, int>())
       .def("launch", &LocalCalendar::launch)
       .def("wake", &LocalCalendar::wake)

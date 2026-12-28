@@ -89,6 +89,7 @@ class GraphIndex:
             for field in merged: components[field] = merged
         self.linked_fields = {field: frozenset(group) for field, group in components.items()}
         self._immutable_configurations = {}
+        self._seed_rows = None
 
     @cached_property
     def coordinates(self):
@@ -102,6 +103,8 @@ class GraphIndex:
                 for group in self.memory_groups for key in group}
 
     def immutable_configuration(self, config):
+        if isinstance(config, FrozenConfiguration):
+            return config
         key = configuration_key(config)
         if key is None:
             # Unknown extensions retain the old private-copy semantics.
@@ -110,6 +113,18 @@ class GraphIndex:
         if value is None:
             value = self._immutable_configurations[key] = FrozenConfiguration(key)
         return value
+
+    def seed_assignments(self, baseline):
+        """Copy the immutable assignment index, rebuilding only changed bases."""
+        rows = baseline['operations']
+        canonical = baseline is self.canonical_specification
+        if canonical and self._seed_rows is not None and self._seed_rows[0] == rows:
+            return self._seed_rows[1].copy()
+        frozen = [self.immutable_configuration(op) for op in rows]
+        assignments = {op['id']: op for op in frozen}
+        if canonical and all(isinstance(op, FrozenConfiguration) for op in frozen):
+            self._seed_rows = frozen, assignments.copy()
+        return assignments
 
     @cached_property
     def canonical_specification(self):
@@ -449,10 +464,10 @@ def derive_complete_plan(catalog, inference: InferenceMemo, root: tuple[str, str
         # frontier. The legacy public mutable result remains the default.
         spec = {key: dict(value) if key == 'block_arguments' else copy.deepcopy(value)
                 for key, value in baseline.items() if key != 'operations'}
-        spec['operations'] = [graph.immutable_configuration(op) for op in baseline['operations']]
+        assignments = graph.seed_assignments(baseline)
     else:
         spec = clone_specification(baseline)
-    assignments = {op['id']: op for op in spec['operations']}
+        assignments = {op['id']: op for op in spec['operations']}
     original_assignments = dict(assignments)
     # Native relations always use the immutable planning snapshot. When a
     # frontier re-enters from an existing complete plan, their defaults must
@@ -575,6 +590,6 @@ def derive_complete_plan(catalog, inference: InferenceMemo, root: tuple[str, str
             for user, _, operand in graph.uses[key]:
                 if user in assignments:
                     queue.append(((user, 'operand', operand, encoding), False))
-    spec['operations'] = [assignments[x['id']] for x in spec['operations']]
+    spec['operations'] = [assignments[x['id']] for x in baseline['operations']]
     changed = tuple(op['id'] for op in spec['operations'] if op != original_assignments[op['id']])
     return DerivedPlan(spec, changed, tuple(boundaries), root, policy)

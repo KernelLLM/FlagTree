@@ -1,6 +1,51 @@
 """Compact transport for an ordered, frozen native layout closure."""
 
+from collections import Counter
+from dataclasses import dataclass, field
+
 from .contracts import ContractError
+
+
+@dataclass(frozen=True)
+class TopologySeed:
+    """All input from the reference topology needed by one independent job."""
+    wave: int
+    matrix_tiles: int = 0
+    controls_reason: str | None = None
+    early: tuple = ()
+    late: tuple = ()
+
+    def requests(self, late_pipeline, mode):
+        if mode == 'identity' or mode.startswith('shared-'):
+            return self.late if late_pipeline else self.early
+        return ()
+
+
+@dataclass
+class TopologyResult:
+    """One topology's private discovery log, merged in proposal order."""
+    contexts: list = field(default_factory=list)
+    responses: list = field(default_factory=list)
+    diagnostics: list = field(default_factory=list)
+    stats: Counter = field(default_factory=Counter)
+    followups: tuple = ()
+    original: object = None
+    discovery_complete: bool = True
+    native_verification_complete: bool = True
+    final_layout_verification_complete: bool = True
+
+    def commit(self, report, totals, spaces):
+        report['native_discovery_responses'].extend(self.responses)
+        report['diagnostics'].extend(self.diagnostics)
+        report['discovery_complete'] &= self.discovery_complete
+        report['native_verification_complete'] &= self.native_verification_complete
+        report['final_layout_verification_complete'] &= self.final_layout_verification_complete
+        totals.update(self.stats)
+        for _, context, _ in self.contexts:
+            if context.shared is not None:
+                # Descriptor trials run later on the ordered coordinator.
+                context.shared.stats = totals
+        spaces.extend(self.contexts)
 
 
 def pack_discovery(response):

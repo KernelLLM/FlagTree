@@ -96,6 +96,7 @@ class OperatorSearch:
                  native_pool=None):
         timings = report['timings_seconds']
         begin = time.monotonic()
+        workers = len(native_pool.slots) if native_pool is not None else self.lowering_jobs
         while True:
             # Scoring and continuation must see the same verified files. Release
             # the pool only after its workers have closed, including on fallback.
@@ -103,7 +104,7 @@ class OperatorSearch:
             try:
                 options = {'workspace': workspace} if workspace.staged else {}
                 if self.collection_factory is CandidateCollection:
-                    options.update(native_pool=native_pool, worker_count=self.lowering_jobs)
+                    options.update(native_pool=native_pool, worker_count=workers)
                     if report.get('origin') == 'compiler_region':
                         options['bind_launch'] = True
                         if report.get('baseline_preflight', {}).get('winner_scope') == 'sustained_loop_service':
@@ -141,7 +142,7 @@ class OperatorSearch:
                 timings['candidate_generation'] = time.monotonic() - begin
 
     def compile(self, graph, sources, directory, report, *, prefix_certificate=None,
-                origin='explicit_aot_graph', finalize=True, deadline=None):
+                origin='explicit_aot_graph', finalize=True, deadline=None, native_pool=None):
         """Return the chosen products and accumulate evidence for the caller's report."""
         _require_enabled()
         start=time.monotonic()
@@ -192,10 +193,9 @@ class OperatorSearch:
                 from .model_inputs import resolve_input_facts
                 model.input_facts = resolve_input_facts(graph, directory, source=model.input_facts, deadline=work_deadline)
                 report['input_facts'] = {'sha256': model.input_facts.digest}
-            native_pool = None
             staged = (captured_model and self.collection_factory is CandidateCollection
                       and os.environ.get('HCU_LAYOUT_WORKER_MODE', 'persistent') == 'persistent')
-            if staged:
+            if staged and native_pool is None:
                 from .persistent_workers import NativeWorkerPool
                 native_pool = lifetime.enter_context(NativeWorkerPool(
                     directory / 'candidate-worker-logs', size=self.lowering_jobs, preload=True))
@@ -205,6 +205,7 @@ class OperatorSearch:
                     native_pool.close()
                     native_pool = None
                     diagnostics.append({'stage': 'native-startup', 'reason': str(error)})
+            report['verification_jobs'] = len(native_pool.slots) if native_pool else self.lowering_jobs
             preflight = getattr(model, 'baseline_preflight', None)
             if official_artifacts and (captured_model or callable(preflight)):
                 # A timed-out gate must leave time to compile and measure ordinary variants.
@@ -262,7 +263,8 @@ class OperatorSearch:
             lowered={};failures={};keys={};t=time.monotonic();completed=0
             phase_tasks={};completed_variants=set()
             mandatory=set(v for _,v in baseline_plan.assignments) if baseline_plan is not None else set()
-            official={sources[call.id].id:artifact for call in graph.calls
+            source_ids = {call.id: sources[call.id].id for call in graph.calls}
+            official={source_ids[call.id]:artifact for call in graph.calls
                 if (artifact:=official_artifacts.get(call.id)) is not None}
             report['isa_materialization'] = {'policy': 'ttgir-first',
                 'equivalence': 'exact-TTGIR-ABI-metadata-before-ISA',
@@ -339,7 +341,7 @@ class OperatorSearch:
                         for future in pending:future.cancel()
                         raise
             # Reuse an existing official executable. Otherwise prepare only TTGIR for AOT scoring.
-            official_paths={sources[call.id].id:sources[call.id].ttir.parent/'official' for call in graph.calls}
+            official_paths={source_ids[call.id]:sources[call.id].ttir.parent/'official' for call in graph.calls}
             for key in referenced:
                 if key in mandatory:
                     path=official_paths.get(collection.variants[key].source.id) if hasattr(collection.variants[key],'source') else None
@@ -356,10 +358,12 @@ class OperatorSearch:
                 artifact=lowered[key]
                 # An unmodified specialization can occur more than once. Use
                 # that occurrence's original JIT launcher for every such slot.
-                original=official.get(sources[call].id)
+                original=official.get(source_ids[call])
                 if captured_model and original is not None and artifact.directory==original.directory:
                     return official_artifacts[call]
                 return artifact
+            if any(sources[call].id != key for call, key in source_ids.items()):
+                raise ContractError('Kernel source changed during TTGIR acquisition')
             signatures={};aliases={};candidates={};plan_by_id={p.id:p for p in legal}
             for plan in legal:
                 check_deadline(deadline)
@@ -404,6 +408,7 @@ class OperatorSearch:
                             result=bounded(request,deadline=work_deadline,progress=folder/'progress.json')
                         adapter = result.get('compiler_scoring_adapter', {})
                         report['scoring_batches'] = adapter.get('batches', [])
+                        report['scoring_jobs'] = adapter.get('workers')
                         if adapter.get('unfinished_scores') or adapter.get('budget_exhausted'):
                             raise ContractError('Incomplete model batches')
                         return result
