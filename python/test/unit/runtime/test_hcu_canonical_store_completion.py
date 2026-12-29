@@ -18,7 +18,7 @@ def score_store(tmp_path):
     from triton.backends.hcu.layout_unified_scoring import STAGE
 
     fixture_path = (Path(__file__).resolve().parents[4] /
-                    'op_microbench/layout_wave/profiles/gfx936-20261203-full/nominal.json')
+                    'third_party/hcu/backend/layout_prices/nominal.json')
     ctx = ir.context()
     ir.load_dialects(ctx)
     HIPBackend(GPUTarget('hip', 'gfx936', 64)).load_dialects(ctx)

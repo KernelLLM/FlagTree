@@ -25,6 +25,9 @@ def launcher(clock, layout=True):
     obj = object.__new__(hcu.HIPLauncher)
     obj._layout_timing = layout
     obj.launch_cooperative_grid = False
+    obj.metadata = SimpleNamespace(debug_enabled=False)
+    obj.num_ctas = 1
+    obj.global_scratch_size, obj.global_scratch_align = 0, 1
     obj.profile_scratch_size = obj.profile_scratch_align = 0
     obj.launch = lambda *args: clock.__setitem__(0, clock[0] + 600)
     return obj
