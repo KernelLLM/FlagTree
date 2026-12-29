@@ -1,4 +1,4 @@
-"""Index late allocation endpoints once, then route completed assignments by actual changes."""
+"""Index scheduled allocation endpoints once, then route completed assignments by actual changes."""
 from collections import defaultdict, deque
 from dataclasses import replace
 from math import prod
@@ -201,7 +201,7 @@ class ActionScope:
 
 
 class SharedVariants:
-    """One derivation stream per late snapshot, separate materialization per recipe."""
+    """One derivation stream per scheduled snapshot, separate materialization per recipe."""
 
     def __init__(self, space, stats):
         self.space = space
@@ -216,7 +216,7 @@ class SharedVariants:
         self.max_tiles = max((prod(capacity) for _, _, capacity in self.matrix_tiles.values()), default=0)
         self.multistage = len(self.matrix_tiles) > 1 and len(self.index.by_root) > 1 and self.max_tiles > 1
         self.interfaces = {}
-        # Scoped to this exact late snapshot, including the source, wave and
+        # Scoped to this exact scheduled snapshot, including the source, wave and
         # discovery inputs. A different descriptor recipe needs its own trial.
         self.empty_factories = {}
 

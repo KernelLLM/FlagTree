@@ -61,10 +61,10 @@ class VerifiedContinuationTests(unittest.TestCase):
                 self.assertEqual(facts['operations'], [])
                 self.assertTrue(facts['has_location_sensitive_op'])
                 compiler = KernelCompiler.__new__(KernelCompiler)
-                compiler.original_pipeline = True
+                compiler.is_baseline = True
                 compiler.catalog = {'operations': []}
                 compiler.hcu = fixture.hcu
-                compiler.materialize = lambda _: module
+                compiler.materialize = lambda *_: module
                 prepared = compiler.prepare_selected_ir({'operations': []}, metadata={})
                 self.assertEqual(prepared['semantic_ir'], prepared['final_ir'])
                 keys.append(prepared['semantic_ir'])
@@ -97,10 +97,17 @@ class VerifiedContinuationTests(unittest.TestCase):
         from triton.backends.hcu.layout_search.candidate_records import pack_candidate_record
         from triton.backends.hcu.layout_search.verified_candidates import verify_materializations
         fixtures.BackendCapabilityTests.setUpClass()
-        module=fixtures.BackendCapabilityTests().scan()
+        module = fixtures.BackendCapabilityTests().scan()
+        # Use the same scan before TTGIR encoding so continuation exercises
+        # the real planning and scheduling passes.
+        body = module.str().split("tt.func public", 1)[1]
+        import re
+        source_text = "module {\n  tt.func public" + re.sub(r", #\w+(?=>)", "", body)
         with tempfile.TemporaryDirectory() as root:
-            root=Path(root);source=root/'source.ttgir';source.write_text(module.str())
-            compiler=KernelCompiler(source,{'num_warps':4},candidate_mode=True,candidate_cap=0,source_stage='ttgir')
+            root = Path(root)
+            source = root / 'source.ttir'
+            source.write_text(source_text)
+            compiler = KernelCompiler(source, {'num_warps': 4})
             specification=baseline_materialization(compiler.catalog)
             plan=_typed_plan(compiler,specification)
             receipt=verify_materializations(compiler,[{'plan_id':plan.id,

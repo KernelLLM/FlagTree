@@ -41,7 +41,7 @@ class TrialPolicy:
         self.edits[variant.plan.id] = edit
         feedback = self.feedback.get(id(variant.source))
         reason = local_reason(edit, snapshot.natural)
-        if feedback and not edit.late and geometry.feedback_sums and geometry.feedback_sums != feedback:
+        if feedback and not edit.scheduled and geometry.feedback_sums and geometry.feedback_sums != feedback:
             reason = 'feedback-order'
         if reason:
             self.omissions[reason] += 1
@@ -129,6 +129,6 @@ def describe(variant, geometry=None, wave_size=64, original=0, baseline=False):
     """An opaque variant retains an independent assignment at full resolution."""
     attribution = variant.rule_attribution
     rule = attribution.primary.code if attribution else 'unknown'
-    return Edit(variant.plan.topology.num_warps, variant.late_pipeline, variant.structural_mode,
+    return Edit(variant.plan.topology.num_warps, variant.scheduled, variant.structural_mode,
                 geometry or Geometry((), (), (), ()), rule, wave_size, variant.plan.id,
                 original, baseline)

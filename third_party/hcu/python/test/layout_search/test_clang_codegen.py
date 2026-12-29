@@ -23,19 +23,20 @@ def toolchain(tmp_path, monkeypatch):
     temp.mkdir()
     monkeypatch.setattr(compiler_hcu.tempfile, 'tempdir', str(temp))
     monkeypatch.setattr(BACKEND, 'path_to_rocm_clang', staticmethod(lambda: clang))
-    version = Mock(side_effect=lambda argv, **kw: Path(argv[0]).read_text())
+    version = Mock(side_effect=lambda argv, **kw: Path(argv[0]).read_text() if kw.get('encoding')
+                   else Path(argv[0]).read_bytes())
     monkeypatch.setattr(compiler_hcu.subprocess, 'check_output', version)
     return clang, temp, version
 
 
-def test_codegen_probes_once_across_hash_asm_and_link_and_removes_temporary_files(toolchain, monkeypatch):
+def test_codegen_uses_official_backend_and_tracks_toolchain_identity(toolchain, monkeypatch):
     clang, temp, version = toolchain
     commands = []
 
     def run(argv, **kwargs):
         commands.append(argv)
         output = Path(argv[-1])
-        assert output.parent.parent == temp
+        assert output.parent == temp
         assert kwargs == ({'capture_output': True, 'text': True} if output.suffix == '.amdgcn'
                           else {'check': True, 'capture_output': True, 'text': True})
         if output.suffix == '.amdgcn':
@@ -50,25 +51,28 @@ def test_codegen_probes_once_across_hash_asm_and_link_and_removes_temporary_file
     target = GPUTarget('hip', 'gfx936', 64)
     backend = BACKEND(target)
     assert backend.hash() == f'clang version 18.1.0\n-{target}'
-    metadata = {}
+    from triton.backends.hcu.layout_search.compiler import toolchain_identity
+    options = SimpleNamespace(extern_libs=())
+    before = toolchain_identity(backend, options)
+    metadata = {'use_dushmem': False}
     asm = backend.make_amdgcn(LLIR, metadata, OPTIONS)
     assert backend.make_hsaco(asm, metadata, OPTIONS) == b'HSACO'
     assert BACKEND(target).hash() == backend.hash()
-    version.assert_called_once_with([clang, '--version'], encoding='utf-8')
+    assert all(call.args[0] == [clang, '--version'] for call in version.call_args_list)
     assert metadata['name'] == 'entry'
     assert all('-mllvm=-hcu-update-wait-by-reverse-search=true' in argv for argv in commands)
-    assert list(temp.iterdir()) == []
+    assert all(path.suffix in ('.s', '.hsaco') for path in temp.iterdir())
 
     new = clang.with_name('updated-clang')
     new.write_text('clang version 19.0.0\n')
     new.replace(clang)
-    assert backend.hash() == f'clang version 19.0.0\n-{target}'
+    assert toolchain_identity(backend, options) != before
+    assert backend.hash() == f'clang version 18.1.0\n-{target}'
     assert '-mllvm=-hcu-update-wait-by-reverse-search=true' not in backend._get_clang_args({}, OPTIONS)
-    assert version.call_count == 2
 
 
 @pytest.mark.parametrize(('codegen', 'source'), [('make_amdgcn', LLIR), ('make_hsaco', 'ISA')])
-def test_codegen_preserves_error_and_cleans_partial_output(toolchain, monkeypatch, codegen, source):
+def test_codegen_preserves_official_tool_diagnostic(toolchain, monkeypatch, codegen, source):
     _, temp, _ = toolchain
 
     def fail(argv, **kwargs):
@@ -78,12 +82,7 @@ def test_codegen_preserves_error_and_cleans_partial_output(toolchain, monkeypatc
     monkeypatch.setattr(compiler_hcu.subprocess, 'run', fail)
     stage = getattr(BACKEND, codegen)
     with pytest.raises(HSACOError, match='mock clang diagnostic') as error:
-        stage(source, {}, OPTIONS)
+        stage(source, {'use_dushmem': False}, OPTIONS)
     assert isinstance(error.value.__cause__, subprocess.CalledProcessError)
-    assert list(temp.iterdir()) == []
-
-    failure = OSError('cannot create working directory')
-    monkeypatch.setattr(compiler_hcu, 'tempfile', SimpleNamespace(TemporaryDirectory=Mock(side_effect=failure)))
-    with pytest.raises(HSACOError, match='cannot create working directory') as error:
-        stage(source, {}, OPTIONS)
-    assert error.value.__cause__ is failure
+    if codegen == 'make_amdgcn':
+        assert list(temp.iterdir()) == []

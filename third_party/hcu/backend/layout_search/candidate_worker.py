@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from .compiler import KernelCompiler, _file_identity
-from .contracts import ContractError, identity
+from .contracts import CANDIDATE_POLICY, ContractError, identity
 from .domains import _typed_plan
 from .native import baseline_materialization
 from .recording import write_record, ProgressWriter
@@ -16,14 +16,12 @@ from .budget import check_deadline
 
 
 def make_compiler(request, *, original=False, prefix=None):
-    source = {'source_stage': request['source_stage']} if request.get('source_stage', 'ttir') != 'ttir' else {}
-    if not original and request.get('launch_facts'):
-        source['launch_facts'] = request['launch_facts']
-    return KernelCompiler(request['source'], request['options'], candidate_mode=not original,
-                          candidate_cap=1 if original else 0, original_pipeline=original,
-                          late_pipeline=request.get('late_pipeline', False) and not original,
-                          structural_mode='identity' if original else request.get('structural_mode', 'identity'),
-                          heuristic_facts=not original and not request.get('catalog_seeds', False), prefix=prefix, **source)
+    if original:
+        return KernelCompiler(request['source'], request['options'], is_baseline=True)
+    return KernelCompiler(request['source'], request['options'], prefix=prefix,
+                          structural_mode=request.get('structural_mode', 'identity'),
+                          heuristic_facts=not request.get('catalog_seeds', False),
+                          launch_facts=request.get('launch_facts'))
 
 
 def run(request, *, compiler_factory=None, continuation_session=None):
@@ -91,57 +89,71 @@ def run(request, *, compiler_factory=None, continuation_session=None):
             stages[name] = {'seconds': time.monotonic() - started}
             progress(name, 'complete')
 
-    factory = compiler_factory or make_compiler
+    factory = compiler_factory or CompilerSession().compiler
     with checkpoint('prepare'):
-        compiler = factory(request, original=request.get('original_pipeline', False))
+        compiler = factory(request)
+        parent = request.get('interface_source')
+        interfaces = None
+        if parent is not None:
+            if (parent != compiler.prefix_identity or
+                    (compiler.structural_mode != 'identity' and not compiler.deferred_shared_interfaces)):
+                raise ContractError('Interface proposal belongs to a different planning prefix')
+            interfaces = compiler.scheduled_interfaces
+        elif compiler.deferred_shared_interfaces:
+            raise ContractError('Missing scheduled allocation facts')
+        snapshot = interfaces or compiler.layout
+        compilation = compiler.interface_identity if interfaces is not None else compiler.compilation_identity
     result = {'schema': 'hcu-candidate-worker.v1', 'gpu_execution': False, 'model_called': False,
               'compiler_prepare_seconds': time.monotonic() - begin}
     from .discovery_records import shared_snapshot_key
-    key = shared_snapshot_key(compiler, request) if phase == 'discover' else None
+    key = shared_snapshot_key(compiler, request) if phase == 'discover' and interfaces else None
     if key and request.get('shared_snapshot_key') == key:
-        result.update(reuse_shared_closure=True, compilation_identity=compiler.compilation_identity,
+        result.update(reuse_shared_closure=True, compilation_identity=compilation,
                       shared_snapshot_key=key)
     elif phase == 'discover':
         if key:
             result['shared_snapshot_key'] = key
         from .candidate_discovery import discover_closure
-        from .candidates import _snapshot_rules, HEURISTIC_RULES, CANDIDATE_POLICY
         if request.get('candidate_policy') != CANDIDATE_POLICY:
             raise ContractError('Missing or stale layout policy')
-        rules = () if request.get('controls_only') else _snapshot_rules(
-            HEURISTIC_RULES, request.get('late_pipeline', False), request.get('structural_mode', 'identity'))
-        # Source admission prunes seed lists. Keep the resident session's
-        # catalog immutable across snapshot reuse.
+        mode = compiler.structural_mode
+        rules = request['rules']
+        # Discovery prunes seed lists. The resident native snapshot stays immutable.
         from copy import deepcopy
-        catalog = deepcopy(compiler.seed_catalog() if request.get('catalog_seeds') and hasattr(compiler, 'seed_catalog')
-                           else compiler.catalog)
+        catalog = deepcopy(snapshot.seed_catalog() if request.get('catalog_seeds') else snapshot.catalog)
+        catalog['structural_mode'] = mode
+        if compiler.structural_proof is not None and interfaces is None:
+            catalog['structural_proof'] = compiler.structural_proof
+        if compiler.observable_state_proof is not None:
+            catalog['observable_state_proof'] = compiler.observable_state_proof
         catalog['candidate_stage'] = dict(source=request['source_sha256'],
-            snapshot='late' if request.get('late_pipeline', False) else 'early',
-            topology=request['options'].get('num_warps', catalog.get('num_warps', 0)),
-            representation=request.get('structural_mode', 'identity'))
+            snapshot='interfaces' if interfaces is not None else 'planning',
+            topology=compiler.options.num_warps, representation=mode)
+        modes, analysis = compiler.structural_modes, compiler.structural_analysis
+        if interfaces is not None and mode == 'identity':
+            modes, analysis = compiler.shared_proposals()
         catalog['heuristic_original_topology'] = request.get('original_num_warps')
         catalog['heuristic_dedicated_matrix'] = request.get('dedicated_matrix', False)
-        if 'storage_aliases' in request and isinstance(compiler, KernelCompiler):
+        if 'storage_aliases' in request:
             from .reduction_order import reference_requests
             orders = reference_requests(compiler, catalog, request['storage_aliases'],
                                         request.get('forwarded_arguments', ()))
             if orders:
                 catalog['reduction_order_requests'] = orders
         closure, memo, heuristic_report = discover_closure(
-            catalog, compiler.infer, request['request_cap'], rules=rules,
-            guide=getattr(compiler, 'guide', None),
+            catalog, snapshot.infer, request['request_cap'], rules=rules,
+            guide=snapshot.guide,
             wave_requests=request.get('wave_requests', ()), checkpoint=checkpoint, deadline=deadline)
         with checkpoint('index-relations'):
             relations = list(closure.local_configurations)
             relation_ids = {memo.relation_key(value): index for index, value in enumerate(relations)}
-        result.update(catalog=catalog, sparse_verification=isinstance(compiler, KernelCompiler),
-            compilation_identity=compiler.compilation_identity,
-            materialization_verification_supported=getattr(compiler, 'native_materialization_supported', False),
-            candidate_normalization_supported=getattr(compiler, 'candidate_normalization_supported', False),
-            observable_state_proof=getattr(compiler, 'observable_state_proof', None),
-            structural_modes=list(getattr(compiler, 'structural_modes', ())),
-            structural_analysis=getattr(compiler, 'structural_analysis', None),
-            structural_analysis_error=getattr(compiler, 'structural_analysis_error', None),
+        result.update(catalog=catalog, sparse_verification=True,
+            compilation_identity=compilation,
+            materialization_verification_supported=True, candidate_normalization_supported=True,
+            observable_state_proof=compiler.observable_state_proof,
+            structural_modes=list(modes),
+            structural_analysis=analysis,
+            structural_analysis_error=compiler.structural_analysis_error,
             heuristics=heuristic_report,
             inference_rejections=list(memo.errors.items()),
             inference_requests=[(key, relation_ids[memo.relation_key(value)]) for key, value in memo.cache.items()
@@ -154,14 +166,12 @@ def run(request, *, compiler_factory=None, continuation_session=None):
             from .discovery_records import pack_discovery
             with checkpoint('pack-discovery'):
                 result = pack_discovery(result)
-        if request.get('source_stage') == 'ttgir':
-            result['encoded_topology_retargetable'] = compiler.encoded_topology_retargetable
         if request.get('include_original'):
             original = factory(request, original=True)
             spec = baseline_materialization(original.catalog)
             plan = _typed_plan(original, spec)
             result['original'] = {'plan': asdict(plan), 'specification': spec}
-            if request.get('verify_original') and getattr(original, 'native_materialization_supported', False):
+            if request.get('verify_original'):
                 from .candidate_records import pack_candidate_record
                 from .verified_candidates import verify_materializations
                 with checkpoint('verify-original'):
@@ -175,7 +185,7 @@ def run(request, *, compiler_factory=None, continuation_session=None):
         from .verified_candidates import verify_materializations
         with checkpoint('native-materialization'):
             result['verification'] = verify_materializations(
-                compiler, request['candidates'], request['verification_root'],
+                compiler, request['candidates'], request['verification_root'], interfaces=interfaces,
                 progress=lambda **details: progress('native-materialization', 'running', **details),
                 publish=True, deadline=deadline,
                 on_result=lambda rows: write_record(request['partial_path'],
@@ -203,28 +213,20 @@ class CompilerSession:
         self.continuations = ContinuationSession()
 
     def compiler(self, request, *, original=False):
-        inputs = (request.get('source'), request['source_sha256'], request['options'], original,
-                        request.get('late_pipeline', False) and not original,
-                        'identity' if original else request.get('structural_mode', 'identity'))
-        if request.get('source_stage', 'ttir') != 'ttir': inputs += (request['source_stage'],)
-        launch = request.get('launch_facts') if not original else None
-        def cache_key(parts):
-            return identity((*parts, launch) if launch else parts)
-        key = cache_key(inputs)
+        from .compiler import POST_PREFIX_RECIPES
+        mode = 'identity' if original else request.get('structural_mode', 'identity')
+        launch = None if original else request.get('launch_facts')
+        key = identity((request.get('source'), request['source_sha256'], request['options'],
+                        launch, original, mode))
         if key in self.compilers:
             self.hits += 1
             self.compilers.move_to_end(key)
         else:
-            from .compiler import POST_PREFIX_RECIPES, SHARED_RECIPES
             prefix = None
-            if not original and inputs[-1].partition('@')[0] in POST_PREFIX_RECIPES and len(inputs) == 6:
-                prefix_key = cache_key((*inputs[:-1], 'identity'))
-                prefix = self.compilers.get(prefix_key)
-                if prefix is not None:
-                    self.compilers.move_to_end(prefix_key)
-                elif inputs[4] and inputs[5].partition('@')[0] in SHARED_RECIPES:
-                    # Restarted workers can receive a descriptor before its identity.
-                    prefix = self.compiler(dict(request, structural_mode='identity'))
+            if mode.partition('@')[0] in POST_PREFIX_RECIPES:
+                # A worker can be restarted or evict a producer between discovery
+                # and verification. Rebuild the same prefix, including launch facts.
+                prefix = self.compiler(dict(request, structural_mode='identity'))
             self.compilers[key] = make_compiler(request, original=original, **({'prefix': prefix} if prefix else {}))
             self.constructed.append(dict(getattr(self.compilers[key],'constructor_times',{})))
             self.snapshot_counts = getattr(self.compilers[key], 'snapshot_counts', {})

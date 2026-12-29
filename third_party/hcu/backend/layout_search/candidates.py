@@ -30,7 +30,7 @@ from .candidate_workspace import storage_full
 from .discovery_records import SharedDiscovery, TopologyResult, TopologySeed
 from .candidate_intents import (PlanOccurrence, Outcome, VariantKey,
                                 TemplateIntent, TemplateKind, BoundaryContract)
-from .candidate_regions import bind_late_contexts
+from .candidate_regions import bind_interface_owners
 from .budget import check_deadline, remaining
 from .recording import write_record
 from .heuristics import (HEURISTIC_RULES, loop_expansion, matrix_reduction_expansion,
@@ -63,7 +63,7 @@ def _compact_field_launch(analysis, wave, original, wave_size):
     return False
 
 
-def _snapshot_rules(active, late_pipeline, structural_mode):
+def _snapshot_rules(active, scheduled, structural_mode):
     if structural_mode in (*loop_variants.ORDERS, *loop_variants.INDICES):
         return tuple(rule for rule in active if rule in ('memory', 'collective', 'handoff'))
     if structural_mode == cta_partition.BRANCH_PAIR:
@@ -83,7 +83,7 @@ def _snapshot_rules(active, late_pipeline, structural_mode):
         compatible = {'matrix'}
     elif structural_mode in ('scalar-views', 'use-ownership'):
         compatible = {'handoff', 'collective', 'memory'}
-    elif late_pipeline:
+    elif scheduled:
         compatible = {'matrix', 'record', 'collective', 'handoff', 'shared', 'wave'}
     else:
         compatible = set(HEURISTIC_RULES)
@@ -299,8 +299,8 @@ class CandidateVariant:
     source: KernelSource
     options: dict
     family: str
-    original_pipeline: bool = False
-    late_pipeline: bool = False
+    is_baseline: bool = False
+    scheduled: bool = False
     structural_mode: str = 'identity'
     native_verification: dict | None = None
     rule_attribution: RuleAttribution | None = None
@@ -313,7 +313,7 @@ class CandidateCollection:
         self.deadline = time.monotonic() + self.limits.wall_time_seconds if deadline is None else deadline
         check_deadline(self.deadline)
         self.graph = graph
-        self.sources = {key: KernelSource(Path(source.ttir).resolve(), copy.deepcopy(source.options), getattr(source, 'stage', 'ttir'))
+        self.sources = {key: KernelSource(Path(source.ttir).resolve(), copy.deepcopy(source.options))
                         for key, source in sources.items()}
         self.trial_policy = TrialPolicy()
         self.workspace = workspace
@@ -399,28 +399,30 @@ class CandidateCollection:
         options = dict(source.options, num_warps=wave)
         shared = SharedDiscovery()
         snapshot = None
-        stages = deque([(False, 'identity')])
-        while stages:
-            late_pipeline, structural_mode = stages.popleft()
+        proposals = deque([('identity', None)])
+        while proposals:
+            structural_mode, interface_source = proposals.popleft()
+            scheduled = interface_source is not None
+            root = not scheduled and structural_mode == 'identity'
             try:
                 dedicated_matrix = matrix_wave_tiles >= wave
-                enabled = () if controls_only else _snapshot_rules(rules, late_pipeline, structural_mode)
+                enabled = () if controls_only else _snapshot_rules(rules, scheduled, structural_mode)
                 result = self.workers.run(self._request(source, options, 'discover',
                     preferred_worker_pid=previous_pid,
-                    request_cap=self.limits.request_cap, include_original=wave == original and not late_pipeline and structural_mode == 'identity',
+                    request_cap=self.limits.request_cap, include_original=wave == original and root,
                     verify_original=True, verification_root=str(self.directory / 'verified-materializations'),
-                    late_pipeline=late_pipeline, structural_mode=structural_mode,
+                    interface_source=interface_source, structural_mode=structural_mode,
                     original_num_warps=original,
                     dedicated_matrix=dedicated_matrix, shared_snapshot_key=shared.key,
-                    controls_only=controls_only, candidate_policy=CANDIDATE_POLICY,
+                    rules=enabled, candidate_policy=CANDIDATE_POLICY,
                     catalog_seeds=structural_mode not in program_packets.SCOPED and bool(set(enabled) - {'shared'}),
-                    wave_requests=seed.requests(late_pipeline, structural_mode),
+                    wave_requests=seed.requests(scheduled, structural_mode),
                     compact_discovery=True,
                     artifact_root=str(self.directory / 'artifacts')))
                 previous_pid = result.get('worker_pid')
                 result_log.responses.append({
                     'source_id': source_id, 'num_warps': wave, 'structural_mode': structural_mode,
-                    'late_pipeline': late_pipeline, 'bytes': result.get('response_bytes'),
+                    'scheduled': scheduled, 'bytes': result.get('response_bytes'),
                     'dispatch_seconds': result.get('dispatch_elapsed_seconds'),
                     'worker_cpu_seconds': result.get('worker_cpu_seconds'),
                     'snapshot_counts': result.get('snapshot_counts', {}),
@@ -429,29 +431,29 @@ class CandidateCollection:
                 if result.get('reuse_shared_closure'):
                     result_log.stats['reused_closures'] += 1
                 catalog = result['catalog']; raw = result['closure']
-                if not late_pipeline and structural_mode == 'identity' and not controls_only:
+                if root and not controls_only:
                     modes = tuple(result.get('structural_modes', ()))
-                    if len(set(modes)) != len(modes) or not set(modes) <= loop_variants.EARLY_MODES:
+                    if len(set(modes)) != len(modes) or not set(modes) <= loop_variants.STRUCTURAL_MODES:
                         raise ContractError('Malformed native structural-mode proposals')
                     compact = _compact_field_launch(result.get('structural_analysis'), wave, original,
                                                     catalog.get('wave_size'))
                     for mode in loop_variants.select(modes, rules, wave, original, compact):
-                        stages.append((False, mode))
-                    if ('matrix' in rules and wave == original and source.stage == 'ttir'
+                        proposals.append((mode, None))
+                    if ('matrix' in rules and wave == original
                             and can_change_kpack(catalog, options.get('kpack', 1))):
-                        stages.append((False, 'matrix-kpack'))
-                    late_interfaces = any(
+                        proposals.append(('matrix-kpack', None))
+                    has_interfaces = any(
                         op.get('kind') == 'coupled-compute' or op.get('layout_mutable')
                         or ('shared' in rules and op['name'] == 'ttg.local_alloc')
                         for op in catalog['operations'])
-                    if source.stage == 'ttir' and late_interfaces:
-                        stages.append((True, 'identity'))
-                if late_pipeline and structural_mode == 'identity':
+                    if has_interfaces:
+                        proposals.append(('identity', result['compilation_identity']))
+                if scheduled and structural_mode == 'identity':
                     modes = tuple(result.get('structural_modes', ()))
                     if any(mode.partition('@')[0] not in SHARED_RECIPES for mode in modes):
-                        raise ContractError('Unexpected late structural interface')
+                        raise ContractError('Unexpected scheduled structural interface')
                     if 'shared' in rules:
-                        stages.extend((True, mode) for mode in modes)
+                        proposals.extend((mode, interface_source) for mode in modes)
                 if result.get('structural_analysis_error'):
                     result_log.discovery_complete = False
                     result_log.diagnostics.append({'source_id': source_id, 'num_warps': wave,
@@ -459,7 +461,7 @@ class CandidateCollection:
                 sensitive = [op['id'] for op in catalog['operations']
                              if op['name'] in {'tt.elementwise_inline_asm', 'gpu.thread_id',
                                                'gpu.lane_id', 'gpu.subgroup_id'}]
-                if wave == original and not late_pipeline and structural_mode == 'identity':
+                if wave == original and root:
                     if result.get('candidate_normalization_supported'):
                         self.trial_policy.observe(source, catalog)
                     if single_call:
@@ -475,11 +477,9 @@ class CandidateCollection:
                             'omitted_topologies': [n for n in topologies if n < minimum_wave_count]})
                     tensor_choices = any(port.get('tensor') for op in catalog['operations']
                                          for port in (*op.get('operands', ()), *op.get('results', ())))
-                    encoded_fixed = source.stage == 'ttgir' and not result.get('encoded_topology_retargetable')
-                    if sensitive or not tensor_choices or encoded_fixed:
+                    if sensitive or not tensor_choices:
                         fixed_topology_reason = ('physical-thread-sensitive operation' if sensitive else
-                            'kernel has no tensor layout decisions' if not tensor_choices else
-                            'encoded snapshot has no proved topology transformation')
+                                                 'kernel has no tensor layout decisions')
                         result_log.diagnostics.append({'source_id': source_id,
                             'status': 'fixed_topology', 'num_warps': original,
                             'reason': fixed_topology_reason,
@@ -502,7 +502,7 @@ class CandidateCollection:
                 memo.errors = {tuple(key): reason for key, reason in result.get('inference_rejections', ())}
                 context = SimpleNamespace(source_identity=call_hash(source), catalog=catalog,
                     options=SimpleNamespace(num_warps=wave), compilation_identity=result['compilation_identity'],
-                    late_pipeline=late_pipeline, structural_mode=structural_mode,
+                    scheduled=scheduled, interface_source=interface_source, structural_mode=structural_mode,
                     verification_supported=result.get('materialization_verification_supported', False),
                     normalization_supported=result.get('candidate_normalization_supported', False),
                     worker_pid=result.get('worker_pid'),
@@ -517,20 +517,19 @@ class CandidateCollection:
                     space.facts = copy.copy(snapshot.space.facts)
                     space.facts.events = []
                 else:
-                    space = candidate_space_from_catalog(catalog, closure, memo,
-                        late_pipeline=late_pipeline, deadline=self.deadline)
+                    space = candidate_space_from_catalog(catalog, closure, memo, deadline=self.deadline)
                     if result.get('shared_snapshot_key'):
                         snapshot = SharedVariants(space, result_log.stats)
                 context.shared = snapshot if result.get('shared_snapshot_key') else None
-                if wave == original and not late_pipeline and structural_mode == 'identity':
+                if wave == original and root:
                     if single_call:
                         expansion = expansion or matrix_reduction_expansion(space)
                 if (wave == original and structural_mode == 'identity' and 'wave' in rules
-                        and not fixed_topology_reason and source.stage == 'ttir'
+                        and not fixed_topology_reason
                         and source.options.get('num_ctas', 1) == 1):
                     for row in propose_wave_layouts(catalog, topologies, domains):
                         if row['num_warps'] != original:
-                            wave_requests.setdefault((late_pipeline, row['num_warps']), []).append(row)
+                            wave_requests.setdefault((scheduled, row['num_warps']), []).append(row)
                 context.baseline = space.baseline
                 result_log.contexts.append((space, context, options))
                 result_log.discovery_complete &= not closure.truncated
@@ -543,9 +542,9 @@ class CandidateCollection:
                     'structural_mode': structural_mode,
                     'structural_modes_available': result.get('structural_modes', []),
                     'closure_truncated': closure.truncated, 'affected_operations': space.affected_operations,
-                    'source_roots': len(space.roots), 'late_pipeline': late_pipeline, 'cartesian_enumeration': False})
+                    'source_roots': len(space.roots), 'scheduled': scheduled, 'cartesian_enumeration': False})
                 if result.get('original'):
-                    if wave != original or late_pipeline or structural_mode != 'identity':
+                    if wave != original or not root:
                         raise ContractError('Unexpected original pipeline in an alternate snapshot')
                     from .serde import kernel_plan_from_dict
                     record = result['original']
@@ -559,13 +558,13 @@ class CandidateCollection:
                 result_log.diagnostics.append({'source_id': source_id, 'num_warps': wave,
                     'structural_mode': structural_mode,
                     'status': 'failed', 'error_type': type(error).__name__, 'reason': str(error)})
-                if wave == original and not late_pipeline and structural_mode == 'identity':
+                if wave == original and root:
                     result_log.commit(self.report, self.structure_stats, [])
                     self.report['status'] = 'failed'
                     self.workers.close()
                     raise
 
-        # The reference owns both early and late layout requests. Materialize
+        # The reference owns layout and scheduled interface requests. Materialize
         # every independent job only after all restrictions have been proved.
         if wave == original and not fixed_topology_reason:
             result_log.followups = tuple(
@@ -613,13 +612,13 @@ class CandidateCollection:
                 continue
             spaces = discovered[source_id] = self._discover_source(source, source_id)
             self.spaces[source_id] = spaces
-            bind_late_contexts(spaces, source_id)
+            bind_interface_owners(spaces, source_id)
             for wave in {options['num_warps'] for _, _, options in spaces}:
                 contexts = [(space, context) for space, context, options in spaces
                             if options['num_warps'] == wave]
                 chains = [space for space, _ in contexts if space.catalog.get('structural_mode') == 'chains'
                           and space.catalog.get('structural_proof', {}).get('groups')]
-                if chains and not any(space.late_matrix_available for space, _ in contexts):
+                if chains and not any(space.interface_matrix_available for space, _ in contexts):
                     # Native has proved the reads-before-writes, independent
                     # chain batching and padding contract. Choose that graph
                     # normal form BEFORE layout experiments; the mandatory
@@ -640,10 +639,10 @@ class CandidateCollection:
                           if any(ctx.structural_mode.startswith('shared-') for _, ctx, _ in spaces)}
         shared_calls = sum(src.id in shared_sources for src in sources.values()) > 1
         for src, spaces in discovered.items():
-            originals = {(ctx.late_pipeline, ctx.structural_mode): space for space, ctx, opts in spaces
+            originals = {(ctx.scheduled, ctx.structural_mode): space for space, ctx, opts in spaces
                          if opts['num_warps'] == space.original_wave}
             for space, ctx, opts in spaces:
-                space.scope = ActionScope(space, originals.get((ctx.late_pipeline, ctx.structural_mode)),
+                space.scope = ActionScope(space, originals.get((ctx.scheduled, ctx.structural_mode)),
                                           shared_calls=shared_calls, has_shared=src in shared_sources)
                 self.trial_policy.scope(space, self._budget)
         self._discovered = True
@@ -652,14 +651,13 @@ class CandidateCollection:
         if phase == 'discover' and self.storage_aliases is not None:
             extra['storage_aliases'] = self.storage_aliases.get(self._source_key(source), ())
             extra['forwarded_arguments'] = self.forwarded.get(self._source_key(source), ())
-        if self.launch_facts and not extra.get('late_pipeline'):
+        if self.launch_facts:
             facts = self.launch_facts.get(self._source_key(source))
             if facts:
                 extra['launch_facts'] = facts
         return {'schema': 'hcu-candidate-worker.v1', 'phase': phase,
                 'source': str(source.ttir.resolve()), 'source_sha256': call_hash(source),
-                'options': options,
-                **({'source_stage': source.stage} if getattr(source, 'stage', 'ttir') != 'ttir' else {}), **extra}
+                'options': options, **extra}
 
     def close(self):
         self.workers.close()
@@ -671,7 +669,7 @@ class CandidateCollection:
         self.report['rule_statistics'] = [
             {'source_id': source, 'num_warps': options['num_warps'],
              'structural_mode': getattr(context, 'structural_mode', 'identity'),
-             'late_pipeline': space.late_pipeline, **space.statistics,
+             'scheduled': space.scheduled, **space.statistics,
              'finite_template_variants': {kind.value: sum(v.kind == kind for v in space.template_variants)
                                            for kind in TemplateKind},
              'propagation_rejection_reasons': dict(space.rejection_reasons)}
@@ -754,7 +752,7 @@ class CandidateCollection:
                         space.catalog, spec, space.baseline, space.physical,
                         retargeted=options['num_warps'] != source.options.get('num_warps', 4))
                 variants[plan.id] = (CandidateVariant(plan, spec, source, options, family,
-                    late_pipeline=getattr(context, 'late_pipeline', False),
+                    scheduled=getattr(context, 'scheduled', False),
                     structural_mode=getattr(context, 'structural_mode', 'identity')), key)
         # A later specification can add aliases to an earlier representative.
         rule_index = getattr(space, 'specification_rules', {})
@@ -845,7 +843,7 @@ class CandidateCollection:
             yield from shared_trials(pending, self.recipe_aliases, context.shared, controls, self._budget)
         else:
             covered = set()
-            if not space.late_pipeline and context.structural_mode == 'identity':
+            if not space.scheduled and context.structural_mode == 'identity':
                 for reason, required, optional in stream_trials.control_trials(
                         pending, self.trial_policy.edits, self._budget):
                     covered.update(required | optional)
@@ -942,7 +940,7 @@ class CandidateCollection:
             items = [dict(plan_id=v.plan.id, record=pack_candidate_record(v.plan, v.specification))
                      for v in batch.values()]
         return self._request(source, options, 'verify-materializations',
-            late_pipeline=getattr(context, 'late_pipeline', False),
+            interface_source=getattr(context, 'interface_source', None),
             structural_mode=getattr(context, 'structural_mode', 'identity'),
             preferred_worker_pid=getattr(context, 'worker_pid', None),
             verification_root=str(self.directory / 'verified-materializations'),
@@ -962,7 +960,7 @@ class CandidateCollection:
                 self.report['native_verification_batches'].append(dict(
                     source_id=source_id, num_warps=options['num_warps'],
                     structural_mode=getattr(context, 'structural_mode', 'identity'),
-                    late_pipeline=getattr(context, 'late_pipeline', False),
+                    scheduled=getattr(context, 'scheduled', False),
                     candidates=len(result['verification']), timings=result.get('verification_timings', {}),
                     dispatch_seconds=result.get('dispatch_elapsed_seconds'),
                     worker_cpu_seconds=result.get('worker_cpu_seconds'),
@@ -1210,7 +1208,7 @@ class CandidateCollection:
                     source_domains[source.id] = tuple(self.raw_intents[source.id])
                 for space, context, options in self.spaces[source.id]:
                     if options['num_warps'] == source.options.get('num_warps', 4) and \
-                            not context.late_pipeline and context.structural_mode == 'identity':
+                            not context.scheduled and context.structural_mode == 'identity':
                         catalogs[call.id] = space.catalog
                         break
             domains = {call.id: source_domains[source_ids[call.id]] for call in calls}

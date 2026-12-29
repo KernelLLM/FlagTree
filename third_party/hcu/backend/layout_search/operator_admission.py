@@ -12,7 +12,7 @@ def _recipe(name):
 
 
 def assignment_key(plan):
-    # Match the complete late assignment across descriptor rewrites. The
+    # Match the complete scheduled assignment across descriptor rewrites. The
     # compilation and catalog IDs deliberately differ between these snapshots.
     return plan.topology, plan.choices, plan.block_argument_encodings, plan.view_choices
 
@@ -23,11 +23,11 @@ def _recipes(variant, aliases):
 
 
 def identity_controls(variants, check_budget):
-    """Index unique late controls before scheduling descriptor trials."""
+    """Index unique interface controls before scheduling descriptor trials."""
     controls = defaultdict(list)
     for variant in variants:
         check_budget()
-        if not variant.late_pipeline or variant.structural_mode != 'identity':
+        if not variant.scheduled or variant.structural_mode != 'identity':
             continue
         if not (variant.native_verification or {}).get('final_layout_verified'):
             continue
@@ -117,7 +117,7 @@ def _covers(groups, check_budget):
 
 
 def handoff_trials(pending, aliases, intents, graph, check_budget):
-    """Partition one early, single-call snapshot before native verification.
+    """Partition one single-call planning snapshot before native verification.
 
     Every deferred group carries the witnesses that must survive verification.
     Alias collapse or a failed witness triggers verification of the whole group.
@@ -240,7 +240,7 @@ def deferred_singletons(variants, aliases, intents, check_budget, *, shared_snap
         family = _recipe(variant.family)
         recipes = _recipes(variant, aliases)
         verified = (variant.native_verification or {}).get('final_layout_verified')
-        if variant.late_pipeline:
+        if variant.scheduled:
             if mode == 'identity' and verified:
                 controls[assignment_key(plan)].append(plan.id)
             elif shared and not any(r.startswith('planning-baseline') for r in recipes):
@@ -251,7 +251,7 @@ def deferred_singletons(variants, aliases, intents, check_budget, *, shared_snap
             endpoint = _handoff_edge(intents.get(plan.id, ()))
             if endpoint is not None:
                 encoding, edge = endpoint
-                group = groups[waves, mode, variant.late_pipeline, encoding]
+                group = groups[waves, mode, variant.scheduled, encoding]
                 group[edge].append((plan.id, len(recipes) == 1))
 
     for _, required, optional in _covers(groups, check_budget):

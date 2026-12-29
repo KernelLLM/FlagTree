@@ -328,7 +328,7 @@ def test_atomic_phase_diagnostics_never_absorb_private_counter_keys():
     stats = {'ownership_source_omissions': {}}
     space = SimpleNamespace(catalog=dict(wave_size=64, operations=ops),
         graph=SimpleNamespace(operations={o['id']: o for o in ops}), roots=roots,
-        late_atomic_available=True, late_pipeline=False, statistics=stats,
+        interface_atomic_available=True, scheduled=False, statistics=stats,
         _source_families=lambda _: {'atomic-field-subgroup'})
     assert not list(domain.LocalCandidateSpace._atomic_joint_roots(space))
     assert stats['ownership_source_omissions'] == {'atomic-protocol-phase-owner': 2}
@@ -382,7 +382,7 @@ def test_row_statistics_restore_only_proven_exits_of_a_matrix_chain():
 
     loads = SimpleNamespace(port=lambda *key: dict(value_id='v'), operations={k: store(k) for k in 'ab'})
     cache = {(k, 'operand', 0, 'old') for k in 'ab'}
-    space = SimpleNamespace(late_pipeline=False, original_wave=1, catalog=dict(num_warps=1, structural_mode='identity'),
+    space = SimpleNamespace(scheduled=False, original_wave=1, catalog=dict(num_warps=1, structural_mode='identity'),
         inference=SimpleNamespace(cache=cache), ownership=ownership, graph=loads, enabled={'matrix', 'handoff', 'memory'},
         dataflow=SimpleNamespace(producers=upstream, consumers=downstream))
     entries = list(mm.operand_publications(space, candidate))
@@ -407,7 +407,7 @@ def test_repeated_packet_can_cut_at_a_single_reader_of_a_terminal_merge():
     linear = probes.linear_encoding(probes.LinearSpec(((1,), (2,), (4,), (8,)),
         ((512,), (16,), (32,), (64,), (128,), (256,)), (), ()))
     req = ('a', 'result', 0, linear)
-    space = SimpleNamespace(late_pipeline=False, baseline='control', graph=model, enabled={'memory', 'handoff'},
+    space = SimpleNamespace(scheduled=False, baseline='control', graph=model, enabled={'memory', 'handoff'},
         inference=SimpleNamespace(cache={req}), dataflow=SimpleNamespace(consumers=consumers),
         catalog=dict(num_warps=1, wave_size=64, structural_mode='scalar-views'), _producer_loads=lambda _: list('abc'))
     intent = SimpleNamespace(boundary=SimpleNamespace(pins=(req,)), variant=SimpleNamespace(strategy='memory:exchange-register'))

@@ -41,7 +41,7 @@ class NativeCandidateInterfaceTests(unittest.TestCase):
         target = torch.empty((513,), device='cuda', dtype=source.dtype)
         exported = export_jit_specialization(function, dict(source=source, target=target), (1,),
             Path(directory.name) / 'frontend', callsite='call0', options=dict(num_warps=4, num_stages=2))
-        return KernelCompiler(exported.source.ttir, exported.source.options, candidate_mode=True, candidate_cap=0).catalog
+        return KernelCompiler(exported.source.ttir, exported.source.options).catalog
 
     def test_metadata_scan_has_finite_native_transport_endpoints(self):
         catalog = self.catalog(_ordered_metadata_scan, 'i32')

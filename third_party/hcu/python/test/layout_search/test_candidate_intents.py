@@ -101,7 +101,8 @@ class CandidateIntentTests(unittest.TestCase):
                         configurations=[dict(id=ident, operands=[encoding], results=[encoding])])
         memo = p.InferenceMemo(infer)
         closure = p.close_layout_candidates(catalog, memo, domain_cap=None)
-        space = s.LocalCandidateSpace(catalog, closure, memo, late_pipeline=True)
+        stage = dict(source='test', snapshot='interfaces', topology=4, representation='identity')
+        space = s.LocalCandidateSpace(dict(catalog, candidate_stage=stage), closure, memo)
         plans = list(space.iter_specifications())
         self.assertTrue(any([op['results'][0] for op in spec['operations']] == ['#native0', '#native1']
                             for spec, _ in plans))
@@ -164,13 +165,14 @@ class CandidateIntentTests(unittest.TestCase):
     def test_late_context_at_another_topology_cannot_take_over_early(self):
         catalog, memo, closure = fixture(1)
         early = s.LocalCandidateSpace(catalog, closure, memo)
-        late = s.LocalCandidateSpace(catalog, closure, memo, late_pipeline=True)
+        stage = dict(source='test', snapshot='interfaces', topology=4, representation='identity')
+        late = s.LocalCandidateSpace(dict(catalog, candidate_stage=stage), closure, memo)
         late.facts.protocol_roots.add('op0')
         ctx = lambda name: S(structural_mode='identity', compilation_identity=name)
-        r.bind_late_contexts([(early, ctx('early'), {'num_warps': 4}),
+        r.bind_interface_owners([(early, ctx('early'), {'num_warps': 4}),
                              (late, ctx('late'), {'num_warps': 8})], 'src')
-        self.assertFalse(early.late_atomic_available)
-        self.assertFalse(early.late_context_claims)
+        self.assertFalse(early.interface_atomic_available)
+        self.assertFalse(early.interface_claims)
 
     def test_late_lineage_mismatch_is_unknown_not_ownership_proof(self):
         catalog, memo, closure = fixture(1)
@@ -179,10 +181,11 @@ class CandidateIntentTests(unittest.TestCase):
         early = s.LocalCandidateSpace(catalog, closure, memo)
         other = copy.deepcopy(catalog)
         other['operations'][0]['lineage_ids'] = ['unrelated']
-        late = s.LocalCandidateSpace(other, closure, memo, late_pipeline=True)
+        stage = dict(source='test', snapshot='interfaces', topology=4, representation='identity')
+        late = s.LocalCandidateSpace(dict(other, candidate_stage=stage), closure, memo)
         ctx = S(structural_mode='identity', compilation_identity='late')
-        r.bind_late_contexts([(early, ctx, {'num_warps': 4}), (late, ctx, {'num_warps': 4})], 'src')
-        self.assertFalse(early.late_atomic_available)
+        r.bind_interface_owners([(early, ctx, {'num_warps': 4}), (late, ctx, {'num_warps': 4})], 'src')
+        self.assertFalse(early.interface_atomic_available)
         self.assertTrue(any(event['category'] == 'unknown-evidence' for event in early.facts.events))
 
 

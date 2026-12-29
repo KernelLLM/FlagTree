@@ -42,13 +42,11 @@ def test_only_shared_integer_facts_survive_repeated_calls():
         launch.check_launch_facts(artifact, calls[1], dict(controls, b=control('b', -9)))
 
 
-def test_never_derive_facts_from_prefix_or_encoded_ttgir():
-    for origin, stage in [(contracts.ControlOrigin.COMMON_PREFIX, 'ttir'),
-                          (contracts.ControlOrigin.METADATA, 'ttgir')]:
-        controls = (control('x', 16, origin),)
-        call = invocation(controls, (8, 1, 1), 'one')
-        graph = contracts.OperatorGraph('test', (call,), (), ('one',), (), controls)
-        assert launch.common_launch_facts(graph, {'one': SimpleNamespace(id='k', stage=stage)}) == {}
+def test_never_derive_facts_from_common_prefix():
+    controls = (control('x', 16, contracts.ControlOrigin.COMMON_PREFIX),)
+    call = invocation(controls, (8, 1, 1), 'one')
+    graph = contracts.OperatorGraph('test', (call,), (), ('one',), (), controls)
+    assert launch.common_launch_facts(graph, {'one': SimpleNamespace(id='k')}) == {}
 
 
 def test_worker_cache_and_shared_prefix_observe_identical_assumptions():

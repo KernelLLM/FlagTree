@@ -149,7 +149,7 @@ class OperatorTests(unittest.TestCase):
             kernel_cache['k'] = compiled
             with self.assertRaisesRegex(c.ContractError, 'grid differs'):
                 invocation.run_jit(descriptor_kernel, (desc,), grid, False, {})
-            identity.assert_called_once_with(compiled)
+            identity.assert_called_once_with(compiled, {})
         self.assertEqual(invocation.position, 1)
         self.assertEqual((len(bound_calls), len(hook_calls), len(grid_calls)), (2, 2, 2))
         self.assertEqual(launch_grids, [(1,)])

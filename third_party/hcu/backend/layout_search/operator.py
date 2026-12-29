@@ -7,8 +7,7 @@ from pathlib import Path
 import textwrap
 import threading
 import time
-from . import _require_enabled
-from .contracts import ContractError, ControlBinding, TensorSpec, UnsupportedScope
+from .contracts import _require_enabled, ContractError, ControlBinding, TensorSpec, UnsupportedScope
 from .frontend import DescriptorSpec, official_specialization, resolve_official_kernel
 from .host import binding_snapshot, dtype_name
 from .jit_capture import JITHostExtractor
@@ -114,10 +113,11 @@ def check_source_guards(extraction, *, source_cache=None):
     # Same JIT device-source global guard as normal JIT, but preflight every
     # callee before any operator kernel executes (not halfway through the region).
     for function in {id(fn):fn for fn in extraction.jit_functions}.values():
-        if function.used_global_vals:
-            from triton.runtime.jit import _check_global_values
-            _check_global_values(function.used_global_vals)
-
+        for (name, _), (expected, namespace) in function.used_global_vals.items():
+            current = namespace.get(name, object())
+            if current != expected:
+                raise RuntimeError(
+                    f"Global variable {name} has changed since we compiled this kernel, from {expected} to {current}")
 
 
 class PreparedInvocation:
@@ -151,37 +151,41 @@ class PreparedInvocation:
         expected_jit = getattr(export, 'jit_identity', None)
         bind_official = expected_jit is not None or kernel is None
         if bind_official:
-            from triton.runtime._layout_region import outside_layout_region
-            # Use the real JIT binder (including pre-run hooks) once. The
-            # original launcher, if used, must see precisely these arguments.
+            from triton.runtime._layout_region import outside_layout_region, prepared_launch
+
+            def on_launch(official, values, resolved_grid):
+                if expected_jit is not None:
+                    key = id(official)
+                    if key not in self.checked_specializations:
+                        self.checked_specializations[key] = official, official_specialization(official, kwargs)[0]
+                    if self.checked_specializations[key][1] != expected_jit:
+                        raise ContractError('Official JIT specialization changed; prepare a new operator')
+                return self._validate_and_launch(function, call, kernel, values, resolved_grid, kwargs)
+
+            # Let JIT bind arguments, run hooks and evaluate the grid exactly once.
+            # Returning None from the callback continues its ordinary launcher.
             with outside_layout_region():
-                bound = function._bind_launch(args, dict(kwargs), warmup=False)
-                if bound is None:
-                    raise ContractError('Official JIT did not produce a compiled kernel')
-                official, values, specialization, stream = bound
-                official = resolve_official_kernel(official)
-            if expected_jit is not None:
-                key = id(official)
-                if key not in self.checked_specializations:
-                    self.checked_specializations[key] = official, official_specialization(official)[0]
-                if self.checked_specializations[key][1] != expected_jit:
-                    raise ContractError('Official JIT specialization changed; prepare a new operator')
-        else:
-            # Metadata-only extraction can bind a selected native ABI without JIT.
-            kernel_keywords = {key: value for key, value in kwargs.items() if key in names}
-            binding = function.signature.bind(*args, **kernel_keywords); binding.apply_defaults()
-            values = dict(binding.arguments)
+                token = prepared_launch.set((function, on_launch))
+                try:
+                    return resolve_official_kernel(function.run(*args, grid=grid, warmup=False, **kwargs))
+                finally:
+                    prepared_launch.reset(token)
+
+        kernel_keywords = {key: value for key, value in kwargs.items() if key in names}
+        binding = function.signature.bind(*args, **kernel_keywords)
+        binding.apply_defaults()
+        values = dict(binding.arguments)
+        if callable(grid):
+            grid = grid(values)
+        return self._validate_and_launch(function, call, kernel, values, grid, kwargs)
+
+    def _validate_and_launch(self, function, call, kernel, values, grid, kwargs):
+        names = function.signature.parameters
         options = {key: value for key, value in kwargs.items() if key not in names}
         original_options = self.prepared.extraction.sources[call.id].options
         for key, value in options.items():
             if key not in original_options or binding_snapshot(value) != binding_snapshot(original_options[key]):
                 raise ContractError('Frozen non-search launch option changed: ' + key)
-        if callable(grid):
-            if bind_official:
-                with outside_layout_region():
-                    grid = grid(values)
-            else:
-                grid = grid(values)
         grid = tuple(grid)
         actual_grid = grid + (1,) * (3 - len(grid))
         if actual_grid != call.grid: raise ContractError('Actual launch grid differs from the prepared metadata graph')
@@ -217,8 +221,7 @@ class PreparedInvocation:
         # trigger a candidate/baseline retry after observable writes occurred.
         self.position += 1
         if kernel is None:
-            with outside_layout_region():
-                return function._launch_bound(official, grid, values, specialization, stream)
+            return None
         kernel[call.grid](*native)
         return kernel
 

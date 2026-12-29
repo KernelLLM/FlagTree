@@ -970,7 +970,7 @@ def _matrix_suppliers(graph, dot, *, joint):
                 value = tensors[0]['value_id']
 
 
-def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, late, repartition):
+def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, scheduled, repartition):
     geometry = port.get('matrix_geometry')
     if not geometry or len(port['shape']) != 2:
         return
@@ -978,7 +978,7 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
     spans = tuple(m * t for m, t in zip(geometry['instruction_shape'], geometry['tiles_per_warp']))
     useful = [axis for axis, extent in enumerate(port['shape']) if extent > 1]
     lineage = set(op.get('lineage_ids', ()))
-    for placement in _wave_moves(waves, port['shape'], spans, useful) if not late else ():
+    for placement in _wave_moves(waves, port['shape'], spans, useful) if not scheduled else ():
         roots = [(*key, _change_fields(port['encoding'], warpsPerCTA=placement))]
         for other in graph.operations.values():
             if other is op or not lineage.intersection(other.get('lineage_ids', ())):
@@ -991,7 +991,7 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
             if terminals and not repartition:
                 yield Proposal(tuple(roots), 'matrix', 'matrix-parent-fixed-endpoints', isolate=True,
                                witness=tuple(sorted(lineage)))
-    for role in ('mma-lhs', 'mma-rhs') if late else ():
+    for role in ('mma-lhs', 'mma-rhs') if scheduled else ():
         for _, operand in role_ports(op, role):
             loads = flow.producers(operand['value_id'], lambda load, side, index:
                                    any((load['id'], side, index) == k for k, _ in role_ports(load, 'load-value')))
@@ -1015,7 +1015,7 @@ def _matrix_proposals(graph, op, key, port, terminals, flow, shared_sources, *, 
                         if detail in ('thread-grain', 'thread-lane-trade') and encoding and encoding != p['encoding']:
                             yield Proposal(((*source, encoding),), 'matrix', role + '-' + detail,
                                            (op['id'],), True, witness=(op['id'], role, *witness))
-    for terminal in terminals if not late else ():
+    for terminal in terminals if not scheduled else ():
         store = graph.operations[terminal]
         for sink, p in role_ports(store, 'store-value'):
             if not repartition:
@@ -1067,11 +1067,11 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
     ownership = catalog.get('source_ownership', {})
     terminals = ownership.get('matrix_terminals', {})
     stage = catalog.get('candidate_stage', {})
-    late = stage.get('snapshot') == 'late'
+    scheduled = stage.get('snapshot') == 'interfaces'
     waves = stage.get('topology')
     repartition = (waves not in (1, catalog.get('heuristic_original_topology') or waves) and
                    not catalog.get('heuristic_dedicated_matrix'))
-    matrix_stores = set(ownership.get('owned_stores', ())) if 'matrix' in enabled and not late else set()
+    matrix_stores = set(ownership.get('owned_stores', ())) if 'matrix' in enabled and not scheduled else set()
     matrix_inputs = set(ownership.get('owned_loads', ())) if terminals else set()
     shared_sources = {p['value_id']: op['operands'][0]['value_id'] for op in catalog['operations']
                       if op['name'] == 'ttg.local_alloc' and len(op['operands']) == 1 and op['operands'][0].get('tensor')
@@ -1139,7 +1139,7 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
             for encoding, reason in _collective_moves(collective, _axis(op, collective['shape'])):
                 add(collective_key, collective, encoding, 'collective', reason)
         if 'collective' in enabled and op['name'] == 'tt.reduce':
-            if (collective and not late and {'memory', 'handoff'} <= enabled
+            if (collective and not scheduled and {'memory', 'handoff'} <= enabled
                     and not ownership.get('matrix_roots')):
                 yield from reduction_publication(graph, flow, op, _axis(op, collective['shape']))
             for result, output in role_ports(op, 'reduce-result'):
@@ -1162,9 +1162,9 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
         if matrix and 'matrix' in enabled:
             local.extend(_matrix_suppliers(graph, op, joint=True))
             local.extend(_matrix_proposals(graph, op, matrix_key, matrix, terminals.get(op['id'], ()), flow,
-                                           shared_sources, late=late, repartition=repartition))
+                                           shared_sources, scheduled=scheduled, repartition=repartition))
         if ('handoff' in enabled and op['name'] in ('tt.trans', 'ttg.convert_layout', 'ttg.local_load')
-                and (not late or op.get('semantic_roles', {}).get('shared-source'))):
+                and (not scheduled or op.get('semantic_roles', {}).get('shared-source'))):
             for i, port in enumerate(op['results']):
                 if not port.get('tensor') or not graph.uses.get(port['value_id']):
                     continue
@@ -1205,7 +1205,7 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
                 for moved in _wave_moves(partition, port['shape'], spans, useful):
                     add(key, port, _change_fields(port['encoding'], warpsPerCTA=moved), 'wave', 'wave-placement')
             if 'memory' in enabled and memory and stage.get('representation') != 'use-ownership':
-                if late or op['id'] in matrix_stores or op['id'] in matrix_inputs:
+                if scheduled or op['id'] in matrix_stores or op['id'] in matrix_inputs:
                     continue
                 publication = key[1] == 'operand' and bool(op.get('semantic_roles', {}).get('store-value'))
                 for encoding, reason in _layout_bits(port, publication=publication,
@@ -1216,7 +1216,7 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
                                           metadata_ports=metadata_ports):
             local.append(Proposal((tuple(record['request']),), 'record', 'coordinate-projection',
                                   witness=tuple(record['coordinate_source'])))
-    local.extend(interface_probes(graph, enabled, late, catalog=catalog))
+    local.extend(interface_probes(graph, enabled, scheduled, catalog=catalog))
     yield from local
     if {'memory', 'wave'} <= enabled:
         yield from _compensated_tiles(graph, local)
@@ -1224,9 +1224,9 @@ def proposals(catalog, graph, natural, enabled, *, wave_requests=(), deadline=No
         for action in _joint_proposals(graph, local, flow, deadline):
             if action.rule in enabled:
                 yield action
-    if not late and {'handoff', 'memory', 'wave'} <= enabled:
+    if not scheduled and {'handoff', 'memory', 'wave'} <= enabled:
         yield from cohort_probes(graph, flow, collective='collective' in enabled)
-    if late and {'matrix', 'wave', 'shared'} <= enabled:
+    if scheduled and {'matrix', 'wave', 'shared'} <= enabled:
         yield from matrix_strips(graph, flow)
 
 

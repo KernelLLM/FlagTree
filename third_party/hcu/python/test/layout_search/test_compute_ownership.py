@@ -83,7 +83,9 @@ def matrix_fixture(*, paired=False, transpose=False, byte_frontier=False, late=F
     memo = prop.InferenceMemo(infer)
     closure = prop.close_layout_candidates(catalog, memo, domain_cap=None,
         additional_requests=extra)
-    return space.LocalCandidateSpace(catalog, closure, memo, late_pipeline=late)
+    if late:
+        catalog['candidate_stage'] = dict(source='test', snapshot='interfaces', topology=4, representation='identity')
+    return space.LocalCandidateSpace(catalog, closure, memo)
 
 
 class ComputeOwnershipTests(unittest.TestCase):
@@ -228,7 +230,7 @@ class ComputeOwnershipTests(unittest.TestCase):
 
     def test_late_instruction_finite_domain_keeps_policy_distinct_from_actual_owner(self):
         early = matrix_fixture()
-        early.late_matrix_available = True
+        early.interface_matrix_available = True
         plans = list(early.iter_specifications())
         self.assertEqual(plans[0][0], early.baseline)
         self.assertTrue(all(recipe.startswith('planning-baseline') for _, recipe in plans))
@@ -237,7 +239,7 @@ class ComputeOwnershipTests(unittest.TestCase):
         self.assertTrue(claims)
         self.assertTrue(all(claim.scope == 'v35-kernel-policy' and not claim.replacement_available for claim in claims))
         late = matrix_fixture(late=True)
-        late.late_matrix_available = True
+        late.interface_matrix_available = True
         self.assertTrue(list(late.iter_specifications()))
 
 

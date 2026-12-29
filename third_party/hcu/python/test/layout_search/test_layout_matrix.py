@@ -1,4 +1,4 @@
-"""Native matrix contracts for HCU Early and Late candidates."""
+"""Native matrix contracts across scheduling and interface edits."""
 import os
 
 import pytest
@@ -75,7 +75,7 @@ module attributes {"ttg.target" = "hip:gfx936", "ttg.num-warps" = 4 : i32,
     module = ir.parse_mlir_module(str(path), ctx)
     module.context = ctx
     pm = ir.pass_manager(ctx)
-    hcu.layout.add_accelerate_matmul_candidates(pm, 'gfx936', 16, 1, -1)
+    hcu.passes.ttgpuir.add_accelerate_matmul(pm, 'gfx936', 16, 1, -1)
     passes.common.add_canonicalizer(pm)
     pm.run(module, 'mls_candidate')
     assert module.verify()
@@ -96,7 +96,7 @@ module attributes {"ttg.target" = "hip:gfx936", "ttg.num-warps" = 4 : i32,
     assert module.str().count('matrix_load_to_local') == 2
 
 
-@pytest.mark.parametrize('case', ['chain', 'attention', 'late', 'kpack'])
+@pytest.mark.parametrize('case', ['chain', 'attention', 'interfaces', 'kpack'])
 def test_matrix_snapshot_and_suffix(case, tmp_path):
     from triton.backends.hcu.layout_search.compiler import KernelCompiler
     from triton.backends.hcu.layout_search.native import baseline_materialization
@@ -105,8 +105,10 @@ def test_matrix_snapshot_and_suffix(case, tmp_path):
     linked = case in ('chain', 'attention')
     source.write_text(chain(case == 'attention') if linked else MATMUL)
     options = dict(num_warps=4, num_stages=1, matrix_instr_nonkdim=16, kpack=2 if case == 'kpack' else 1)
-    compiler = KernelCompiler(source, options, candidate_mode=True, candidate_cap=0, late_pipeline=case == 'late')
-    dots = [op for op in compiler.catalog['operations'] if op['name'] == 'tt.dot']
+    compiler = KernelCompiler(source, options)
+    interfaces = compiler.scheduled_interfaces if case == 'interfaces' else None
+    catalog = interfaces.catalog if interfaces else compiler.catalog
+    dots = [op for op in catalog['operations'] if op['name'] == 'tt.dot']
     assert len(dots) == (2 if linked else 1)
     if linked:
         assert dots[0]['results'][0]['matrix_geometry']['warps_per_cta'] == [4, 1]
@@ -114,7 +116,7 @@ def test_matrix_snapshot_and_suffix(case, tmp_path):
     from contextlib import nullcontext
     from triton.backends.hcu.layout_search import pipeline
     guard = patch.object(pipeline, 'make_layout_suffix', side_effect=AssertionError("duplicate suffix"))
-    with guard if case == 'late' else nullcontext():
-        result = compiler.prepare_selected_ir(baseline_materialization(compiler.catalog))
+    with guard if case == 'interfaces' else nullcontext():
+        result = compiler.prepare_selected_ir(baseline_materialization(catalog), interfaces=interfaces)
     assert result['certificate']['passed']
     assert 'hcu.layout.frozen' not in result['final_ir']

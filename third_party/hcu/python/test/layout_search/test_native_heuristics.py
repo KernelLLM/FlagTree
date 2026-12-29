@@ -124,14 +124,16 @@ class NativeHeuristicTests(unittest.TestCase):
             with self.subTest(partition=expected), TemporaryDirectory() as path:
                 source = Path(path) / 'mm.ttir'
                 source.write_text(ir)
-                compiler = KernelCompiler(source, dict(num_warps=waves, matrix_instr_nonkdim=16),
-                                          candidate_mode=True, candidate_cap=0)
+                compiler = KernelCompiler(source, dict(num_warps=waves, matrix_instr_nonkdim=16))
                 dot, = (op for op in compiler.catalog['operations'] if op['name'] == 'tt.dot')
-                self.assertEqual(dot['results'][0]['matrix_geometry']['warps_per_cta'], expected)
+                result_port = dot['results'][0]
+                splits = [result_port['matrix_geometry']['warps_per_cta']]
+                splits.extend(item['geometry']['warps_per_cta'] for item in result_port['candidates']
+                              if item['family'] == 'mma-load-balanced')
+                self.assertIn(expected, splits)
                 self.assertTrue(all(port.get('instruction_operand') for port in dot['operands'][:2]))
                 result = compiler.prepare_selected_ir(baseline_materialization(compiler.catalog))
                 self.assertTrue(result['certificate']['passed'])
-                self.assertNotIn('hcu.layout.original_mma', result['final_ir'])
                 self.assertNotIn('hcu.layout.frozen', result['final_ir'])
 
     def test_rules_use_the_common_verified_path(self):

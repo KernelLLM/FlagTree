@@ -87,13 +87,6 @@ void init_hcu_layout(py::module &m) {
   layout.def("clone", [](mlir::ModuleOp module) {
     return mlir::cast<mlir::ModuleOp>(module->clone());
   }, py::arg("module"), py::return_value_policy::take_ownership);
-  layout.def("supports_pointwise_topology", &mlir::triton::gpu::supportsHcuPointwiseTopology,
-             py::arg("module"));
-  layout.def("retarget_pointwise_topology", [](mlir::ModuleOp module, unsigned numWarps) {
-    auto result = mlir::triton::gpu::retargetHcuPointwiseTopology(module, numWarps);
-    if (!result) throw std::invalid_argument(llvm::toString(result.takeError()));
-    return *result;
-  }, py::arg("module"), py::arg("num_warps"), py::return_value_policy::take_ownership);
   layout.def("analyze", [](mlir::ModuleOp module, unsigned maxCandidates, bool emitCandidates) {
     auto result = mlir::triton::gpu::analyzeHcuLayoutModule(module, maxCandidates, emitCandidates);
     if (!result)
@@ -226,11 +219,6 @@ void init_hcu_layout(py::module &m) {
   layout.def("finish_candidate", [](mlir::ModuleOp module) {
     if (auto error = mlir::triton::gpu::finishHcuLayoutCandidate(module))
       throw std::invalid_argument(llvm::toString(std::move(error)));
-  });
-  layout.def("add_accelerate_matmul_candidates",
-             [](mlir::PassManager &pm, const std::string &arch, int instr,
-                int kpack, int force) {
-    pm.addPass(mlir::createHCULayoutAccelerateMatmulPass(arch, instr, kpack, force));
   });
   layout.def("add_fp8_conversions", [](mlir::PassManager &pm) {
     pm.addPass(mlir::createHCULayoutFp8ConversionsPass());

@@ -120,7 +120,7 @@ class JointTrials:
             for rank, pair in rows:
                 if pair != witness:
                     selected.remove(pair)
-                    groups[rank[:2], site, edit.waves, edit.late, edit.goal, edit.direction].add(pair)
+                    groups[rank[:2], site, edit.waves, edit.scheduled, edit.goal, edit.direction].add(pair)
         if len(selected) >= DOMAIN_SIZE:
             return None
 
@@ -217,7 +217,7 @@ class JointTrials:
                 self.check()
                 edit = self.edits[key]
                 g = edit.geometry
-                if (edit.late or edit.mode != 'identity' or g.reductions or g.matrices or
+                if (edit.scheduled or edit.mode != 'identity' or g.reductions or g.matrices or
                         g.protocols or not edit.payload or not (edit.packet_local or edit.baseline)):
                     continue
                 if any(b.replicas != 1 or not b.site.bits or not b.packet_span for b in edit.payload):

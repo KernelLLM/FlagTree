@@ -211,7 +211,7 @@ def operand_publications(space, candidate):
     Restore the two distinct interfaces separately, only on their actual
     dataflow paths and only with known native relations.
     """
-    if (space.late_pipeline or space.original_wave != 1 or space.catalog['num_warps'] != 1
+    if (space.scheduled or space.original_wave != 1 or space.catalog['num_warps'] != 1
             or space.catalog.get('structural_mode') != 'identity'
             or not {'matrix', 'memory', 'handoff'} <= space.enabled):
         return

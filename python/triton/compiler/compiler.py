@@ -272,10 +272,6 @@ def compile(src, target=None, options=None, _env_vars=None):
     raw_options = dict(options or dict(), **extra_options)
     _flagprism.apply_compile_options(raw_options)
     options = backend.parse_options(raw_options)
-    layout_options = None
-    if (knobs.enable_layout_tuning and not ir_source
-            and (target.backend, target.arch, target.warp_size) == ("hip", "gfx936", 64)):
-        layout_options = options
     # create cache manager
     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
     key = get_cache_key(src, backend, options, env_vars=env_vars)
@@ -299,7 +295,7 @@ def compile(src, target=None, options=None, _env_vars=None):
     always_compile = knobs.compilation.always_compile
     if not always_compile and metadata_path is not None:
         # cache hit!
-        res = CompiledKernel(src, metadata_group, hash, options=layout_options)
+        res = CompiledKernel(src, metadata_group, hash)
         if compilation_listener:
             compilation_listener(
                 src=src,
@@ -433,7 +429,7 @@ def compile(src, target=None, options=None, _env_vars=None):
         compilation_listener(src=src, metadata=metadata, metadata_group=metadata_group, times=timer.end(),
                              cache_hit=False)
     # return handle to compiled kernel
-    return CompiledKernel(src, metadata_group, hash, options=layout_options)
+    return CompiledKernel(src, metadata_group, hash)
 
 
 def make_backend(target: GPUTarget) -> BaseBackend:
@@ -480,7 +476,7 @@ class CompiledKernel:
     launch_enter_hook = knobs.runtime.launch_enter_hook
     launch_exit_hook = knobs.runtime.launch_exit_hook
 
-    def __init__(self, src, metadata_group, hash, *, options=None):
+    def __init__(self, src, metadata_group, hash):
         from collections import namedtuple
         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
         metadata = json.loads(metadata_path.read_text())
@@ -500,10 +496,6 @@ class CompiledKernel:
         backend = make_backend(self.metadata.target)
         self.packed_metadata = backend.pack_metadata(self.metadata)
         self.src = src
-        if options is not None:
-            # Explicit HCU preparation may capture an already-compiled JIT
-            # specialization. JSON cannot preserve tuple/list distinctions.
-            self.options = options
         self.hash = hash
         self.name = self.metadata.name
         # stores the text of each level of IR that was generated during compilation
@@ -555,21 +547,15 @@ class CompiledKernel:
                 raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))
         if knobs.runtime.kernel_load_start_hook is not None:
             knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
-
-        def check_threads(max_threads):
-            threads = self.metadata.num_warps * self.metadata.target.warp_size
-            if threads > max_threads and self.metadata.target.backend != "maca":  # flagtree metax
-                raise_(OutOfResources(threads, max_threads, "threads"))
-
-        self._load_binary(kernel_driver.utils, device, check_threads)
+        # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
+        self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = kernel_driver.utils.load_binary(
+            self.name, self.kernel, self.metadata.shared, device)
+        warp_size = self.metadata.target.warp_size
+        if self.metadata.num_warps * warp_size > self.n_max_threads \
+            and self.metadata.target.backend != "maca":  # flagtree metax
+            raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
         if knobs.runtime.kernel_load_end_hook is not None:
             knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
-
-    def _load_binary(self, utils, device, check_threads):
-        # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
-        self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = utils.load_binary(
-            self.name, self.kernel, self.metadata.shared, device)
-        check_threads(self.n_max_threads)
 
     @property
     def run(self):

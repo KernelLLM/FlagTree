@@ -25,9 +25,9 @@ def _ordinary_bundle(reference, compiled, warps, deadline):
         artifact = reference.bundle.artifacts[call.id]
         if original.metadata.num_warps != warps:
             if original.hash not in unique:
-                options = dict(original.options.__dict__, num_warps=warps)
+                options = dict(export.source.options, num_warps=warps)
                 kernel = triton.compile(original.src, target=original.metadata.target, options=options)
-                _, parsed = official_specialization(kernel)
+                _, parsed = official_specialization(kernel, options)
                 if kernel.metadata.num_warps != warps or parsed != options:
                     raise UnsupportedScope('Ordinary compilation changed the requested launch options')
                 directory = root / call.id

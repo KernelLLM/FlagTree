@@ -108,7 +108,7 @@ def _goal(geometry, mode, rule):
 class Edit:
     """One prospective physical edit, before joining it to other calls."""
     waves: int
-    late: bool
+    scheduled: bool
     mode: str
     geometry: Geometry
     rule: str
@@ -346,13 +346,13 @@ class Edit:
             # matrix/collective boundary, keep the post-pipeline exchanges
             # and LDS variants that fit within one pass over the inputs.
             if self.row_tiles:
-                if not self.late:
+                if not self.scheduled:
                     return self.baseline
                 if self.mode == 'identity':
                     return not g.accumulator_exchange or self.direct
                 reads = [b for b in g.memory if b.site.role == 'load-value']
                 return sum(g.cuts) <= sum(b.site.size for b in reads) and sum(b.changed for b in reads) <= 1
-            if self.late:
+            if self.scheduled:
                 return self.mode == 'identity' and self.direct and not g.accumulator_exchange
             if self.direct:
                 return True
@@ -426,7 +426,7 @@ def dominated_transfer(edit, natural):
 
 def local_reason(edit, natural):
     """Classify unproductive interactions without identifying the algorithm."""
-    if edit.baseline and edit.mode == 'identity' and not edit.late:
+    if edit.baseline and edit.mode == 'identity' and not edit.scheduled:
         return None
     if dominated_transfer(edit, natural):
         return 'replicated-transfer'
@@ -445,7 +445,7 @@ def local_reason(edit, natural):
         return 'accumulator-capacity'
     if edit.direct:
         return None
-    if not original and edit.waves not in edit.issue_waves and edit.late and not edit.geometry.strided_writes:
+    if not original and edit.waves not in edit.issue_waves and edit.scheduled and not edit.geometry.strided_writes:
         return 'secondary-late'
     if not original and current > words and current >= capacity:
         return 'replicated-accumulator'

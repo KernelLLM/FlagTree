@@ -1,4 +1,5 @@
 #include "HCULayout/LayoutPlanning.h"
+#include "third_party/hcu/lib/TritonHCUGPUToLLVM/Utility.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Analysis/Utility.h"
@@ -1392,6 +1393,33 @@ void addMmaLoadAlternatives(CandidateSet &set, RankedTensorType type,
                 current.getElementBitWidth(), current.getMmacLayout()),
             family, type.getRank());
   };
+  // The official encoding is already the natural candidate. Offer one
+  // balanced partition for an independent instruction, keeping its complete
+  // instruction and operand contract. Never retile a chain independently.
+  if (auto op = dyn_cast<triton::DotOp>(dot);
+      op && !::mlir::LLVM::HCU::isChainDotHead(op) &&
+      !::mlir::LLVM::HCU::isChainDotTail(op)) {
+    int64_t rows = llvm::divideCeil(type.getDimSize(0), granule[0]);
+    int64_t cols = llvm::divideCeil(type.getDimSize(1), granule[1]);
+    unsigned bestRow = 1;
+    int64_t bestCoverage = -1, bestLong = 1, bestShort = 1;
+    for (unsigned row = 1; row <= waves; row *= 2) {
+      unsigned col = waves / row;
+      int64_t coverage = std::min<int64_t>(rows, row) * std::min<int64_t>(cols, col);
+      int64_t m = llvm::divideCeil(rows, int64_t(row)) * granule[0];
+      int64_t n = llvm::divideCeil(cols, int64_t(col)) * granule[1];
+      // Visit M factors in ascending order, preferring the larger on a tie.
+      if (coverage > bestCoverage ||
+          (coverage == bestCoverage &&
+           std::max(m, n) * bestShort <= bestLong * std::min(m, n))) {
+        bestRow = row;
+        bestCoverage = coverage;
+        bestLong = std::max(m, n);
+        bestShort = std::min(m, n);
+      }
+    }
+    emit(bestRow, "mma-load-balanced");
+  }
   // One choice follows useful M coverage, the other follows useful N
   // coverage. CandidateSet merges physically identical source expressions.
   if (hasGlobalLoadProducer(dot->getOperand(0)) || hasGlobalLoadProducer(dot->getOperand(1))) {
@@ -1489,34 +1517,6 @@ bool isTensorIndexProducer(Value value) {
 
 bool isAddressExtremaReduction(triton::ReduceOp reduce) {
   return isIntegerExtremaReduction(reduce) && isTensorIndexProducer(reduce->getResult(0));
-}
-
-// Retain the original matrix heuristic only on a genuine quality tie. This
-// supplies the alternate orientation for rectangular work (e.g. 32x64), not
-// every possible factorization or an idle-warp alternative.
-bool tiedMmaHeuristics(RankedTensorType type, AMDMfmaEncodingAttr current,
-                       AMDMfmaEncodingAttr original) {
-  if (type.getRank() != 2 || current.getWarpsPerCTA().size() != 2 ||
-      original.getWarpsPerCTA().size() != 2) return false;
-  SmallVector<int64_t> granule{current.getInstrShape()[0], current.getInstrShape()[1]};
-  if (!current.getTilesPerWarp().empty())
-    for (unsigned axis = 0; axis < 2; ++axis) granule[axis] *= current.getTilesPerWarp()[axis];
-  int64_t rows = llvm::divideCeil(type.getDimSize(0), granule[0]);
-  int64_t cols = llvm::divideCeil(type.getDimSize(1), granule[1]);
-  // Even a numerical aspect tie must not revive unnecessary column warps.
-  // When the instruction already covers N, duplicate work along M instead.
-  if (original.getWarpsPerCTA()[1] > cols && current.getWarpsPerCTA()[1] <= cols)
-    return false;
-  auto score = [&](AMDMfmaEncodingAttr mma) {
-    auto warps = mma.getWarpsPerCTA();
-    int64_t useful = std::min<int64_t>(rows, warps[0]) * std::min<int64_t>(cols, warps[1]);
-    int64_t m = llvm::divideCeil(rows, int64_t(warps[0])) * granule[0];
-    int64_t n = llvm::divideCeil(cols, int64_t(warps[1])) * granule[1];
-    return std::make_tuple(useful, std::max(m, n), std::min(m, n));
-  };
-  auto [a, longA, shortA] = score(current);
-  auto [b, longB, shortB] = score(original);
-  return a == b && longA * shortB == longB * shortA;
 }
 
 // Follow only shape/axis-preserving pointwise transfers. A matrix consumer
@@ -1665,75 +1665,6 @@ std::string hcuLayoutModuleFingerprint(ModuleOp module) {
   hash.update(text);
   auto bytes = hash.final();
   return llvm::toHex(ArrayRef<uint8_t>(bytes), true);
-}
-
-bool supportsHcuPointwiseTopology(ModuleOp module) {
-  auto target = module->getAttrOfType<StringAttr>("ttg.target");
-  auto lanes = module->getAttrOfType<IntegerAttr>("ttg.threads-per-warp");
-  auto ctas = module->getAttrOfType<IntegerAttr>("ttg.num-ctas");
-  if (!target || target.getValue() != "hip:gfx936" || !lanes || lanes.getInt() != 64 ||
-      (ctas && ctas.getInt() != 1)) return false;
-  bool supported = true;
-  auto checkType = [&](Type type) {
-    if (auto tensor = dyn_cast<RankedTensorType>(type)) {
-      auto blocked = dyn_cast_or_null<BlockedEncodingAttr>(tensor.getEncoding());
-      supported &= tensor.getRank() == 1 && blocked && blocked.getRank() == 1;
-      if (auto pointer = dyn_cast<triton::PointerType>(tensor.getElementType()))
-        supported &= pointer.getAddressSpace() != 3;
-    } else if (auto pointer = dyn_cast<triton::PointerType>(type)) {
-      supported &= pointer.getAddressSpace() != 3 && pointer.getPointeeType().isIntOrFloat();
-    } else {
-      supported &= type.isIntOrFloat() || type.isIndex();
-    }
-  };
-  module.walk([&](Operation *op) {
-    StringRef name = op->getName().getStringRef();
-    bool pointwise = name.starts_with("arith.") || name.starts_with("math.") ||
-        isa<ModuleOp, triton::FuncOp, triton::ReturnOp, LoadOp, StoreOp, AddPtrOp,
-            SplatOp, MakeRangeOp, ConvertLayoutOp, GetProgramIdOp, GetNumProgramsOp,
-            scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp, scf::ConditionOp,
-            cf::BranchOp, cf::CondBranchOp,
-            triton::hcugpu::BufferLoadOp, triton::hcugpu::BufferStoreOp>(op);
-    supported &= pointwise;
-    for (Type type : op->getOperandTypes()) checkType(type);
-    for (Type type : op->getResultTypes()) checkType(type);
-    for (Region &region : op->getRegions())
-      for (Block &block : region)
-        for (BlockArgument argument : block.getArguments()) checkType(argument.getType());
-  });
-  return supported;
-}
-
-llvm::Expected<ModuleOp> retargetHcuPointwiseTopology(ModuleOp module, unsigned numWarps) {
-  if (!numWarps || numWarps > 16 || !llvm::isPowerOf2_32(numWarps) ||
-      !supportsHcuPointwiseTopology(module))
-    return llvm::createStringError(llvm::inconvertibleErrorCode(),
-        "Encoded topology changes require rank-one Blocked pointwise gfx936/Wave64 IR");
-  OwningOpRef<ModuleOp> clone(cast<ModuleOp>(module->clone()));
-  // Rank one has one warp factor: preserve SPT, ordered lane bits and CTA
-  // ownership, and replace only that factor. Shape, dtype, SSA, masks, scalar
-  // loop fields and every memory operation remain unchanged. Implicit
-  // registers cover coordinates no longer owned by warps (or vice versa).
-  AttrTypeReplacer replacer;
-  replacer.addReplacement([&](BlockedEncodingAttr encoding) -> Attribute {
-    if (encoding.getRank() != 1) return encoding;
-    return BlockedEncodingAttr::get(module.getContext(), encoding.getSizePerThread(),
-        encoding.getThreadsPerWarp(), {numWarps}, encoding.getOrder(), encoding.getCTALayout());
-  });
-  replacer.recursivelyReplaceElementsIn(*clone, /*replaceAttrs=*/true,
-                                      /*replaceLocs=*/false, /*replaceTypes=*/true);
-  // Constant payloads are inherent properties, not ordinary discardable
-  // attributes visited by AttrTypeReplacer. Reshape only their encoded type;
-  // element shape/type and the exact stored bit pattern are unchanged.
-  (*clone).walk([&](arith::ConstantOp constant) {
-    auto type = dyn_cast<RankedTensorType>(constant.getType());
-    auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
-    if (type && dense) constant.setValueAttr(dense.reshape(type));
-  });
-  (*clone)->setAttr("ttg.num-warps", IntegerAttr::get(IntegerType::get(module.getContext(), 32), numWarps));
-  if (failed(verify(*clone)))
-    return llvm::createStringError(llvm::inconvertibleErrorCode(), "Retargeted pointwise snapshot failed verification");
-  return clone.release();
 }
 
 llvm::Expected<ModuleOp> prepareHcuLayoutModule(ModuleOp module) {
@@ -2528,9 +2459,6 @@ static llvm::Expected<std::string> layoutCatalog(ModuleOp module, unsigned maxCa
               addMmaLoadAlternatives(set, type, current, op, numWarps);
               if (auto reduce = pointwiseReductionUser(value))
                 addReductionAlternatives(set, type, reduce, numWarps);
-              if (auto original = op->getAttrOfType<AMDMfmaEncodingAttr>("hcu.layout.original_mma"))
-                if (tiedMmaHeuristics(type, current, original))
-                  set.add(original, "mma-original-heuristic-tie", type.getRank());
             } else if (indexSource && type.getRank() == 1) {
               // A tensor index can inherit a data consumer's warp split.
               // Keep ONE native contiguous index-load heuristic as a common

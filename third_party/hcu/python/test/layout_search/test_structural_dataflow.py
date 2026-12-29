@@ -124,7 +124,7 @@ class StructuralDataflowTests(unittest.TestCase):
 
     def test_co_producer_grains_are_zipped_not_cartesian(self):
         obj = space([load('a', 'av'), load('b', 'bv')])
-        obj.late_pipeline = False; obj.statistics = {'co_producer_proposals': 0}
+        obj.scheduled = False; obj.statistics = {'co_producer_proposals': 0}
         obj.structural_cohorts = [(('a', 'b'), ('dot',))]
         obj.roots = []; obj.root_recipes = {}; obj.source_intents = {}
         for width in (1, 2, 4, 8, 16):

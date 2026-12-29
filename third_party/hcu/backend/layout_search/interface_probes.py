@@ -284,18 +284,18 @@ def _writer_moves(op, readers, graph=None):
                        witness=(k, width))
 
 
-def interface_probes(graph, enabled, late, *, catalog=None):
+def interface_probes(graph, enabled, scheduled, *, catalog=None):
     from .structural_search import AllocationIndex
     segments = defaultdict(dict)
-    index = AllocationIndex(catalog or graph.catalog) if late and 'matrix' in enabled else None
+    index = AllocationIndex(catalog or graph.catalog) if scheduled and 'matrix' in enabled else None
     for op in graph.operations.values():
-        if not late and 'matrix' in enabled and op['name'] == 'ttg.convert_layout':
+        if not scheduled and 'matrix' in enabled and op['name'] == 'ttg.convert_layout':
             yield from _matrix_publication(graph, op)
-        if 'handoff' in enabled and not late:
+        if 'handoff' in enabled and not scheduled:
             yield from _narrow_handoffs(graph, op)
         if index and op['name'] in ('ttg.local_alloc', 'ttg.local_store'):
             yield from _writer_moves(op, index.packing_readers(op['id']), graph)
-        if late or not global_memory(op):
+        if scheduled or not global_memory(op):
             continue
         access = op.get('memory_access', {})
         for key, port in data_ports(op):

@@ -55,7 +55,8 @@ class CandidateSpaceTests(unittest.TestCase):
             return {'schema': 'hcu-local-layout-config.v1', 'block_arguments': {},
                     'configurations': [{'id': operation, 'operands': [encoding], 'results': [encoding]}]}
         memo = p.InferenceMemo(infer); closure = p.close_layout_candidates(catalog, memo, domain_cap=None)
-        space = s.LocalCandidateSpace(catalog, closure, memo, late_pipeline=True)
+        stage = dict(source='test', snapshot='interfaces', topology=4, representation='identity')
+        space = s.LocalCandidateSpace(dict(catalog, candidate_stage=stage), closure, memo)
         plans = list(space.iter_specifications())
         self.assertEqual(len(plans), 2)
         self.assertEqual(plans[0][0], space.baseline)
@@ -178,7 +179,7 @@ class CandidateSpaceTests(unittest.TestCase):
         compiler_module=importlib.import_module(PACKAGE_NAME+'.compiler')
         catalog,_,_=fixture(1)
         compiler=compiler_module.KernelCompiler.__new__(compiler_module.KernelCompiler)
-        compiler.original_pipeline=True;compiler.catalog=catalog;compiler.context=object()
+        compiler.is_baseline=True;compiler.catalog=catalog;compiler.context=object()
         compiler.planning=SimpleNamespace(verify=lambda:True)
         def clone(module):return SimpleNamespace(verify=lambda:True)
         def forbidden(*args):raise AssertionError('prefix rewriter must not run on final baseline')
@@ -391,7 +392,7 @@ class CandidateCollectionTests(unittest.TestCase):
             plan = next(iter(pool.iter_kernel_plans()))
             original = pool.variants[plan.id]
             context = SimpleNamespace(structural_mode='identity', normalization_supported=True)
-            space = SimpleNamespace(late_pipeline=True)
+            space = SimpleNamespace(scheduled=True)
             pending = {}
             for revision in ('build-one', 'build-two'):
                 variant = replace(original, plan=replace(plan, compilation_identity=revision))
@@ -430,10 +431,8 @@ class CandidateCollectionTests(unittest.TestCase):
     def test_equivalent_plans_keep_their_representative_without_writing_alias_files(self):
         with tempfile.TemporaryDirectory() as root, self.make(root) as pool:
             source = pool.sources['call0']
-            ir = Path(root) / 'materialized.ttgir'
-            ir.write_bytes(b'common verified IR')
-            proof = dict(native_materialization_verified=True, materialized_ttgir=str(ir),
-                         materialized_sha256=a.file_sha256(ir), codegen_context='same', continuation='final-ttgir')
+            from test_verified_candidates import verified_receipt
+            proof = verified_receipt(root, 'same', 'common verified IR')
             generate = pool._context_variants
 
             def equivalent(*args, **kwargs):
@@ -538,7 +537,7 @@ class CandidateCollectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, self.make(root) as pool:
             source = next(iter(pool.sources.values()))
             space, ctx, options = pool.spaces[source.id][0]
-            ctx.verification_supported = ctx.late_pipeline = True
+            ctx.verification_supported = ctx.scheduled = True
             ctx.shared = SimpleNamespace(empty_factories={})
             ctx.structural_mode = 'shared-interfaces'
             spec = space.baseline

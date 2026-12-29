@@ -20,7 +20,7 @@ def variant(name, waves=4, *, mode='identity', late=False, tag='test', argument=
                                 (contracts.PortChoice('op0', (), ('#data',)),), ('op0',),
                                 block_argument_encodings=(('arg0', argument),))
     return candidates.CandidateVariant(plan, {}, None, {'num_warps': waves}, name,
-                                       structural_mode=mode, late_pipeline=late,
+                                       structural_mode=mode, scheduled=late,
                                        native_verification={'final_layout_verified': True})
 
 
@@ -137,7 +137,7 @@ class OperatorAdmissionTests(unittest.TestCase):
         # 8 x 8 lies exactly on the threshold. Distinct snapshots cannot be pooled.
         boundary = [row for row in rows if max(edges[row.plan.id]) < 8]
         self.assertFalse(deferred(boundary, actions=actions))
-        mixed = [replace(row, late_pipeline=True) if row not in boundary else row for row in rows]
+        mixed = [replace(row, scheduled=True) if row not in boundary else row for row in rows]
         self.assertFalse(deferred(mixed, actions=actions))
 
     def test_irregular_graph_covers_unmatched_endpoints(self):

@@ -79,7 +79,7 @@ def decide(samples_main, samples_model):
 
 
 def replay_graph(invoke, snapshot, stream, *, keepalive=()):
-    from ..module_lifetime import capture_graph
+    from .module_lifetime import capture_graph
     snapshot.restore()
     stream.synchronize()
     return capture_graph(invoke, stream=stream, keepalive=keepalive)

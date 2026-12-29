@@ -88,8 +88,8 @@ def _split_atomic_protocol(roots, counts, source_families):
 class LocalCandidateSpace(CandidateSpace):
     """Complete ordered requests and explicit replays against one frozen graph."""
 
-    def __init__(self, catalog, closure, inference=None, *, late_pipeline=False, deadline=None):
-        super().__init__(catalog, closure, inference, late_pipeline=late_pipeline, deadline=deadline)
+    def __init__(self, catalog, closure, inference=None, *, deadline=None):
+        super().__init__(catalog, closure, inference, deadline=deadline)
         base = self.graph.canonical_assignments
         self.local_domains = {key: {_configuration_key(value): value} for key, value in base.items()}
         for config in self.checked_configurations():
@@ -503,9 +503,9 @@ class LocalCandidateSpace(CandidateSpace):
             return (('structured:mma-replication-boundary',
                      PropagationPolicy(preserve_other_anchors=True)),)
         base = (('cross-anchor', PropagationPolicy()),)
-        if self.late_pipeline:
+        if self.scheduled:
             # A final-pipeline MMA source retains its actual global/shared
-            # interfaces. Early memory sources already explore those sides.
+            # interfaces. Planning memory sources already explore those sides.
             return (('retain-matrix-shared', PropagationPolicy(
                 preserve_global_loads=True, preserve_blocked_shared_loads=True)),)
         # A boundary is a property of the source's corridor. Use its complete
@@ -515,7 +515,7 @@ class LocalCandidateSpace(CandidateSpace):
                               for op in preserve if op != root[0]}))
         extra = ((('structured:joint-boundary', PropagationPolicy(preserve_operations=union)),)
                  if union else ())
-        if families and all(adapt_family(family).kind == SourceKind.MATRIX and adapt_family(family).parameters[:1] in {('load',), ('original',)} for family in families):
+        if families and all(adapt_family(family).kind == SourceKind.MATRIX and adapt_family(family).parameters[:1] == ('load',) for family in families):
             # A coverage-oriented MMA source has one actual producer/chain
             # interface. Keep its joint boundary or propagate through it;
             # independent global/shared/next-dot frontier subsets add no
@@ -720,7 +720,7 @@ class LocalCandidateSpace(CandidateSpace):
         for op in self.catalog['operations']:
             if self.deadline is not None:
                 check_deadline(self.deadline)
-            if self.late_pipeline and op['kind'] not in ('coupled-compute', 'soft-memory') and not op.get('layout_mutable'): continue
+            if self.scheduled and op['kind'] not in ('coupled-compute', 'soft-memory') and not op.get('layout_mutable'): continue
             if op['kind'] not in ('soft-memory', 'reduction-input', 'coupled-compute') and not op.get('layout_mutable'):
                 continue
             ordinal = ordinals.get(op['kind'], 0); ordinals[op['kind']] = ordinal + 1
@@ -747,7 +747,7 @@ class LocalCandidateSpace(CandidateSpace):
                             omissions['interface-owned:' + family] = omissions.get('interface-owned:' + family, 0) + 1
                             self.facts.omitted('source-domain', op['id'], owner='finite-source-policy', evidence=(family, encoding))
                             continue
-                        if self.late_pipeline and op['kind'] == 'soft-memory' and adapt_family(family).kind != SourceKind.COMPUTE_AXIS:
+                        if self.scheduled and op['kind'] == 'soft-memory' and adapt_family(family).kind != SourceKind.COMPUTE_AXIS:
                             continue
                         if adapt_family(family).kind in (SourceKind.MATRIX_BYTE, SourceKind.COORDINATE, SourceKind.METADATA):
                             continue  # These are joint interfaces, never independent per-port roots.
@@ -764,7 +764,7 @@ class LocalCandidateSpace(CandidateSpace):
                                 self.facts.omitted('compute-owned-source', op['id'], evidence=(family, encoding))
                                 continue
                         geometry = port.get('matrix_geometry', {})
-                        if self.late_pipeline and encoding == port['encoding'] and geometry:
+                        if self.scheduled and encoding == port['encoding'] and geometry:
                             n = geometry['instruction_shape'][1]
                             tiles = geometry.get('tiles_per_warp', ())
                             if tiles: n *= tiles[1]
@@ -837,7 +837,7 @@ class LocalCandidateSpace(CandidateSpace):
         return tuple((tuple(names), policy) for names, policy in unique.values())
 
     def _joint_producer_roots(self):
-        if self.late_pipeline:
+        if self.scheduled:
             return
         by_family = {}
         for root, _ in self.roots:
@@ -887,7 +887,7 @@ class LocalCandidateSpace(CandidateSpace):
 
     def _native_transport_group(self, family, ports):
         """Resolve each ambiguous supplier against its own original parent."""
-        if (not self.late_pipeline or self.catalog.get('num_warps') != self.original_wave
+        if (not self.scheduled or self.catalog.get('num_warps') != self.original_wave
                 or sum(len(options) > 1 for options in ports.values()) < 2):
             return ()
         matches = {}
@@ -1025,7 +1025,7 @@ class LocalCandidateSpace(CandidateSpace):
         consumer can nevertheless vary its complete, Native-validated IO
         interface; metadata ownership does not freeze a scan to scalar grain.
         """
-        if self.late_pipeline:
+        if self.scheduled:
             return
         def memory(op, role):
             return op.get('kind') == 'soft-memory' and op.get('semantic_roles', {}).get(role) and not (
@@ -1071,7 +1071,7 @@ class LocalCandidateSpace(CandidateSpace):
         Natural compute with uniform or per-dtype IO closes the independent
         producer subexperiments without a Cartesian product across sums.
         """
-        if self.late_pipeline:
+        if self.scheduled:
             return
         by_family = {}
         sums = {}
@@ -1254,13 +1254,13 @@ class LocalCandidateSpace(CandidateSpace):
                 sources = counter_sources.setdefault(root[:3], {})
                 for family in source_families:
                     sources.setdefault(family, []).append(root)
-            if self.late_atomic_available and source_families <= {
+            if self.interface_atomic_available and source_families <= {
                     'natural-anchor', 'atomic-field-subgroup', 'atomic-producer-interface'}:
                 # Producer ownership is a source-SSA interface; field ownership
                 # is a final shared-storage interface. Their owning phases
                 # supply the native contracts, rather than multiplying both
                 # complete strategies by both planning snapshots.
-                omitted = self.late_pipeline and not field or not self.late_pipeline and source_families == {'atomic-field-subgroup'}
+                omitted = self.scheduled and not field or not self.scheduled and source_families == {'atomic-field-subgroup'}
                 if omitted:
                     counts = self.statistics['ownership_source_omissions']
                     counts['atomic-protocol-phase-owner'] = counts.get('atomic-protocol-phase-owner', 0) + 1
@@ -1359,7 +1359,7 @@ class LocalCandidateSpace(CandidateSpace):
         These groups are simultaneous choices, NOT value/alias equivalences.
         Every member retains its own address, mask, SSA and control fields.
         """
-        if self.late_pipeline:
+        if self.scheduled:
             return
         # Multiple complete sums in the same structured phase can share a
         # reduction-input strategy while retaining their independent IO grain.
@@ -1602,7 +1602,7 @@ class LocalCandidateSpace(CandidateSpace):
         templates derived from the proven field axis and element width. All
         requests re-enter native propagation; no operation is patched later.
         """
-        if not self.packing or self.late_pipeline:
+        if not self.packing or self.scheduled:
             return
         indexed = {}
         for root, _ in self.roots:
@@ -1693,8 +1693,8 @@ class LocalCandidateSpace(CandidateSpace):
         protocol = any(op.get('layout_mutable') for op in self.catalog['operations'])
         instruction_owned = bool(self.ownership['matrix_roots'])
         typed_view = self.catalog.get('structural_mode') in ('use-ownership', 'scalar-views')
-        if instruction_owned and not self.late_pipeline and self.late_matrix_available:
-            self.statistics['ownership_source_omissions']['late-instruction-interface-owner'] = len(self.roots)
+        if instruction_owned and not self.scheduled and self.interface_matrix_available:
+            self.statistics['ownership_source_omissions']['scheduled-instruction-interface-owner'] = len(self.roots)
             return
         typed_stage_proposals = tuple(self._typed_stage_roots()) if not protocol else ()
         collective_proposals = tuple(self._collective_transport_roots())
@@ -1715,11 +1715,11 @@ class LocalCandidateSpace(CandidateSpace):
                 # memory/reduction experiment duplicates the identity graph.
                 omitted('typed-stage-view-owner')
                 continue
-            if not self.late_pipeline and self.late_matrix_available and root[0] in self.ownership['matrix_roots']:
+            if not self.scheduled and self.interface_matrix_available and root[0] in self.ownership['matrix_roots']:
                 # Use the actual lowered instruction corridor when discovery
-                # supplies it. Encoded/standalone snapshots without a later
+                # supplies it. Planning snapshots without a matching
                 # planning stage must retain their matrix sources.
-                omitted('late-instruction-owner')
+                omitted('scheduled-instruction-owner')
                 continue
             if self.graph.operations[root[0]].get('layout_mutable'):
                 continue  # Atomic protocols below coordinate the real update/scatter domains.
@@ -1743,7 +1743,7 @@ class LocalCandidateSpace(CandidateSpace):
             if root[0] in self.ownership['matrix_roots']:
                 port = self.graph.port(*root[:3])
                 lineage = tuple(sorted(self.graph.operations[root[0]].get('lineage_ids', ())))
-                if self.late_pipeline and lineage:
+                if self.scheduled and lineage:
                     # One logical source dot may lower to multiple instructions.
                     # Coordinate each member's OWN validated request, rather
                     # than treating every split accumulator as a free source.
@@ -1767,7 +1767,7 @@ class LocalCandidateSpace(CandidateSpace):
                        port.get('element_type'), self.physical.port_key(port, root[3]))
                 partials.setdefault(key, []).append(root)
                 continue
-            if self.graph.operations[root[0]]['kind'] == 'soft-memory' and not self.late_pipeline:
+            if self.graph.operations[root[0]]['kind'] == 'soft-memory' and not self.scheduled:
                 families = self._source_families(root)
                 primitive = {family for family in families if family == 'natural-anchor' or
                              adapt_family(family).kind in (SourceKind.TRANSPORT, SourceKind.TRANSPORT_ORDER)}
@@ -1782,7 +1782,7 @@ class LocalCandidateSpace(CandidateSpace):
             structured = (any(d.kind in structural_kinds or d.guided for d in descriptors) and
                           all(d.kind in structural_kinds | {SourceKind.NATURAL} or d.guided for d in descriptors))
             root_policies = self._policies_for_root(root)
-            if structured and not self.late_pipeline:
+            if structured and not self.scheduled:
                 port = self.graph.port(*root[:3])
                 corridor = None if self.graph.operations[root[0]]['kind'] == 'soft-memory' else \
                     self.dataflow.component(port.get('value_id'))
@@ -1825,7 +1825,7 @@ class LocalCandidateSpace(CandidateSpace):
         for root, peers, recipes, root_policies in individual:
             key = self.physical.request_key(root)[-1]
             memory = self.graph.memory_peers.get(root[:3], ())
-            if not self.late_pipeline and memory and key[0] == 'physical':
+            if not self.scheduled and memory and key[0] == 'physical':
                 component = self.dataflow.component(self.graph.port(*root[:3]).get('value_id'))
                 memory = tuple(peer for peer in memory if
                     self.dataflow.component(self.graph.port(*peer).get('value_id')) == component)
@@ -1934,7 +1934,7 @@ class LocalCandidateSpace(CandidateSpace):
         peers = list(cohort)
         if root[0] in self.ownership['matrix_roots']:
             peers.extend(self.index_requests)
-        if self.late_pipeline:
+        if self.scheduled:
             lineage = set(self.graph.operations[root[0]].get('lineage_ids', ()))
             for other, _ in self.roots:
                 if other != root and other[1:] == root[1:] and lineage.intersection(
@@ -1967,7 +1967,7 @@ class LocalCandidateSpace(CandidateSpace):
         aliases = tuple(p.rule + ':' + p.reason for p in (action, *action.origins))
         intent = TemplateIntent(VariantKey(TemplateKind.STRUCTURAL if len(action.roots) > 1 else TemplateKind.TRANSPORT,
             aliases[0], parameters=(action.roots, frozen(action.witness), frozen(asdict(action.policy))),
-            representation=mode, snapshot='late' if self.late_pipeline else 'early'),
+            representation=mode, snapshot='interfaces' if self.scheduled else 'planning'),
             BoundaryContract(closed=True, coordinate=False, pins=action.roots, fixed_operations=action.preserve,
                              required_steps=('propagate',)))
         self.template_variants.add(intent.variant)
@@ -2020,7 +2020,7 @@ class LocalCandidateSpace(CandidateSpace):
                     spec = self._canonical_sum_frontier(spec, action.roots)
                     if spec is None:
                         continue
-                prefix = 'post-pipeline:' if self.late_pipeline else ''
+                prefix = 'post-pipeline:' if self.scheduled else ''
                 attribution = self._root_attribution(action.roots).via(BY_CODE[action.rule])
                 matrix = root[0] in self.ownership['matrix_roots']
                 if matrix:
@@ -2044,12 +2044,12 @@ class LocalCandidateSpace(CandidateSpace):
         """Two observed joint interfaces, not every producer/sink subset."""
         selected = {request[0] for request in (root, *cohort)}
         interfaces = {'dot-chain-frontier', 'collective-boundary-frontier'}
-        if not self.late_pipeline: interfaces.add('local-compute-frontier')
+        if not self.scheduled: interfaces.add('local-compute-frontier')
         boundaries = tuple(sorted({op for compute in selected for family, preserve in self.structural_rules.get(compute, ())
             if family in interfaces
             for op in preserve if op not in selected}))
         bulk = {op for compute in selected for op in self.ownership['matrix_bulk_inputs'].get(compute, ())}
-        if self.late_pipeline:
+        if self.scheduled:
             # Shared memory is a real boundary to the producer traversal.
             # Keep wide bulk global inputs, not narrow scale/weight vectors;
             # DotOperand LDS reads must adapt while their allocation remains.
@@ -2062,7 +2062,7 @@ class LocalCandidateSpace(CandidateSpace):
         for name, fixed in [('coordinate-inputs-canonical-output', boundaries),
                             ('retain-bulk-natural-output', tuple(sorted(set(boundaries) | set(bulk))))]:
             pins = (root, *requests)
-            policy = PropagationPolicy(preserve_operations=fixed, preserve_blocked_shared_loads=self.late_pipeline)
+            policy = PropagationPolicy(preserve_operations=fixed, preserve_blocked_shared_loads=self.scheduled)
             template = self._proposal(root, requests, recipes, (), kind=TemplateKind.MATRIX,
                                       strategy='instruction-interface', closed=True, parameters=(name,))
             yield Proposal(pins, 'matrix', name, intent=template.intent, contract_policy=policy,
@@ -2094,7 +2094,7 @@ class LocalCandidateSpace(CandidateSpace):
                 canonical = tuple(r for r in terminals if self.graph.port(*r[:3]).get('terminal_canonical') == r[3])
                 attribution = attribution.via(self._replayed_rule(before_store, specification, canonical, Rule.MATRIX))
             if specification is not None and self.valid_links(specification):
-                prefix = 'post-pipeline:' if self.late_pipeline else ''
+                prefix = 'post-pipeline:' if self.scheduled else ''
                 families = tuple(prefix + 'propagated:' + recipe + ':structured:matrix-' + name + label for recipe in recipes)
                 coordinated = tuple(self._matrix_consumer_interfaces(specification))
                 # Native instruction consumers and explicit blocked
@@ -2555,7 +2555,7 @@ class LocalCandidateSpace(CandidateSpace):
         def baseline(spec, aliases, role, rule=None):
             intent = TemplateIntent(VariantKey(TemplateKind.BASELINE, role,
                 representation=self.catalog.get('structural_mode', 'identity'),
-                snapshot='late' if self.late_pipeline else 'early'), BoundaryContract())
+                snapshot='interfaces' if self.scheduled else 'planning'), BoundaryContract())
             return self._built(spec, aliases, intent, RuleAttribution.only(rule or baseline_rule))
 
         def metadata(spec, alias):
@@ -2565,11 +2565,11 @@ class LocalCandidateSpace(CandidateSpace):
             alias = 'planning-baseline' + (':' + mode if mode != 'identity' else '')
             yield baseline(self.baseline, (alias,), 'planning')
             if 'record' in self.enabled:
-                if not self.late_pipeline:
+                if not self.scheduled:
                     for coherent, name in self._coordinate_projection_frontiers(self.baseline, baseline=True):
                         yield baseline(coherent, ('planning-baseline:' + name,), 'coordinate', Rule.RECORD).frontier(coherent, name)
                 if self.index_requests:
-                    yield metadata(self._replay_frontier(self.baseline, self.index_requests, freeze_others=self.late_pipeline),
+                    yield metadata(self._replay_frontier(self.baseline, self.index_requests, freeze_others=self.scheduled),
                                    'planning-baseline:index-frontier')
             propagated = self._propagated()
             for candidate in propagated:
@@ -2605,11 +2605,11 @@ class LocalCandidateSpace(CandidateSpace):
                         yield candidate.frontier(coherent, name)
                 sources = candidate.intent.variant.sources
                 record = any(source[0].kind == SourceKind.RECORD and source[0].parameters[:1] == ('reduction',) for source in sources)
-                if not self.late_pipeline and record:
+                if not self.scheduled and record:
                     terminal = self._subgroup_output_frontier(specification)
                     if terminal is not None:
                         yield candidate.frontier(terminal, 'canonical-output-interface')
-                if not self.late_pipeline and contract.address and 'record' in self.enabled:
+                if not self.scheduled and contract.address and 'record' in self.enabled:
                     projected = self._address_projection_frontier(specification)
                     if projected is not None:
                         rule = Rule.RECORD if projected != specification else None

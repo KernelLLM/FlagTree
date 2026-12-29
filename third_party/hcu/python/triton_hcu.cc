@@ -375,10 +375,14 @@ static std::optional<std::string> lldInvoke(const char *inPath,
   return {};
 }
 
+#ifdef TRITON_BUILD_HCU_LAYOUT
 void init_hcu_layout(py::module &m);
+#endif
 
 void init_triton_hcu(py::module &&m) {
+#ifdef TRITON_BUILD_HCU_LAYOUT
   init_hcu_layout(m);
+#endif
   m.doc() = "Python bindings to the HCU Triton backend";
 
   auto passes = m.def_submodule("passes");

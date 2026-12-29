@@ -6,8 +6,6 @@
 #include <vector>
 
 namespace mlir {
-std::unique_ptr<Pass> createHCULayoutAccelerateMatmulPass(
-    const std::string &arch, int instructionSize, int kpack, int mmacLayout);
 std::unique_ptr<Pass> createHCULayoutFp8ConversionsPass();
 std::unique_ptr<Pass> createHCULayoutSpecializeLaunchPass(
     std::array<unsigned, 3> grid,

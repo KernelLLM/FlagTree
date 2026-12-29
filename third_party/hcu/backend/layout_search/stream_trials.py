@@ -16,7 +16,7 @@ def _uniform_control(edit):
     payload = edit.payload
     if (
         not edit.baseline
-        or edit.late
+        or edit.scheduled
         or g.matrices
         or g.protocols
         or g.reductions
@@ -194,7 +194,7 @@ def _pointwise_depth(edit):
 
 def _panel(edit):
     """A contiguous input row folded along the vectorized dimension."""
-    if not edit.payload or edit.late or edit.geometry.matrices or edit.geometry.protocols:
+    if not edit.payload or edit.scheduled or edit.geometry.matrices or edit.geometry.protocols:
         return None
     first = edit.payload[0].site
     if len(first.shape) != 2 or first.axis is None or min(first.shape) <= 1:
@@ -275,10 +275,10 @@ def dispatch_controls(variants, edits, check_budget, partitions):
             # More CTAs are provably inactive than productive. Keep a
             # control at each launch and pipeline entry, with independent
             # resource extrema, while refining the active grid in full.
-            families['original-grid', edit.waves, edit.late].append(key)
+            families['original-grid', edit.waves, edit.scheduled].append(key)
             reasons[key] = 'region:inactive-grid'
             continue
-        if edit.late or edit.geometry.matrices or edit.geometry.protocols:
+        if edit.scheduled or edit.geometry.matrices or edit.geometry.protocols:
             continue
         families[edit.mode, edit.waves].append(key)
         if remapped and edit.mode in ('identity', 'chains'):

@@ -72,7 +72,7 @@ def test_packing_follows_dot_reader():
     alloc = op('a', 'ttg.local_alloc', [port('x')], [desc])
     load = op('b', 'ttg.local_load', [desc], [port('y', instruction_operand=dict(operand_index=0, k_width=4))])
     nodes = catalog(alloc, load)
-    nodes['candidate_stage'] = dict(snapshot='late', topology=4)
+    nodes['candidate_stage'] = dict(snapshot='interfaces', topology=4)
     rows = proposed(nodes, 'matrix')
     trial = next(r for r in rows if r.reason == 'reader-driven-packing')
     assert trial.roots[0][3] == BLOCKED.replace('[1, 2]', '[1, 4]').replace('[8, 8]', '[16, 4]')

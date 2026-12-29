@@ -32,8 +32,7 @@ def registrations(path, flags, *, planned=False):
     backend = next(c for c in module.body if isinstance(c, ast.ClassDef) and c.name == 'HIPBackend')
     backend.bases.clear()
     backend.body = [fn for fn in backend.body if isinstance(fn, ast.FunctionDef)
-                    and fn.name in ('make_ttgir', '_prepare_ttgir', '_schedule_ttgir_loops',
-                                    '_add_buffer_ops', '_ttgir_metadata')]
+                    and fn.name == 'make_ttgir']
     cfg = SimpleNamespace(use_async_copy=asynchronous, use_buffer_ops=buffer, use_buffer_atomics=True,
                           buffer_ops_analyze_small_tensor_range=False)
     env = {key: Recorder(trace, key) for key in ('ir', 'tle', 'passes', 'hcu')}
@@ -68,9 +67,9 @@ class PipelineTests(unittest.TestCase):
         trace = registrations(BACKEND, flags, planned=True)
         names = [entry[0].split('.')[-1] for entry in trace]
         point = trace.index(('pm.run', 'hcu_layout_planning_snapshot'))
-        self.assertEqual(names[point - 2:point], ['add_accelerate_matmul_candidates', 'add_canonicalizer'])
+        self.assertEqual(names[point - 2:point], ['add_accelerate_matmul', 'add_canonicalizer'])
         self.assertEqual(names[point + 1:point + 3], ['prepare', 'prepare_in_place'])
-        self.assertNotIn('add_accelerate_matmul', names)
+        self.assertEqual(names.count('add_accelerate_matmul'), 1)
         self.assertNotIn('add_hoist_layout_conversions', names)
         self.assertGreater(names.index('add_optimize_dot_operands'), point)
         self.assertGreater(names.index('cse_in_place'), names.index('add_update_async_wait_count'))
@@ -97,7 +96,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertNotIn('add_optimize_epilogue', selected)
                 self.assertNotIn('add_cse', selected)
                 self.assertEqual(selected.count('add_canonicalizer'), names.count('add_canonicalizer') + 3)
-                for name in ('add_accelerate_matmul_candidates', 'add_remove_layout_conversions',
+                for name in ('add_accelerate_matmul', 'add_remove_layout_conversions',
                              'add_optimize_dot_operands', 'add_mls_encoding_insertion',
                              'add_schedule_loops', 'add_mls_lowering_pass', 'cse_in_place'):
                     self.assertEqual(selected.count(name), 1, name)

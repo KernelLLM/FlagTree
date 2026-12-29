@@ -35,8 +35,9 @@ def completed_score(row):
 def load_package(root):
     name='_hcu_ttgir_model_task'
     if name not in sys.modules:
-        spec=importlib.util.spec_from_file_location(name,Path(root)/'__init__.py',submodule_search_locations=[str(root)])
-        module=importlib.util.module_from_spec(spec);sys.modules[name]=module;spec.loader.exec_module(module)
+        spec = importlib.machinery.ModuleSpec(name, loader=None, is_package=True)
+        spec.submodule_search_locations = [str(root)]
+        sys.modules[name] = importlib.util.module_from_spec(spec)
     return sys.modules[name]
 
 

@@ -47,7 +47,7 @@ llvm::Expected<std::string> exportHcuKernelArguments(ModuleOp module);
 // Read-only structural catalog. Candidate encodings still require whole-op
 // constraint solving and materialization; this function does not pick a winner.
 // maxCandidates=0 selects the constrained anchor catalog: natural encodings,
-// two reduction granularities, one original MMA-heuristic tie / reduction
+// two reduction granularities, one balanced MMA partition / reduction
 // alternative, and proven integer-address-load coalescing. No factor sweep or
 // disconnected rank-only injection. Positive caps retain the legacy diagnostic API.
 llvm::Expected<std::string> analyzeHcuLayoutModule(ModuleOp module, unsigned maxCandidates = 64,
@@ -63,11 +63,6 @@ llvm::Expected<ModuleOp> prepareHcuLayoutModule(ModuleOp module);
 // The compiler continuation already owns its candidate. Keep the same rewrite
 // and verified-result contract without cloning that private module again.
 llvm::Error prepareHcuLayoutModuleInPlace(ModuleOp module);
-// Encoded pointwise snapshots may change topology without re-running a
-// pipeline. Only rank-one Blocked ownership and an explicit lane-independent
-// operation set are supported; shared/MMA/collectives/inline assembly refuse.
-bool supportsHcuPointwiseTopology(ModuleOp module);
-llvm::Expected<ModuleOp> retargetHcuPointwiseTopology(ModuleOp module, unsigned numWarps);
 // Tag source operations before the normal pipeline, grouping only source-location dot clones.
 llvm::Expected<ModuleOp> markHcuLayoutLineage(ModuleOp module);
 // Exact SSA CSE with fused ownership origins; no temporary probe reaches codegen.

@@ -8,15 +8,15 @@ from .structural_graph import compute_ownership
 
 
 class CandidateSpace:
-    def __init__(self, catalog, closure, inference=None, *, late_pipeline=False, deadline=None):
+    def __init__(self, catalog, closure, inference=None, *, deadline=None):
         self.catalog, self.closure, self.inference = catalog, closure, inference
         self.deadline = deadline
         if deadline is not None:
             check_deadline(deadline)
-        self.late_pipeline = late_pipeline
-        self.late_matrix_available = False
-        self.late_atomic_available = False
-        self.late_context_claims = []
+        self.scheduled = catalog.get('candidate_stage', {}).get('snapshot') == 'interfaces'
+        self.interface_matrix_available = False
+        self.interface_atomic_available = False
+        self.interface_claims = []
         self.graph = GraphIndex(catalog)
         self.baseline = self.graph.canonical_specification
         self.links = tuple(tuple(group) for group in catalog.get('layout_links', ()))

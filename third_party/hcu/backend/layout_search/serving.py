@@ -21,29 +21,7 @@ def _config():
     mode = os.getenv('TRITON_HCU_LAYOUT_MODE', 'replay')
     if mode not in ('capture', 'replay') or ENABLED:
         raise LayoutTuneError('Single launches require capture or replay mode and FLAGTREE_COMMON_IR=0')
-    rules = json.loads(Path(knobs.layout_launches).read_text())
-    if not isinstance(rules, dict):
-        raise LayoutTuneError('Expected a mapping of JIT kernel names to filters')
-    for filters in rules.values():
-        if not isinstance(filters, dict) or not filters or not all(
-                isinstance(values, list) and values for values in filters.values()):
-            raise LayoutTuneError('Each launch filter needs a nonempty list of allowed values')
-    return mode, rules, Path(knobs.cache.dir) / 'hcu-launches'
-
-
-def _matches(values, filters):
-    for selector, allowed in filters.items():
-        name, shape, axis = selector.partition('.shape.')
-        value = values.get(name)
-        if shape:
-            import torch
-            if not isinstance(value, torch.Tensor) or not axis.isdecimal() or int(axis) >= value.ndim:
-                return False
-            value = value.shape[int(axis)]
-        if type(value) not in (int, str, float, bool) or not any(
-                type(value) is type(item) and value == item for item in allowed):
-            return False
-    return True
+    return mode, Path(knobs.cache.dir) / 'hcu-launches'
 
 
 def single_launch(jit, grid, values, options):
@@ -165,10 +143,8 @@ def _signature(values, device, grid):
 
 
 def dispatch(jit, kernel, grid, values, kwargs, stream):
-    mode, rules, root = _config()
+    mode, root = _config()
     name = f'{jit.module}.{jit.__name__}'
-    if name not in rules or not hasattr(kernel, 'options') or not _matches(values, rules[name]):
-        return False
     import torch
     from triton.runtime.driver import driver
     device = driver.active.get_current_device()

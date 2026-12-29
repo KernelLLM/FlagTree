@@ -8,7 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from collections import OrderedDict
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import errno
 import hashlib
 import json
@@ -49,10 +49,18 @@ def check_search_scope(text):
         raise UnsupportedScope('Explicit or distributed layout requires the official specialization')
 
 
+@lru_cache(maxsize=1)
+def _layout_sources():
+    # This namespace is deliberately outside pkgutil.walk_packages used by
+    # ordinary JIT. Private artifacts still bind every layout implementation.
+    root = Path(__file__).parent
+    return identity([(path.name, file_sha256(path)) for path in sorted(root.glob('*.py'))])
+
+
 def pipeline_identity():
     """Bind compiler sessions and cached artifacts to the HCU lowering settings."""
     from triton import knobs
-    return {'policy': CANDIDATE_POLICY, 'launch_specialization': 3,
+    return {'policy': CANDIDATE_POLICY, 'sources': _layout_sources(), 'launch_specialization': 3,
             'knobs': {name: getattr(knobs.hcu, name, None) for name in (
                 'use_buffer_ops', 'use_buffer_atomics', 'buffer_ops_analyze_small_tensor_range',
                 'use_block_pingpong', 'use_in_thread_transpose', 'use_async_copy',
@@ -130,7 +138,7 @@ def write_hashed_file(path, text):
 
 def seal_variant_artifact(directory,variant,metadata,certificate,times,stage,*,
                           compilation_identity,source_identity,structural_mode='identity',
-                          source_stage='ttir',cache_events=(),written_digests=None):
+                          cache_events=(),written_digests=None):
     """One artifact format for ordinary JIT and searched continuations."""
     directory=Path(directory)
     digests = dict(written_digests or {})
@@ -144,9 +152,6 @@ def seal_variant_artifact(directory,variant,metadata,certificate,times,stage,*,
         'structural_mode':structural_mode,'variant_id':variant,
         'compilation_identity':compilation_identity,'source_ttir_sha256':source_identity,
         'gpu_execution':False,'files':files,'times':times,'cache_events':list(cache_events)}
-    if source_stage!='ttir':
-        record['source_stage']=source_stage
-        record['source_ir_sha256']=record.pop('source_ttir_sha256')
     temporary=directory/'manifest.json.tmp'
     temporary.write_text(json.dumps(record,indent=2));temporary.replace(directory/'manifest.json')
     return LoweredVariant(variant,directory,dict(metadata),certificate,False,stage)
@@ -178,7 +183,8 @@ def cached_codegen_stage(cache, codegen_identity, name, source, metadata, comput
 
 def publish_verified_variant(compiler, specification, prepared, receipt):
     """Publish the checked final TTGIR once, directly from generation."""
-    variant = identity(('hcu-variant.v1', compiler.compilation_identity, specification))
+    compilation = receipt['compilation_identity']
+    variant = identity(('hcu-variant.v1', compilation, specification))
     directory = Path(receipt['canonical_ttgir']).parent / 'artifacts' / variant
     directory.mkdir(parents=True, exist_ok=True)
     digests = {}
@@ -202,8 +208,8 @@ def publish_verified_variant(compiler, specification, prepared, receipt):
                          ('continuation.json', canonical_value(context))):
         digests[name] = write_hashed_file(directory / name, json.dumps(record))
     return seal_variant_artifact(directory, variant, metadata, prepared['certificate'], prepared['times'],
-        'ttgir', compilation_identity=compiler.compilation_identity, source_identity=compiler.source_identity,
-        structural_mode=compiler.structural_mode, source_stage=compiler.source_stage, written_digests=digests)
+        'ttgir', compilation_identity=compilation, source_identity=compiler.source_identity,
+        structural_mode=compiler.structural_mode, written_digests=digests)
 
 
 class ContinuationSession:
@@ -343,43 +349,90 @@ def _lower_verified_isa(original, directory, progress, context, codegen):
         compilation_identity=manifest['compilation_identity'],
         source_identity=metadata['layout_search_source_sha256'],
         structural_mode=manifest.get('structural_mode','identity'),
-        source_stage=manifest.get('source_stage','ttir'), cache_events=cache.events[cache_start:])
+        cache_events=cache.events[cache_start:])
 
 
 SHARED_RECIPES = ('shared-interfaces', 'shared-no-phase', 'shared-bank-phase', 'shared-rotating', 'shared-padded', 'shared-linear')
 POST_PREFIX_RECIPES = ('use-ownership', 'scalar-views', *SHARED_RECIPES)
 
 
-class KernelCompiler:
-    native_materialization_supported = True
-    materialize_returns_verified = True
-    candidate_normalization_supported = True
+class PlanningSnapshot:
+    """Native facts, encoding IDs and materializations belong to one immutable graph."""
 
-    def __init__(self, source_ttir, options=None, *, candidate_cap=64, candidate_mode=False, original_pipeline=False, late_pipeline=False,
-                 structural_mode='identity', source_stage='ttir', heuristic_facts=False, prefix=None, launch_facts=None):
-        if launch_facts and (original_pipeline or late_pipeline or source_stage != 'ttir' or not candidate_mode):
-            raise ContractError('Launch facts require a captured early TTIR candidate')
+    def __init__(self, module, metadata, *, seeds=True):
+        from triton._C.libtriton import hcu
+        from .candidate_records import MaterializationEncoder
+        from .native import baseline_materialization
+
+        self.module = module
+        self.metadata = metadata
+        self.session = hcu.layout.planning_session(module)
+        self.catalog = json.loads(self.session.catalog(0, seeds))
+        self.has_catalog_seeds = seeds
+        self.materialization_encoder = MaterializationEncoder(
+            baseline_materialization(self.catalog), session=self.session,
+            layout_links=self.catalog.get('layout_links', ()))
+        self._shared_inputs = OrderedDict()
+        self.shared_input_hits = 0
+
+    def infer_many(self, requests):
+        encoder = self.materialization_encoder
+        encoder.intern(encoding for *_, encoding in requests)
+        return self.session.infer_many([(op, side, index, encoder.index(encoding))
+                                        for op, side, index, encoding in requests])
+
+    def infer(self, operation, side, index, encoding):
+        return self.session.infer(operation, side, index, encoding)
+
+    def seed_catalog(self):
+        # Keep the immutable planning snapshot, inference and materializer.
+        # Seed and terminal facts can be requested independently of verification.
+        if not self.has_catalog_seeds:
+            self.catalog.update(json.loads(self.session.catalog(0, True)))
+            self.has_catalog_seeds = True
+        return self.catalog
+
+    def guide(self, operation, side, index, encoding):
+        return json.loads(self.session.guide(operation, side, index, encoding))
+
+    def materialize(self, specification, *, shared=False):
+        encoded = json.dumps(self.materialization_encoder.encode(specification), separators=(',', ':'))
+        if not shared:
+            module = self.session.materialize(encoded)
+            module.context = self.module.context
+            return module, None
+        cache = self._shared_inputs
+        if encoded in cache:
+            cache.move_to_end(encoded)
+            self.shared_input_hits += 1
+            return cache[encoded]
+        module = self.session.materialize(encoded)
+        module.context = self.module.context
+        cache[encoded] = module, module.str()
+        # Descriptor modes revisit a small window of complete assignments.
+        if len(cache) > 32:
+            cache.popitem(last=False)
+        return cache[encoded]
+
+
+class KernelCompiler:
+    def __init__(self, source_ttir, options=None, *, is_baseline=False, structural_mode='identity',
+                 heuristic_facts=False, prefix=None, launch_facts=None):
+        if is_baseline and (launch_facts or prefix or structural_mode != 'identity'):
+            raise ContractError('Official baseline must retain the original launch and structure')
+        self.is_baseline = is_baseline
         self.launch_facts = deepcopy(launch_facts)
-        if source_stage not in ('ttir', 'ttgir'):
-            raise ContractError('Unknown kernel source stage')
-        if source_stage == 'ttgir' and (late_pipeline or structural_mode != 'identity'):
-            raise ContractError('Encoded snapshots use their captured pipeline and identity structure')
-        self.source_stage = source_stage
         constructor_started = time.monotonic()
         # Imports here are deliberate: importing the package/CPU contracts does
         # not query a GPU or load the native extension.
         import triton
-        from triton._C.libtriton import ir, hcu, get_cache_invalidating_env_vars
+        from triton._C.libtriton import ir, hcu
         from triton.backends.compiler import GPUTarget
         from triton.backends.hcu.compiler import HIPBackend
-        from triton.runtime.cache import triton_key
         self.constructor_started = constructor_started
         self.constructor_times = {'imports':time.monotonic()-constructor_started}
         begin = time.monotonic()
         self.ir, self.hcu = ir, hcu
-        self.candidate_normalization_supported = all(hasattr(hcu.layout, name) for name in
-            ('canonicalize_physical_encodings', 'check_capabilities', 'reconcile_casts',
-             'prepare_in_place', 'cse_in_place'))
         self.backend = HIPBackend(GPUTarget('hip', 'gfx936', 64))
         parsed_options = dict(options or {})
         if structural_mode == 'matrix-kpack':
@@ -390,7 +443,7 @@ class KernelCompiler:
         self.options = self.backend.parse_options(parsed_options)
         self.source = Path(source_ttir).resolve()
         self.source_identity = _file_identity(self.source)
-        if not original_pipeline:
+        if not is_baseline:
             from .pipeline import validate_layout_search_options
             validate_layout_search_options(self.options)
             check_search_scope(self.source.read_text())
@@ -399,9 +452,8 @@ class KernelCompiler:
             raise ContractError('Unknown private allocation for shared layout')
         if recipe not in ('identity', *loop_variants.FIELD_MODES, *loop_variants.CONTROLS, *POST_PREFIX_RECIPES):
             raise ContractError('Unknown candidate recipe')
-        if structural_mode != 'identity' and (original_pipeline or not candidate_mode or
-                                              (late_pipeline and recipe not in SHARED_RECIPES)):
-            raise ContractError('Candidate recipe is incompatible with the requested pipeline')
+        if recipe in SHARED_RECIPES and prefix is None:
+            raise ContractError('Shared descriptors require a planning prefix')
         if prefix is None:
             self.context = ir.context()
             ir.load_dialects(self.context)
@@ -409,11 +461,9 @@ class KernelCompiler:
             module = ir.parse_mlir_module(str(self.source), self.context)
             module.context = self.context
         else:
-            if (recipe not in POST_PREFIX_RECIPES or source_stage != 'ttir' or
-                    prefix.structural_mode != 'identity' or prefix.source != self.source or
+            if (recipe not in POST_PREFIX_RECIPES or prefix.structural_mode != 'identity' or prefix.source != self.source or
                     prefix.source_identity != self.source_identity or prefix.options != self.options or
-                    prefix.original_pipeline or prefix.late_pipeline != late_pipeline or
-                    prefix.launch_facts != self.launch_facts):
+                    prefix.is_baseline or prefix.launch_facts != self.launch_facts):
                 raise ContractError('Candidate prefix belongs to a different compilation')
             self.context = prefix.context
         self.structural_mode = structural_mode
@@ -433,9 +483,7 @@ class KernelCompiler:
             self.observable_state_proof = prefix.observable_state_proof
             self.observable_state_ttir = prefix.observable_state_ttir
             self.structural_source_ir = self.observable_state_ttir
-        elif source_stage == 'ttir' and candidate_mode and not original_pipeline:
-            if not hasattr(hcu.layout, 'canonicalize_observable_state'):
-                raise ContractError('Candidate construction requires native observable-state support')
+        elif not is_baseline:
             module, proof = hcu.layout.canonicalize_observable_state(module)
             module.context = self.context
             self.observable_state_proof = json.loads(proof)
@@ -451,7 +499,7 @@ class KernelCompiler:
             if not self.structural_proof['groups']:
                 raise ContractError('No proven field groups for the requested structural mode')
             self.structural_ttir = module.str()
-        elif structural_mode == 'identity' and source_stage == 'ttir' and candidate_mode and not original_pipeline and not late_pipeline:
+        elif structural_mode == 'identity' and not is_baseline and prefix is None:
             # A finite graph proposal, not a second layout search. Each
             # proposed graph will run the SAME anchor closure and coordinator.
             try:
@@ -478,33 +526,10 @@ class KernelCompiler:
         initial_metadata = dict(self.options.__dict__)
         self.constructor_times['context_parse']=time.monotonic()-begin
         begin=time.monotonic()
-        self.original_pipeline = original_pipeline
-        self.late_pipeline = late_pipeline
-        if original_pipeline and late_pipeline: raise ContractError('Original and mutable late stages are distinct')
-        if late_pipeline and prefix is None:
-            module = hcu.layout.mark_lineage(module); module.context = self.context
         if prefix is not None:
             self.planning = prefix.planning
             initial_metadata = deepcopy(prefix.initial_metadata)
-        elif source_stage == 'ttgir':
-            # The source is an actual final snapshot, not TTIR to optimize a
-            # second time. A proved rank-one pointwise topology change still
-            # enters the SAME native closure/coordinator, without a pipeline.
-            if module.get_int_attr('ttg.threads-per-warp') != 64 or \
-                    module.get_int_attr('ttg.num-ctas') not in (None, 1):
-                raise ContractError('Encoded snapshot requires gfx936/Wave64 and one CTA')
-            if module.get_int_attr('ttg.num-warps') != self.options.num_warps:
-                if original_pipeline:
-                    raise ContractError('Original encoded snapshot retains its captured topology')
-                module = hcu.layout.retarget_pointwise_topology(module, self.options.num_warps)
-                module.context = self.context
-                self.encoded_topology_retargetable = True
-            else:
-                self.encoded_topology_retargetable = (not original_pipeline and
-                    hcu.layout.supports_pointwise_topology(module))
-            self.planning = hcu.layout.clone(module) if original_pipeline else hcu.layout.prepare(module)
-            initial_metadata['tensordesc_meta'] = self.planning.get_tensordesc_metadata()
-        elif original_pipeline and (self.source.parent/'official/manifest.json').is_file():
+        elif is_baseline and (self.source.parent/'official/manifest.json').is_file():
             from .artifacts import read_verified_variant
             official=read_verified_variant(self.source.parent/'official')
             if official.metadata['layout_search_source_sha256']!=self.source_identity or \
@@ -513,7 +538,7 @@ class KernelCompiler:
             self.planning=ir.parse_mlir_module(str(official.directory/'final.ttgir'),self.context)
             self.planning.context=self.context
             initial_metadata['tensordesc_meta']=self.planning.get_tensordesc_metadata()
-        elif late_pipeline or original_pipeline:
+        elif is_baseline:
             self.planning = self.backend.make_ttgir(module, initial_metadata, self.options)
         else:
             from .pipeline import make_layout_planning_ttgir, specialize_launch
@@ -524,14 +549,7 @@ class KernelCompiler:
                     hcu.layout, module, self.options, self.launch_facts))
             elif structural_mode in (*loop_variants.ISOLATED, cta_partition.MODE):
                 loop_variants.transform(self, module)
-            if structural_mode in loop_variants.ORDERED_TTIR:
-                # These controls have no layout pins. Let the official
-                # backend schedule the loop and finalize its encodings once.
-                module = hcu.layout.mark_lineage(module)
-                module.context = self.context
-                self.planning = self.backend.make_ttgir(module, initial_metadata, self.options)
-            else:
-                self.planning = make_layout_planning_ttgir(module, initial_metadata, self.options)
+            self.planning = make_layout_planning_ttgir(module, initial_metadata, self.options)
         self.planning.context = self.context
         if post_structure:
             self.structural_source_ir = self.planning.str()
@@ -542,7 +560,7 @@ class KernelCompiler:
                 raise ContractError('No proved use interfaces for the requested structural mode')
             self.structural_ttir = self.planning.str()
             self.structural_ir_stage = 'ttgir'
-        elif structural_mode == 'identity' and source_stage == 'ttir' and candidate_mode and not original_pipeline and not late_pipeline:
+        elif structural_mode == 'identity' and not is_baseline and prefix is None:
             for mode in ('use-ownership', 'scalar-view-potential'):
                 try:
                     preview, raw = hcu.layout.pack_static_fields(self.planning, mode)
@@ -556,81 +574,33 @@ class KernelCompiler:
                         self.structural_analysis.setdefault('use_interfaces', {})[mode] = proof
                 except ValueError as error:
                     self.structural_analysis_error = (self.structural_analysis_error or '') + '; ' + mode + ': ' + str(error)
-        if structural_mode == 'identity' and late_pipeline and candidate_mode:
-            preview, raw = hcu.layout.pack_static_fields(self.planning, 'shared-interface-potential')
-            preview.context = self.context
-            shared = json.loads(raw)
-            if shared['groups']:
-                self.structural_modes += ('shared-interfaces',)
-                for group in shared['groups']:
-                    root = group.get('allocation_root')
-                    if root is None:
-                        continue
-                    variants = ['shared-no-phase']
-                    if len(shared['groups']) > 1:
-                        variants.append('shared-interfaces')
-                    for field, name in (('bank_phase_supported', 'shared-bank-phase'), ('rotating_supported', 'shared-rotating'), ('padding_supported', 'shared-padded'),
-                                        ('linear_supported', 'shared-linear')):
-                        if group.get(field):
-                            variants.append(name)
-                    self.structural_modes += tuple(f'{variant}@{root}' for variant in variants)
-                if self.structural_analysis is None:
-                    self.structural_analysis = {'groups': [], 'rejected': []}
-                self.structural_analysis['shared_interfaces'] = shared
         self.initial_metadata = dict(initial_metadata)
         if not self.planning.verify(): raise ContractError('Planning snapshot is invalid')
         self.constructor_times['planning']=time.monotonic()-begin
         begin=time.monotonic()
         same_snapshot = prefix is not None and prefix.planning is self.planning
-        self._shared_inputs = prefix._shared_inputs if same_snapshot else OrderedDict()
-        self.shared_input_hits = 0
-        self.session = None
-        if same_snapshot:
-            self.session = prefix.session
-            self.catalog = dict(prefix.catalog)
-        elif hasattr(hcu.layout, 'planning_session') and not original_pipeline:
-            self.session = hcu.layout.planning_session(self.planning)
-            self.catalog = json.loads(self.session.catalog(0 if heuristic_facts else candidate_cap, not heuristic_facts))
-        elif original_pipeline:
+        if is_baseline:
             self.catalog = json.loads(hcu.layout.facts(self.planning))
-        elif heuristic_facts:
-            self.catalog = json.loads(hcu.layout.analyze(self.planning, 0, emit_candidates=False))
         else:
-            self.catalog = json.loads(hcu.layout.analyze(self.planning, candidate_cap))
-        self.catalog['structural_mode'] = structural_mode
-        self.catalog['source_stage'] = source_stage
-        if self.structural_proof is not None:
-            self.catalog['structural_proof'] = self.structural_proof
-        if self.observable_state_proof is not None:
-            self.catalog['observable_state_proof'] = self.observable_state_proof
-        self.infer_many = None
-        if self.session:
-            self.inference_session = self.session.infer
-            self._guidance_session = self.session.guide
-            self.infer_many = self._infer_many
-            self.materialization_session = self.session.materialize
-        else:
-            session = getattr(hcu.layout, 'inference_session', None)
-            self.inference_session = session(self.planning) if session is not None else None
-            materializer = getattr(hcu.layout, 'materialization_session', None)
-            self.materialization_session = (materializer(self.planning)
-                if materializer is not None and not original_pipeline else None)
-        from .candidate_records import MaterializationEncoder
-        from .native import baseline_materialization
-        self.materialization_encoder = MaterializationEncoder(
-            baseline_materialization(self.catalog) if self.session else None, session=self.session,
-            layout_links=self.catalog.get('layout_links', ()))
+            self.layout = (prefix.layout if same_snapshot else
+                           PlanningSnapshot(self.planning, self.initial_metadata, seeds=not heuristic_facts))
+            self.catalog = dict(self.layout.catalog, structural_mode=structural_mode)
+            if self.deferred_shared_interfaces:
+                self.scheduled_interfaces = prefix.scheduled_interfaces
+            if self.structural_proof is not None:
+                self.catalog['structural_proof'] = self.structural_proof
+            if self.observable_state_proof is not None:
+                self.catalog['observable_state_proof'] = self.observable_state_proof
         self.constructor_times['catalog_index']=time.monotonic()-begin
         begin=time.monotonic()
-        self.snapshot_counts = {'ttir_parses': int(prefix is None and source_stage == 'ttir'),
-                                'prefix_runs': int(prefix is None and source_stage == 'ttir' and not original_pipeline),
-                                'native_snapshots': int(self.session is not None and not same_snapshot)}
-        self.has_catalog_seeds = (prefix.has_catalog_seeds if same_snapshot else not heuristic_facts)
+        self.snapshot_counts = {'ttir_parses': int(prefix is None),
+                                'prefix_runs': int(prefix is None and not is_baseline),
+                                'native_snapshots': int(not is_baseline and not same_snapshot)}
         self.triton_version = triton.__version__
         codegen = codegen_inputs(self.backend, self.options)
         toolchain = codegen['toolchain']
         frontend_path = self.source.parent / 'frontend.json'
-        if source_stage == 'ttir' and frontend_path.is_file():
+        if frontend_path.is_file():
             frontend = json.loads(frontend_path.read_text())
             if frontend.get('schema') == 'hcu-frontend-export.v2':
                 if frontend['call']['specialization'] != self.source_identity:
@@ -643,95 +613,77 @@ class KernelCompiler:
         self.codegen_inputs = codegen
         self.codegen_identity = identity(codegen)
         compilation_inputs = dict(codegen,
-            source_ttir_sha256=self.source_identity, candidate_mode=candidate_mode,
-            original_pipeline=original_pipeline, late_pipeline=late_pipeline,
+            source_ttir_sha256=self.source_identity, is_baseline=is_baseline,
             structural_mode=structural_mode,
             structural_fingerprint=(self.structural_proof or {}).get('transformed_fingerprint'),
             observable_state_fingerprint=(self.observable_state_proof or {}).get('transformed_fingerprint'))
-        if source_stage != 'ttir': compilation_inputs['source_stage'] = source_stage
         if self.launch_facts:
             compilation_inputs['launch_facts'] = self.launch_facts
         self.compilation_identity = identity(compilation_inputs)
+        self.prefix_identity = prefix.compilation_identity if prefix is not None else self.compilation_identity
         self.constructor_times['strong_identity']=time.monotonic()-begin
         self.constructor_seconds = time.monotonic() - self.constructor_started
-        from .stage_cache import StageCache
-        self.stage_cache = StageCache()
 
-    def _infer_many(self, requests):
-        encoder = self.materialization_encoder
-        encoder.intern(encoding for *_, encoding in requests)
-        return self.session.infer_many([(op, side, index, encoder.index(encoding))
-                                        for op, side, index, encoding in requests])
-
-    def infer(self, operation, side, index, encoding):
-        if self.inference_session is not None:
-            return self.inference_session(operation, side, index, encoding)
-        return self.hcu.layout.infer(self.planning, operation, side, index, encoding)
-
-    def seed_catalog(self):
-        # Keep the immutable planning snapshot, inference and materializer.
-        # Seed and terminal facts can be requested independently of verification.
-        catalog = dict(self.catalog)
-        if not self.has_catalog_seeds:
-            self.catalog.update(json.loads(self.session.catalog(0, True) if self.session else
-                                           self.hcu.layout.analyze(self.planning, 0)))
-            self.has_catalog_seeds = True
-            catalog = dict(self.catalog)
-        return catalog
-
-    def guide(self, operation, side, index, encoding):
-        if not hasattr(self, '_guidance_session'):
-            self._guidance_session = self.hcu.layout.guidance_session(self.planning)
-        return json.loads(self._guidance_session(operation, side, index, encoding))
-
-    def _shared_input(self, encoded):
-        cache = self._shared_inputs
-        if encoded in cache:
-            cache.move_to_end(encoded)
-            self.shared_input_hits += 1
-            return cache[encoded]
-        module = self.materialization_session(encoded)
+    @cached_property
+    def scheduled_interfaces(self):
+        """The unpinned schedule creates LDS and matrix interfaces shared by all their edits."""
+        metadata = deepcopy(self.initial_metadata)
+        module = self.hcu.layout.mark_lineage(self.planning)
         module.context = self.context
-        cache[encoded] = module, module.str()
-        # Descriptor modes revisit a small window of complete assignments.
-        if len(cache) > 32:
-            cache.popitem(last=False)
-        return cache[encoded]
+        return PlanningSnapshot(self.schedule(module, metadata), metadata)
 
-    def materialize(self, specification):
-        verified = False
-        cached_input = False
-        if self.original_pipeline:
-            # The ordinary full pipeline already contains lowered backend ops
-            # outside the searchable prefix. Its baseline is immutable, not a
-            # request to run the prefix rewriter over final pipeline internals.
+    @cached_property
+    def interface_identity(self):
+        # Native module fingerprints omit locations. Even a textually unchanged
+        # graph may acquire new lineage and different valid interface edits.
+        return identity((self.compilation_identity, 'interfaces', self.scheduled_interfaces.catalog['module_fingerprint']))
+
+    def shared_proposals(self):
+        modes = ()
+        preview, raw = self.hcu.layout.pack_static_fields(self.scheduled_interfaces.module, 'shared-interface-potential')
+        preview.context = self.context
+        shared = json.loads(raw)
+        if shared['groups']:
+            modes += ('shared-interfaces',)
+            for group in shared['groups']:
+                root = group.get('allocation_root')
+                if root is None:
+                    continue
+                variants = ['shared-no-phase']
+                if len(shared['groups']) > 1:
+                    variants.append('shared-interfaces')
+                for field, name in (('bank_phase_supported', 'shared-bank-phase'), ('rotating_supported', 'shared-rotating'), ('padding_supported', 'shared-padded'),
+                                    ('linear_supported', 'shared-linear')):
+                    if group.get(field):
+                        variants.append(name)
+                modes += tuple(f'{variant}@{root}' for variant in variants)
+        return modes, {'shared_interfaces': shared} if modes else None
+
+    def schedule(self, module, metadata):
+        from .pipeline import make_layout_suffix
+        try:
+            module = make_layout_suffix(module, metadata, self.options)
+        except RuntimeError as error:
+            if str(error) != 'PassManager::run failed':
+                raise
+            raise CandidateLoweringError(f'Candidate TTGIR suffix rejected by MLIR: {error}') from error
+        module.context = self.context
+        return module
+
+    def materialize(self, specification, snapshot=None):
+        if self.is_baseline:
             from .native import baseline_materialization
             if specification != baseline_materialization(self.catalog):
                 raise ContractError('The original full-pipeline candidate cannot be edited')
             module = self.hcu.layout.clone(self.planning)
-        else:
-            materializer = getattr(self, 'materialization_session', None)
-            if materializer is not None:
-                encoded = json.dumps(self.materialization_encoder.encode(specification), separators=(',', ':'))
-                cached_input = (getattr(self, 'deferred_shared_interfaces', False)
-                                and getattr(self, 'session', None) is not None)
-                if cached_input:
-                    module, self.structural_source_ir = self._shared_input(encoded)
-                else:
-                    module = materializer(encoded)
-            else:
-                module = self.hcu.layout.materialize(
-                    self.planning, json.dumps(specification, separators=(',', ':')))
-                module.context = self.context
-                module = self.hcu.layout.cse_preserving_origins(module)
-            # Both native entry points verify the cleaned result. A deferred
-            # structural rewrite below invalidates this particular check.
-            verified = True
-        if getattr(self, 'deferred_scalar_views', False) or getattr(self, 'deferred_shared_interfaces', False):
             module.context = self.context
-            if not cached_input:
-                self.structural_source_ir = module.str()
-            mode = 'scalar-views' if self.deferred_scalar_views else self.structural_mode
+            return module
+
+        module, source_ir = (snapshot or self.layout).materialize(
+            specification, shared=self.deferred_shared_interfaces)
+        if self.deferred_scalar_views or self.deferred_shared_interfaces:
+            self.structural_source_ir = source_ir or module.str()
+            mode = self.structural_mode
             module, raw = self.hcu.layout.pack_static_fields(module, mode)
             self.structural_proof = json.loads(raw)
             if self.deferred_shared_interfaces and not self.structural_proof['groups']:
@@ -744,10 +696,9 @@ class KernelCompiler:
                 raise CandidateLoweringError('No private LDS descriptor changed')
             self.structural_ttir = module.str()
             self.structural_ir_stage = 'ttgir'
-            verified = False
-        module.context = self.context
-        if not verified and not module.verify():
-            raise CandidateLoweringError('Materialized candidate failed native verification')
+            module.context = self.context
+            if not module.verify():
+                raise CandidateLoweringError('Materialized candidate failed native verification')
         return module
 
     def write_structural_evidence(self, directory):
@@ -802,48 +753,48 @@ class KernelCompiler:
         write('structural-proof.json', (json.dumps(record, indent=2) + '\n').encode())
         self._structural_evidence = key, written
 
-    def prepare_selected_ir(self, specification, metadata=None, *, directory=None,
+    def prepare_selected_ir(self, specification, metadata=None, *, directory=None, interfaces=None,
                             require_survival=True):
         """Reach the actual final TTGIR and check every selected physical anchor.
 
-        Candidate equivalence is decided after the same suffix used by normal
-        lowering. Planning graphs with different conversion routes, temporary
-        values or pipeline entry stages are not distinct executable candidates
-        when this complete verified continuation yields identical IR/metadata.
+        Pin layouts on the planning graph. With no pins, reuse the natural
+        schedule and edit only the resulting interfaces. Both contribute
+        complete physical anchor evidence before normalization and sealing.
         """
+        if interfaces is not None and interfaces is not self.scheduled_interfaces:
+            raise ContractError('Interface assignment belongs to a different schedule')
         if metadata is None:
-            metadata = deepcopy(getattr(self, 'initial_metadata', self.options.__dict__))
+            metadata = deepcopy(interfaces.metadata if interfaces is not None else self.initial_metadata)
             metadata.update(triton_version=self.triton_version,
                             target={'backend': 'hip', 'arch': 'gfx936', 'warp_size': 64})
         times = {}
         begin = time.monotonic()
-        module = self.materialize(specification)
+        catalog = interfaces.catalog if interfaces is not None else self.catalog
+        module = self.materialize(specification, interfaces)
         times['native_materialize'] = time.monotonic() - begin
         begin = time.monotonic()
         materialized_ir = module.str()
-        anchor_facts = getattr(self.hcu.layout, 'anchor_facts', None)
 
         def facts(current, origins):
-            return json.loads(anchor_facts(current, PRIMARY_ROLES, tuple(origins)) if anchor_facts is not None
-                              else self.hcu.layout.facts(current, PRIMARY_ROLES))
+            return json.loads(self.hcu.layout.anchor_facts(current, PRIMARY_ROLES, tuple(origins)))
 
-        edited = edited_anchor_roles(self.catalog, specification)
+        edited = edited_anchor_roles(catalog, specification)
         if getattr(self, 'structural_mode', None) in ('matrix-kpack', *loop_variants.FEEDS):
             matrix = {op['id']: set(op['semantic_roles']) & set(PRIMARY_ROLES)
-                      for op in self.catalog['operations'] if op['name'] == 'tt.dot'
+                      for op in catalog['operations'] if op['name'] == 'tt.dot'
                       and any(port.get('matrix_geometry') for port in op['results'])}
             if not matrix:
                 raise CandidateLoweringError('Matrix scheduling produced no matrix contract')
             edited.update(matrix)
-        if not self.original_pipeline:
+        if not self.is_baseline:
             # Materialization validated *all* requested tensor ports in C++
             # before CSE. Include even unchanged execution anchors here.
-            for op in self.catalog['operations']:
+            for op in catalog['operations']:
                 roles = set(op.get('semantic_roles', ())).intersection(PRIMARY_ROLES)
                 if roles and any(port.get('tensor') for side in ('operands', 'results') for port in op[side]):
                     edited[op['id']] = roles
         materialized = facts(module, edited)
-        expected = capture_expectations(self.catalog, specification, materialized, edited=edited)
+        expected = capture_expectations(catalog, specification, materialized, edited=edited)
         times['materialized_facts'] = time.monotonic() - begin
         if directory is not None:
             directory = Path(directory)
@@ -852,27 +803,13 @@ class KernelCompiler:
             (directory / 'materialized-expectations.json').write_text(json.dumps(expected, indent=2))
         times['materialize'] = times['native_materialize'] + times['materialized_facts']
         begin = time.monotonic()
-        if (not self.original_pipeline and not getattr(self, 'late_pipeline', False)
-                and getattr(self, 'structural_mode', None) not in loop_variants.ORDERED_TTIR
-                and getattr(self, 'source_stage', 'ttir') == 'ttir'):
-            try:
-                from .pipeline import make_layout_suffix
-                module = make_layout_suffix(module, metadata, self.options)
-            except RuntimeError as error:
-                if str(error) != 'PassManager::run failed':
-                    raise
-                # The binding reports a failed MLIR pass (and emits the
-                # reproducer to the worker log). Reject this materialization
-                # so independent candidates can still complete verification.
-                raise CandidateLoweringError(f'Candidate TTGIR suffix rejected by MLIR: {error}') from error
-            module.context = self.context
+        if not self.is_baseline and interfaces is None:
+            module = self.schedule(module, metadata)
         times['native_suffix'] = time.monotonic() - begin
         begin = time.monotonic()
         physical_normalization = None
         physical_normalization_ir = None
-        if not self.original_pipeline:
-            if not self.candidate_normalization_supported:
-                raise ContractError('Candidate normalization requires the matching private native build')
+        if not self.is_baseline:
             try:
                 normalized, proof = self.hcu.layout.canonicalize_physical_encodings(module)
             except ValueError as error:
@@ -897,7 +834,8 @@ class KernelCompiler:
                 self.hcu.layout.finish_candidate(module)
             except ValueError as error:
                 raise CandidateLoweringError(str(error)) from error
-            self.backend._ttgir_metadata(module, metadata)
+            metadata["tle_node_buffer_bindings"] = module.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+            metadata["tensordesc_meta"] = module.get_tensordesc_metadata()
             times['normalization_cse'] = time.monotonic() - cse_begin
         # Original materialization is an already verified immutable clone.
         times['normalization_verify'] = time.monotonic() - begin
@@ -918,7 +856,7 @@ class KernelCompiler:
                 raise CandidateLoweringError(str(error)) from error
             certificate['shared_allocations'] = expected_shared
             metadata['layout_shared_allocations'] = expected_shared
-        if not self.original_pipeline:
+        if not self.is_baseline:
             certificate['frozen_assignment'] = identity(specification)
             if self.launch_facts:
                 certificate['launch_facts'] = self.launch_facts
@@ -936,7 +874,7 @@ class KernelCompiler:
             if not certificate['decisions'] and not certificate.get('shared_allocations'):
                 raise CandidateLoweringError('No execution anchor survived the complete layout plan')
         final_ir = module.str()
-        if not self.original_pipeline and certificate['passed']:
+        if not self.is_baseline and certificate['passed']:
             from .pipeline import candidate_shared_bytes
             preflight_started = time.monotonic()
             try:

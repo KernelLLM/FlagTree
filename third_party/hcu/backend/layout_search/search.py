@@ -8,8 +8,7 @@ from pathlib import Path
 import json
 import os
 import time
-from . import _require_enabled
-from .contracts import ContractError, OperatorGraph, identity
+from .contracts import _require_enabled, ContractError, OperatorGraph, identity
 from .compiler import file_sha256
 from .candidates import CandidateLimits,CandidateCollection,CandidateBudgetExceeded,CandidateWorkers,CANDIDATE_POLICY
 from .sources import KernelSource
@@ -275,7 +274,7 @@ class OperatorSearch:
                     variant=collection.variants[key]
                     # Reuse the already compiled unchanged kernel in any plan
                     # that happens to reference it; do not create a B0 plan.
-                    if captured_model and getattr(variant,'original_pipeline',False):
+                    if captured_model and getattr(variant,'is_baseline',False):
                         artifact=official.get(variant.source.id)
                         if artifact is not None:
                             return {'status':'accepted','artifact_directory':str(artifact.directory),'artifact_stage':'isa'}

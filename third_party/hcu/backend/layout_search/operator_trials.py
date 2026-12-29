@@ -48,7 +48,7 @@ class Intent:
     @cached_property
     def base(self):
         if not self.peers:
-            return self.edit.waves, self.edit.goal, self.edit.late
+            return self.edit.waves, self.edit.goal, self.edit.scheduled
         waves = (self.edit.waves, *(e.waves for e in self.peers))
         if len(waves) == 2:
             return self.axis.relation, waves
@@ -61,7 +61,7 @@ class Intent:
         return (
             (self.axis.call, tuple(c for c, _ in self.axis.peers)),
             tuple((e.direct, e.baseline) for e in edits),
-            tuple((e.goal, e.direction, e.late) for e in edits),
+            tuple((e.goal, e.direction, e.scheduled) for e in edits),
             tuple(e.regions for e in edits),
             tuple(e.mode for e in edits),
             tuple(e.packets for e in edits),
@@ -78,7 +78,7 @@ class Intent:
     def boundary(self):
         """One exposed producer/consumer change at the original launch."""
         e = self.edit
-        if e.late or e.waves != e.original_waves or e.geometry.reductions:
+        if e.scheduled or e.waves != e.original_waves or e.geometry.reductions:
             return False
         moved = [b for b in e.geometry.memory if b.changed]
         return len(moved) == 1 and (moved[0] in e.payload or moved[0].site.role == 'store-value')
@@ -194,7 +194,7 @@ class SearchDomain:
                 return None
             peer, = row.peers
             # A second full payload exchange makes a poor fixed reference.
-            if peer.late and peer.payload and sum(peer.geometry.cuts) < 2 * peer.payload[0].site.size and (
+            if peer.scheduled and peer.payload and sum(peer.geometry.cuts) < 2 * peer.payload[0].site.size and (
                     row.edit.baseline or row.boundary):
                 return row.sparse
             return None

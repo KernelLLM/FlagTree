@@ -13,7 +13,7 @@ def load_selected_variant(directory):
     from triton._C.libtriton import ir
     from triton.backends.compiler import GPUTarget
     from triton.backends.hcu.compiler import HIPBackend
-    from ..module_lifetime import SelectedKernel
+    from .module_lifetime import SelectedKernel
     from .compiler import check_lds_capacity
     lowered = read_verified_variant(directory)
     check_lds_capacity(lowered.metadata)

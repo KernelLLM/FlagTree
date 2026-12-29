@@ -3,23 +3,22 @@
 from contextlib import contextmanager
 import ctypes
 import gc
-from pathlib import Path
 import shutil
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from triton.backends.hcu.module_lifetime import HIPModule, SelectedKernel, capture_graph
+from triton.backends.hcu.layout_search.module_lifetime import HIPModule, SelectedKernel, capture_graph
 from triton.compiler import compiler
-from triton.runtime.build import compile_module_from_src
+from triton.backends.hcu.layout_search import module_lifetime
 from triton.runtime.errors import OutOfResources
 
 
 def test_module_cleanup_waits_for_last_launcher_reference(monkeypatch):
     unload = Mock()
     launch = Mock()
-    utils = SimpleNamespace(load_owned_binary=lambda *_: (9, 10, 8, 0, 256),
+    utils = SimpleNamespace(load_binary=lambda *_: (9, 10, 8, 0, 256),
                             unload_binary=unload, is_stream_capturing=lambda _: False)
     kernel = fake_kernel(monkeypatch, utils, launch, warps=4)
     kernel._init_handles()
@@ -37,6 +36,7 @@ def test_module_cleanup_waits_for_last_launcher_reference(monkeypatch):
 def fake_kernel(monkeypatch, utils, launch, *, warps, kernel_type=SelectedKernel):
     monkeypatch.setattr(compiler.driver, '_active', SimpleNamespace(get_current_device=lambda: 3))
     monkeypatch.setattr(compiler, 'max_shared_mem', lambda _: 1024)
+    monkeypatch.setattr(module_lifetime, '_runtime', lambda: utils)
     kernel = kernel_type.__new__(kernel_type)
     kernel._get_kernel_driver = lambda: SimpleNamespace(utils=utils, launcher_cls=lambda *_: launch)
     kernel.module = kernel.function = kernel._run = kernel.src = None
@@ -50,7 +50,7 @@ def fake_kernel(monkeypatch, utils, launch, *, warps, kernel_type=SelectedKernel
 
 
 def test_thread_limit_discards_unpublished_module_and_caches_error(monkeypatch):
-    utils = SimpleNamespace(load_owned_binary=Mock(return_value=(9, 10, 8, 0, 256)), unload_binary=Mock())
+    utils = SimpleNamespace(load_binary=Mock(return_value=(9, 10, 8, 0, 256)), unload_binary=Mock())
     kernel = fake_kernel(monkeypatch, utils, Mock(), warps=8)
     with pytest.raises(OutOfResources, match='threads'):
         kernel._init_handles()
@@ -58,19 +58,19 @@ def test_thread_limit_discards_unpublished_module_and_caches_error(monkeypatch):
         kernel.run()
     assert kernel.module is None and kernel.function is None
     utils.unload_binary.assert_called_once_with(9, 3, False)
-    utils.load_owned_binary.assert_called_once()
+    utils.load_binary.assert_called_once()
 
 
 def test_ordinary_kernel_does_not_enter_the_owned_loader(monkeypatch):
     utils = SimpleNamespace(load_binary=Mock(return_value=(9, 10, 8, 0, 256)),
-                            load_owned_binary=Mock(side_effect=AssertionError), unload_binary=Mock())
+                            unload_binary=Mock())
     kernel = fake_kernel(monkeypatch, utils, Mock(), warps=8, kernel_type=compiler.CompiledKernel)
     with pytest.raises(OutOfResources, match='threads'):
         kernel._init_handles()
     assert (kernel.module, kernel.function) == (9, 10)
     utils.load_binary.assert_called_once()
     utils.unload_binary.assert_not_called()
-    utils.load_owned_binary.assert_not_called()
+
 
 
 @pytest.mark.parametrize('status', (True, None))
@@ -137,11 +137,6 @@ int testHipProperties(void *out, int dev) { return 0; }
 int hipModuleLoadDataEx(void **mod, const void *image, unsigned int count, void *options, void **values) {
   ++live; *mod = (void *)17; return 0;
 }
-int hipModuleGetFunction(void **fun, void *mod, const char *name) {
-  if (strcmp(name, "missing") == 0) return 1;
-  *fun = (void *)18; return 0;
-}
-int hipFuncGetAttribute(int *attr, int kind, void *fun) { *attr = 256; return 0; }
 int hipStreamIsCapturing(void *stream, int *state) {
   if (stream == (void *)13) return 1;
   *state = stream != (void *)0; return 0;
@@ -151,25 +146,17 @@ int hipStreamIsCapturing(void *stream, int *state) {
         source.write_text(source.read_text().replace('int hipModuleUnload(', 'int missingUnload('))
     subprocess.run([cc, '-shared', '-fPIC', str(source), '-o', str(lib)], check=True, capture_output=True)
     fake = ctypes.CDLL(str(lib))
-    backend = Path(__file__).resolve().parents[3] / 'backend'
-    code = (backend / 'driver.c').read_text().replace('/*py_libhip_search_path*/', str(lib)).replace(
-        '/*py_hip_get_device_properties_sym*/ NULL', '"testHipProperties"')
-    driver = compile_module_from_src(code, 'hip_utils', include_dirs=[str(backend / 'include')])
+    if not ownership:
+        with pytest.raises(RuntimeError, match='independently loaded'):
+            module_lifetime._HIPRuntime(str(lib))
+        return
+    driver = module_lifetime._HIPRuntime(str(lib))
     assert driver.is_stream_capturing(0) is False
     assert driver.is_stream_capturing(12) is True
     assert driver.is_stream_capturing(13) is None
-    if not ownership:
-        with pytest.raises(RuntimeError, match='independently loaded'):
-            driver.load_owned_binary('test', b'hsaco', 0, 0)
-        assert fake.testLive() == 0
-        assert driver.load_binary('test', b'hsaco', 0, 0)[:2] == (17, 18)
-        return
-
-    with pytest.raises(RuntimeError, match='simulated HIP failure'):
-        driver.load_binary('missing', b'hsaco', 0, 0)
-    assert fake.testLive() == 0
-    module, function, *_ = driver.load_binary('test', b'hsaco', 0, 0)
-    assert (module, function) == (17, 18)
+    handle = ctypes.c_void_p()
+    assert fake.hipModuleLoadDataEx(ctypes.byref(handle), None, 0, None, None) == 0
+    module = handle.value
     fake.testReset(1, 1)
     with pytest.raises(RuntimeError, match='simulated HIP failure'):
         driver.unload_binary(module, 0, True)

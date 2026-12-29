@@ -2,7 +2,6 @@ add_triton_library(TritonHCULayout
   lib/LayoutPlanning.cpp
   lib/LayoutMaterializer.cpp
   lib/LayoutVerification.cpp
-  lib/LayoutAccelerateMatmul.cpp
   lib/LayoutFp8Conversions.cpp
   lib/LayoutSpecializeLaunch.cpp
   lib/LayoutActiveTile.cpp

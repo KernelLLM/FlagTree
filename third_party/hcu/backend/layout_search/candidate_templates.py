@@ -62,7 +62,7 @@ def instantiate(space, root, peers, aliases, policies, *, kind=None, strategy='s
     keys = tuple(sorted(set(s.semantic_key for s in sources), key=repr))
     variant = VariantKey(kind, strategy, keys if coordination_sources is None else coordination_sources, tuple(parameters),
                         space.catalog.get('structural_mode', 'identity'),
-                        'late' if space.late_pipeline else 'early')
+                        'interfaces' if space.scheduled else 'planning')
     if hasattr(space, 'template_variants'):
         space.template_variants.add(variant)
     if hasattr(space, 'facts'):

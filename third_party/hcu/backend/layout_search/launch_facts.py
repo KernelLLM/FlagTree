@@ -28,8 +28,7 @@ def common_launch_facts(graph, sources):
     groups = {}
     for call in graph.calls:
         source = sources[call.id]
-        if source.stage == 'ttir':
-            groups.setdefault(source.id, []).append(call)
+        groups.setdefault(source.id, []).append(call)
     result = {}
     for key, calls in groups.items():
         grid = []

@@ -1,9 +1,7 @@
 import importlib
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 from _support import PACKAGE_NAME, load_package
 
@@ -11,7 +9,6 @@ load_package()
 v = importlib.import_module(PACKAGE_NAME + '.verified_candidates')
 r = importlib.import_module(PACKAGE_NAME + '.candidate_records')
 d = importlib.import_module(PACKAGE_NAME + '.domains')
-a = importlib.import_module(PACKAGE_NAME + '.candidates')
 from test_candidate_records import specimen
 
 
@@ -20,9 +17,12 @@ class VerifiedCandidateTests(unittest.TestCase):
         compiler, spec = specimen()
         compiler.initial_metadata = {}
         compiler.codegen_identity = 'backend'
-        compiler.materialize = lambda value: SimpleNamespace(
-            verify=lambda: value['operations'][0]['results'][0] != '#invalid',
-            str=lambda: 'complete native IR')
+        def prepare(value, *, interfaces):
+            if value['operations'][0]['results'][0] == '#invalid':
+                raise ValueError('Invalid native assignment')
+            return dict(final_ir='complete native IR', materialized_ir='complete native IR', expectations={},
+                        certificate={'passed': True}, metadata={}, arguments=[])
+        compiler.prepare_selected_ir = prepare
         plan = d._typed_plan(compiler, spec)
         invalid = dict(spec, operations=[dict(op) for op in spec['operations']])
         invalid['operations'][0] = dict(invalid['operations'][0], results=['#invalid'])
@@ -34,31 +34,33 @@ class VerifiedCandidateTests(unittest.TestCase):
             self.assertEqual([x['status'] for x in result], ['rejected', 'accepted'])
             self.assertTrue(Path(result[1]['materialized_ttgir']).is_file())
 
-    def test_exact_module_equivalence_retains_codegen_and_continuation(self):
-        with tempfile.TemporaryDirectory() as root:
-            first = Path(root) / 'first.ttgir'; first.write_text('same exact native module')
-            second = Path(root) / 'second.ttgir'; second.write_bytes(first.read_bytes())
-            certificate = dict(native_materialization_verified=True, materialized_ttgir=str(first),
-                               materialized_sha256=v.hashlib.sha256(first.read_bytes()).hexdigest(),
-                               codegen_context='context', continuation='layout-suffix')
-            index = v.MaterializationIndex()
-            self.assertIsNone(index.find_or_add('first', certificate))
-            self.assertEqual(index.find_or_add('second', dict(
-                certificate, materialized_ttgir=str(second))), 'first')
-            self.assertIsNone(index.find_or_add('another-stage', dict(certificate, continuation='final-ttgir')))
-            self.assertIsNone(index.find_or_add('another-context', dict(certificate, codegen_context='other')))
+    def test_unsealed_materialization_is_not_a_candidate(self):
+        with self.assertRaisesRegex(v.ContractError, 'survival proof'):
+            v.MaterializationIndex().find_or_add('unsealed', {'native_materialization_verified': True})
 
     def test_digest_collision_never_merges_different_native_layouts(self):
         with tempfile.TemporaryDirectory() as root:
-            first = Path(root) / 'first.ttgir'; first.write_text('register = [(1,0),(0,0)]')
-            second = Path(root) / 'second.ttgir'; second.write_text('register = [(0,0),(1,0)]')
-            certificate = dict(native_materialization_verified=True, materialized_ttgir=str(first),
-                               materialized_sha256='collision', codegen_context='context', continuation='layout-suffix')
-            digest = SimpleNamespace(sha256=lambda unused: SimpleNamespace(hexdigest=lambda: 'collision'))
-            with patch.object(v, 'hashlib', digest):
-                index = v.MaterializationIndex()
-                self.assertIsNone(index.find_or_add('first', certificate))
-                self.assertIsNone(index.find_or_add('second', dict(certificate, materialized_ttgir=str(second))))
+            first = verified_receipt(root, 'first', 'register = [(1,0),(0,0)]')
+            second = verified_receipt(root, 'second', 'register = [(0,0),(1,0)]')
+            index = v.MaterializationIndex()
+            self.assertIsNone(index.find_or_add('first', first))
+            # Force the second lookup into the first bucket after both
+            # receipts have been validated, as on an actual hash collision.
+            key, values = next(iter(index.entries.items()))
+            index.entries[key[0], second['equivalence_sha256']] = values
+            self.assertIsNone(index.find_or_add('second', second))
+
+
+def verified_receipt(root, compilation, final):
+    compiler, spec = specimen()
+    compiler.codegen_identity = 'backend'
+    compiler.compilation_identity = compilation
+    compiler.prepare_selected_ir = lambda *args, **kwargs: dict(
+        final_ir=final, materialized_ir=final, expectations={}, certificate={'passed': True},
+        metadata={}, arguments=[])
+    plan = d._typed_plan(compiler, spec)
+    request = dict(plan_id=plan.id, record=r.pack_candidate_record(plan, spec))
+    return v.verify_materializations(compiler, [request], root)[0]
 
 
 if __name__ == '__main__':

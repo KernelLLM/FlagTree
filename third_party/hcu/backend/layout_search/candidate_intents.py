@@ -206,7 +206,7 @@ class VariantKey:
     sources: tuple = ()
     parameters: tuple = ()
     representation: str = 'identity'
-    snapshot: str = 'early'
+    snapshot: str = 'planning'
 
     def without_accumulator_width(self):
         def erase(value):

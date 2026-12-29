@@ -19,11 +19,9 @@ def selection_evidence(selected, best, ids):
 
 def load_package():
     if PACKAGE_NAME not in sys.modules:
-        spec = importlib.util.spec_from_file_location(
-            PACKAGE_NAME, PACKAGE_ROOT / '__init__.py', submodule_search_locations=[str(PACKAGE_ROOT)])
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[PACKAGE_NAME] = module
-        spec.loader.exec_module(module)
+        spec = importlib.machinery.ModuleSpec(PACKAGE_NAME, loader=None, is_package=True)
+        spec.submodule_search_locations = [str(PACKAGE_ROOT)]
+        sys.modules[PACKAGE_NAME] = importlib.util.module_from_spec(spec)
     from importlib import import_module
     # Candidate-only validation must also work in a compiler deployment that
     # deliberately omits the cost model. Model tests retain their old default.

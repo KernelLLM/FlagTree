@@ -25,7 +25,7 @@ class NativeSingleRegionTests(unittest.TestCase):
                 tt.return
               }
             }''')
-            cc = KernelCompiler(path, candidate_mode=True, candidate_cap=0)
+            cc = KernelCompiler(path)
             prepared = cc.prepare_selected_ir(baseline_materialization(cc.catalog))
             self.assertIn('hcug.buffer_atomic_rmw', prepared['final_ir'])
             self.assertEqual({d['role'] for d in prepared['certificate']['decisions']

@@ -62,11 +62,10 @@ def guard(event,args):
         if name.startswith(('/home/li/dcu/cost-model-mix/','/home/li/dcu/microbench-v2/')):
             raise RuntimeError('Original workspace dependency: '+name)
 sys.addaudithook(guard)
-spec=importlib.util.spec_from_file_location('_relocated_hcu',root/'__init__.py',submodule_search_locations=[str(root)])
-m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
+sys.path.insert(0, str(root.parent))
 assert 'torch' not in sys.modules
-assert not any(x.startswith('_relocated_hcu.vendor') for x in sys.modules)
-from _relocated_hcu.resources import create_predictor,model_identity
+assert not any(x.startswith('layout_search.vendor') for x in sys.modules)
+from layout_search.resources import create_predictor,model_identity
 p=create_predictor()
 print(json.dumps({'ok':True,'identity':model_identity(),'module':type(p).__module__}))
 '''

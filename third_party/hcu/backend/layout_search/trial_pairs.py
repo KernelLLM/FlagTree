@@ -40,11 +40,11 @@ def _fixed_choices(keys, edits):
         if g.matrices:
             # Different K packets are distinct hardware choices. On small
             # fragments compare joint owner transfers before distributing
-            # the operands to LDS in the late pipeline.
+            # the operands to LDS in the scheduled graph.
             if e.mode.startswith('shared-'):
                 return None
             if all(prod(b.site.tiles) <= e.original_waves for b in g.matrices):
-                if e.late and g.cuts:
+                if e.scheduled and g.cuts:
                     return None
                 return e.waves, e.mode, e.rule == 'handoff'
             return e.mode
@@ -72,7 +72,7 @@ def _fixed_choices(keys, edits):
                 winners.append(k)
                 break
             if priority(k)[:-1] == best[:-1]:
-                owners.setdefault((e.waves, tuple(b.encoding for b in e.payload), e.late), k)
+                owners.setdefault((e.waves, tuple(b.encoding for b in e.payload), e.scheduled), k)
         winners.extend(owners.values())
     return tuple(sorted(winners, key=priority))
 
@@ -92,7 +92,7 @@ def interface_sweeps(domain, graph, available, catalogs, source_ids):
 
     def stable(k):
         e = edits[k]
-        return e.interface_priority[:-1], not e.late, e.order
+        return e.interface_priority[:-1], not e.scheduled, e.order
 
     domain.stable.update((c, min(values, key=stable)) for c, values in anchors.items())
     schedule = {c: i for i, c in enumerate(graph.schedule)}

@@ -20,7 +20,7 @@ class FinalCandidateNormalizationTests(unittest.TestCase):
         compiler.compilation_identity = compilation
         compiler.codegen_identity = 'same complete code generator'
         compiler.initial_metadata = {}
-        compiler.prepare_selected_ir = lambda _: dict(
+        compiler.prepare_selected_ir = lambda _, **kwargs: dict(final_ir=final,
             module=SimpleNamespace(verify=lambda: True, str=lambda: final),
             materialized_ir='different planning stage ' + compilation,
             expectations={}, metadata=dict(metadata or {}), arguments=[{'type': '!tt.ptr<f32>'}],

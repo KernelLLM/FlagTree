@@ -12,12 +12,12 @@ class TopologySeed:
     wave: int
     matrix_tiles: int = 0
     controls_reason: str | None = None
-    early: tuple = ()
-    late: tuple = ()
+    planning: tuple = ()
+    interfaces: tuple = ()
 
-    def requests(self, late_pipeline, mode):
+    def requests(self, scheduled, mode):
         if mode == 'identity' or mode.startswith('shared-'):
-            return self.late if late_pipeline else self.early
+            return self.interfaces if scheduled else self.planning
         return ()
 
 
@@ -134,14 +134,11 @@ def unpack_discovery(response):
 
 
 def shared_snapshot_key(compiler, request):
-    """Post-materialization recipes see exactly the same unmodified late graph."""
-    mode = request.get('structural_mode', 'identity')
-    if not request.get('late_pipeline') or (mode != 'identity' and not mode.startswith('shared-')):
-        return None
+    """Post-materialization recipes see exactly the same unmodified scheduled graph."""
     from .contracts import identity
-    return identity((compiler.catalog['module_fingerprint'], compiler.codegen_identity,
+    return identity((request['interface_source'], compiler.scheduled_interfaces.catalog['module_fingerprint'], compiler.codegen_identity,
                      request['source_sha256'], request['options'],
-                     tuple(request.get(k) for k in ('candidate_policy', 'controls_only', 'catalog_seeds', 'wave_requests', 'request_cap', 'original_num_warps', 'dedicated_matrix'))))
+                     tuple(request.get(k) for k in ('candidate_policy', 'rules', 'catalog_seeds', 'wave_requests', 'request_cap', 'original_num_warps', 'dedicated_matrix'))))
 
 
 class SharedDiscovery:

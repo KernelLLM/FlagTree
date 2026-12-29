@@ -6,8 +6,8 @@ import sys
 import pytest
 
 
-def run(code, *, enabled, common='0', alias='1'):
-    env = dict(os.environ, FLAGTREE_COMMON_IR=common, TRITON_HCU_LAYOUT_SEARCH=alias)
+def run(code, *, enabled, common='0'):
+    env = dict(os.environ, FLAGTREE_COMMON_IR=common)
     if enabled is None:
         env.pop('TRITON_HCU_ENABLE_LAYOUT_TUNING', None)
     else:
@@ -30,7 +30,17 @@ assert not any(n.startswith(('cost_model_ttgir', 'triton.backends.hcu.layout_sea
 """, enabled='0', common=common)
 
 
-def test_legacy_alias_and_effective_common_ir():
+@pytest.mark.parametrize('enabled', ['0', '1'])
+def test_ordinary_cache_lookup_does_not_import_search(enabled):
+    run("""
+import sys, triton
+from triton.runtime.cache import triton_key
+assert triton_key()
+assert not any(n.startswith(('cost_model_ttgir', 'triton.backends.hcu.layout_search')) for n in sys.modules)
+""", enabled=enabled)
+
+
+def test_effective_common_ir():
     run("""
 import triton
 from triton._common_ir import ENABLED
@@ -45,7 +55,7 @@ if ENABLED:
         assert 'FLAGTREE_COMMON_IR=0' in str(e) and 'restart' in str(e)
     else:
         raise AssertionError('missing CommonIR configuration error')
-""", enabled=None, common='1')
+""", enabled='1', common='1')
 
 
 def test_production_api_only():

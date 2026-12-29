@@ -196,7 +196,7 @@ def _specialization_backend(target):
     return make_backend(target)
 
 
-def official_specialization(kernel):
+def official_specialization(kernel, launch_options=None):
     """Use Triton's source and compile cache key, including its environment."""
     import hashlib
     from triton.compiler.compiler import ASTSource
@@ -207,12 +207,20 @@ def official_specialization(kernel):
     target = kernel.metadata.target
     if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
         raise UnsupportedScope('JIT layout search supports gfx936/Wave64 only')
-    # Reuse parsed target/backend state; clang version probing now belongs to
-    # the backend's shared cache keyed by the actual compiler file.
+    # A warmed-up JIT entry may predate capture. Rebuild typed HIP options
+    # from its metadata and verify the full key before accepting the export.
+    from triton.backends.hcu.compiler_hcu import HIPOptions
     backend = _specialization_backend(target)
-    options = getattr(kernel, 'options', None)
-    if options is None:
-        raise ContractError('Official JIT parsed options are unavailable; compile with the current compiler')
+    values = kernel.metadata._asdict()
+    for name, field in HIPOptions.__dataclass_fields__.items():
+        if isinstance(field.default, tuple) and isinstance(values.get(name), list):
+            values[name] = tuple(values[name])
+    # JSON erases the distinction between an explicit list and a tuple.
+    # Preserve the actual argument when supplied, including on JIT cache hits.
+    for name, value in (launch_options or {}).items():
+        if name in HIPOptions.__dataclass_fields__ and isinstance(value, (list, tuple)):
+            values[name] = value
+    options = backend.parse_options(values)
     from triton.runtime._distributed import DistributedRtContext
     if (DistributedRtContext().is_lite_mode or getattr(kernel.src.fn, 'pre_run_hooks', ())
             or any(getattr(kernel.metadata, key, None) for key in
@@ -310,7 +318,7 @@ def export_jit_specialization(jit_function, values, grid, directory, *, callsite
         torch.cuda.synchronize()  # Standalone export still observes device errors before returning.
     # Captured exports only inspect metadata and compiler artifacts. The host
     # extractor waits for its launches once, before the fixture can be restored.
-    jit_identity, packed_options = official_specialization(compiled_kernel)
+    jit_identity, packed_options = official_specialization(compiled_kernel, options)
     if compiled_kernel.src.fn is not jit_function:
         raise ContractError('Official specialization belongs to a different JIT function')
     key = identity(jit_identity)

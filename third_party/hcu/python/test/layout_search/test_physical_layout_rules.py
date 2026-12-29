@@ -10,10 +10,9 @@ from unittest.mock import patch
 NAME = '_hcu_candidate_rules_under_test'
 ROOT = Path(__file__).resolve().parents[3] / 'backend/layout_search'
 if NAME not in sys.modules:
-    spec = importlib.util.spec_from_file_location(NAME, ROOT / '__init__.py', submodule_search_locations=[str(ROOT)])
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[NAME] = module
-    spec.loader.exec_module(module)
+    spec = importlib.machinery.ModuleSpec(NAME, loader=None, is_package=True)
+    spec.submodule_search_locations = [str(ROOT)]
+    sys.modules[NAME] = importlib.util.module_from_spec(spec)
 p = importlib.import_module(NAME + '.physical_layout')
 c = importlib.import_module(NAME + '.contracts')
 
@@ -193,8 +192,13 @@ class PhysicalKeyTests(unittest.TestCase):
 
     def test_models_not_loaded_by_candidate_rules_or_frontend(self):
         import subprocess
-        script="import importlib.util,sys;from pathlib import Path;root=Path(sys.argv[1]);"            "spec=importlib.util.spec_from_file_location('_isolated_layout',root/'__init__.py',submodule_search_locations=[str(root)]);"            "module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module);"            "import _isolated_layout.frontend;assert not any(n.startswith('cost_model_ttgir') or n.endswith('.model_adapter') for n in sys.modules)"
-        result=subprocess.run([sys.executable,'-B','-c',script,str(Path(sys.modules[NAME].__file__).parent)],capture_output=True,text=True)
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import layout_search.frontend
+assert not any(n.startswith('cost_model_ttgir') or n.endswith('.model_adapter') for n in sys.modules)
+"""
+        result = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT.parent)], capture_output=True, text=True)
         self.assertEqual(result.returncode,0,result.stderr[-2000:])
 
 

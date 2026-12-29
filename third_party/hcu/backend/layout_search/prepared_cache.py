@@ -5,9 +5,8 @@ import inspect
 import json
 from pathlib import Path
 import textwrap
-from . import _require_enabled
 from .compiler import file_sha256, _file_identity
-from .contracts import (ArgumentBinding, ContractError, ControlBinding, ControlOrigin,
+from .contracts import (_require_enabled, ArgumentBinding, ContractError, ControlBinding, ControlOrigin,
                          KernelCall, TensorSpec, UnsupportedScope, identity)
 from .frontend import FrontendExport, TensorRegistry, invocation_identity, official_specialization
 from .jit_capture import JITHostExtractor, entry_source_identity
@@ -59,7 +58,7 @@ class CachedFrontendExporter:
         record = json.loads(occurrence_record.read_text())
         if record.get('schema') != 'hcu-frontend-export.v2':
             raise ContractError('Unknown cached frontend schema')
-        jit_identity, _ = official_specialization(compiled_kernel)
+        jit_identity, _ = official_specialization(compiled_kernel, options)
         descriptions = {name: tensor_registry.convert(value) for name, value in values.items()}
         if record.get('jit_identity') != jit_identity or record.get('invocation_identity') != invocation_identity(
                 kernel, descriptions, grid, options, jit_identity=jit_identity):

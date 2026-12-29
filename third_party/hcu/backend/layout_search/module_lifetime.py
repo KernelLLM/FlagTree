@@ -1,7 +1,8 @@
 """Ownership for selected HCU code objects and the graphs that use them."""
 
 from contextvars import ContextVar
-from functools import partial
+from functools import lru_cache, partial
+import ctypes
 import logging
 import os
 import sys
@@ -22,22 +23,74 @@ def _retire(unload, module, device, launched):
         _log.warning('Unable to retire selected HCU module on device %s', device, exc_info=True)
 
 
+class _HIPRuntime:
+    """Resolve ownership APIs only for independently loaded search results."""
+
+    def __init__(self, path):
+        self.lib = ctypes.CDLL(path)
+        try:
+            self.lib.hipGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            self.lib.hipSetDevice.argtypes = [ctypes.c_int]
+            self.lib.hipDeviceSynchronize.argtypes = []
+            self.lib.hipModuleUnload.argtypes = [ctypes.c_void_p]
+            self.lib.hipGetErrorString.argtypes = [ctypes.c_int]
+            self.lib.hipGetErrorString.restype = ctypes.c_char_p
+        except AttributeError as error:
+            raise RuntimeError('HIP runtime cannot release independently loaded modules') from error
+        self.capture = getattr(self.lib, 'hipStreamIsCapturing', None)
+        if self.capture is not None:
+            self.capture.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+
+    def is_stream_capturing(self, stream):
+        status = ctypes.c_int()
+        if self.capture is None or self.capture(stream, ctypes.byref(status)):
+            return None
+        return bool(status.value)
+
+    def _check(self, status):
+        if status:
+            message = self.lib.hipGetErrorString(status)
+            raise RuntimeError(message.decode(errors='replace') if message else f'HIP error {status}')
+
+    def unload_binary(self, module, device, synchronize):
+        # Finalizers may run on a thread with another current device.
+        previous = ctypes.c_int()
+        self._check(self.lib.hipGetDevice(ctypes.byref(previous)))
+        if previous.value != device:
+            self._check(self.lib.hipSetDevice(device))
+        try:
+            if synchronize:
+                self._check(self.lib.hipDeviceSynchronize())
+            self._check(self.lib.hipModuleUnload(module))
+        finally:
+            if previous.value != device:
+                self._check(self.lib.hipSetDevice(previous.value))
+
+
+@lru_cache(maxsize=1)
+def _runtime():
+    from ..driver import _get_path_to_hip_runtime_dylib
+    return _HIPRuntime(_get_path_to_hip_runtime_dylib())
+
+
 class SelectedKernel(CompiledKernel):
     """Keep independently loaded code alive for as long as its launcher."""
 
-    def _load_binary(self, utils, device, check_threads):
-        launcher, self._run = self._run, None
-        module, function, n_regs, n_spills, max_threads = utils.load_owned_binary(
-            self.name, self.kernel, self.metadata.shared, device)
+    def _init_handles(self):
+        if self.module is not None:
+            return
+        from triton.runtime.driver import driver
+        device = driver.active.get_current_device()
+        runtime = _runtime()
         try:
-            check_threads(max_threads)
-            owner = HIPModule(module, device, utils.unload_binary, utils.is_stream_capturing)
+            super()._init_handles()
+            owner = HIPModule(self.module, device, runtime.unload_binary, runtime.is_stream_capturing)
         except BaseException:
-            _retire(utils.unload_binary, module, device, False)
+            if self.module is not None:
+                _retire(runtime.unload_binary, self.module, device, False)
+                self.module = self.function = None
             raise
-        self._run = partial(owner.launch, launcher)
-        self.module, self.function = module, function
-        self.n_regs, self.n_spills, self.n_max_threads = n_regs, n_spills, max_threads
+        self._run = partial(owner.launch, self._run)
 
 
 class HIPModule:

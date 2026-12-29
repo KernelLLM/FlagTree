@@ -311,7 +311,7 @@ llvm::Error finishHcuLayoutCandidate(ModuleOp module) {
   }
   module.walk([](Operation *op) {
     for (StringRef name : {"hcu.layout.frozen", "hcu.layout.candidate",
-                           "hcu.layout.original_mma", "hcu.layout.hoisted",
+                           "hcu.layout.hoisted",
                            "hcu.layout.packing_fields", "hcu.layout.packing_half_field"})
       op->removeAttr(name);
   });

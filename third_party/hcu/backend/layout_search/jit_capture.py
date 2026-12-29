@@ -6,7 +6,7 @@ import textwrap
 from contextlib import contextmanager
 from functools import partial
 from .budget import check_deadline
-from .contracts import ContractError, OperatorGraph, UnsupportedScope, identity
+from .contracts import _require_enabled, ContractError, OperatorGraph, UnsupportedScope, identity
 from .frontend import TensorRegistry, export_jit_specialization, run_official_jit
 from .host import HostExtraction, binding_snapshot
 
@@ -117,7 +117,6 @@ class JITHostExtractor:
         return kernel
 
     def extract(self, function, inputs):
-        from . import _require_enabled
         _require_enabled()
         self._check_deadline()
         from triton.runtime._layout_region import active_layout_region

@@ -147,37 +147,36 @@ class CandidateFacts:
             owner=owner, evidence=evidence, scope=scope))
 
 
-def bind_late_contexts(spaces, source):
-    """Only a discovered context with the same topology may take over early.
+def bind_interface_owners(spaces, source):
+    """Transfer ownership only to a scheduled interface at the same topology.
 
-    Lineage is Native evidence. Catalogs predating lineage retain the explicit
-    same-source/topology migration policy, diagnosed as policy rather than SSA
-    equivalence. Missing topologies never inherit another topology's witness.
+    Where operations carry lineage, require a matching native witness.
+    The topology-only policy remains explicit for roots without lineage.
     """
     for space, context, options in spaces:
-        space.facts.stage = StageKey(source, 'late' if space.late_pipeline else 'early',
+        space.facts.stage = StageKey(source, 'interfaces' if space.scheduled else 'planning',
                                      options['num_warps'], context.structural_mode)
         space.facts.claims = [replace(claim, stage=space.facts.stage) for claim in space.facts.claims]
-        space.late_context_claims = []
+        space.interface_claims = []
         for owner, predicate in (
-            ('late-matrix', lambda other: bool(other.ownership['matrix_roots'])),
-            ('late-atomic', lambda other: bool(other.facts.protocol_roots))):
-            witnesses = [(other, ctx) for other, ctx, opts in spaces if other.late_pipeline and
+            ('matrix-interface', lambda other: bool(other.ownership['matrix_roots'])),
+            ('atomic-interface', lambda other: bool(other.facts.protocol_roots))):
+            witnesses = [(other, ctx) for other, ctx, opts in spaces if other.scheduled and
                          opts['num_warps'] == options['num_warps'] and predicate(other)]
             available = bool(witnesses)
-            setattr(space, 'late_matrix_available' if owner == 'late-matrix' else 'late_atomic_available', available)
+            setattr(space, 'interface_matrix_available' if owner == 'matrix-interface' else 'interface_atomic_available', available)
             if not available:
                 continue
-            roots = space.ownership['matrix_roots'] if owner == 'late-matrix' else space.facts.protocol_roots
-            early_lineage = {x for op in roots for x in space.graph.operations[op].get('lineage_ids', ())}
-            matching = [(other, ctx) for other, ctx in witnesses if not early_lineage or
-                        early_lineage & {x for op in other.catalog['operations'] for x in op.get('lineage_ids', ())}]
+            roots = space.ownership['matrix_roots'] if owner == 'matrix-interface' else space.facts.protocol_roots
+            source_lineage = {x for op in roots for x in space.graph.operations[op].get('lineage_ids', ())}
+            matching = [(other, ctx) for other, ctx in witnesses if not source_lineage or
+                        source_lineage & {x for op in other.catalog['operations'] for x in op.get('lineage_ids', ())}]
             if not matching:
-                setattr(space, 'late_matrix_available' if owner == 'late-matrix' else 'late_atomic_available', False)
-                space.facts.events.append(dict(category='unknown-evidence', reason='late-lineage-unmatched', owner=owner))
+                setattr(space, 'interface_matrix_available' if owner == 'matrix-interface' else 'interface_atomic_available', False)
+                space.facts.events.append(dict(category='unknown-evidence', reason='interface-lineage-unmatched', owner=owner))
                 continue
             claim = OwnerClaim('representation', owner, tuple(sorted(roots)), space.facts.stage,
                 tuple((ctx.compilation_identity, ctx.structural_mode) for _, ctx in matching),
-                scope='lineage' if early_lineage else 'same-source-topology-policy', replacement_available=True)
-            space.late_context_claims.append(claim)
+                scope='lineage' if source_lineage else 'same-source-topology-policy', replacement_available=True)
+            space.interface_claims.append(claim)
             space.facts.claims.append(claim)

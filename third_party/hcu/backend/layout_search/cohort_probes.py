@@ -645,7 +645,7 @@ def _loop_body(graph, op):
 
 def _terminal_read(space, candidate):
     """Cut a widened input at its load rather than moving the full fan-in."""
-    if (space.late_pipeline or space.catalog.get('structural_mode') != 'scalar-views'
+    if (space.scheduled or space.catalog.get('structural_mode') != 'scalar-views'
             or not {'memory', 'handoff'} <= space.enabled):
         return
     pins = candidate.intent.boundary.pins
@@ -694,7 +694,7 @@ def vector_replays(space, candidate):
     work. Only use relations already present in this discovery snapshot.
     """
     rows = candidate.intent.variant.strategy == 'collective:state-row-owners'
-    if ((not rows and candidate.intent.variant.strategy != 'memory-profile') or space.late_pipeline
+    if ((not rows and candidate.intent.variant.strategy != 'memory-profile') or space.scheduled
             or space.catalog.get('structural_mode') not in ('identity', *ORDERS, *INDICES) or not space.inference
             or not {'collective', 'handoff', 'memory'} <= space.enabled):
         return

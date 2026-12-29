@@ -96,8 +96,8 @@ def test_incomplete_topology_is_retained_in_order():
     assert shared.stats is stats and stats['reused_closures'] == 13
 
 
-def test_topology_seeds_keep_early_and_late_proposals_disjoint():
-    seed = discovery.TopologySeed(8, early=('e',), late=('l',))
+def test_topology_seeds_belong_to_their_planning_or_interface_snapshot():
+    seed = discovery.TopologySeed(8, planning=('e',), interfaces=('l',))
     assert seed.requests(False, 'identity') == ('e',)
     assert seed.requests(True, 'identity') == ('l',)
     assert seed.requests(True, 'shared-bank-phase@op1') == ('l',)

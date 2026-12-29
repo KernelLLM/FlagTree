@@ -76,7 +76,7 @@ def test_short_read_peers_match_packet_depth_without_cartesian_product():
         for key in keys:
             e = trial.edits[key]
             e.geometry = SimpleNamespace(matrices=(), reductions=(), protocols=())
-            e.wave_size, e.late, e.packet_local = 64, False, True
+            e.wave_size, e.scheduled, e.packet_local = 64, False, True
             site_info = SimpleNamespace(size=128 * e.waves, bits=16)
             e.payload = [SimpleNamespace(site=site_info, replicas=1, packet_span=32)]
     pairs = {tuple(k for _, k in pins) for pins in trial._packet_peers()}

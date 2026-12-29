@@ -29,7 +29,7 @@ def test_common_width_uses_all_masks(mask, expected):
 
 def test_cohorts_require_early_coordinate_edges():
     data = cohort()
-    data['candidate_stage'] = {'snapshot': 'late'}
+    data['candidate_stage'] = {'snapshot': 'interfaces'}
     assert not packets(data)
     assert not packets(dict(cohort(), structural_mode='scalar-views'))
     assert not packets(cohort(shape=(7, 256)))

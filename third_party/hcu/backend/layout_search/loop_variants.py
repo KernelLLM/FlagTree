@@ -15,13 +15,12 @@ INDICES = ('index-scalar', 'index-early', 'early-reads', EARLY_ROTATE)
 READ_GROUPS = {f'read-group-{n}': n for n in range(1, 17)}
 # Preserve locality across the outer batch dimensions.
 ORDERS = {'grid-transpose': False, 'grid-rotate': True}
-ORDERED_TTIR = (*FEEDS, *READ_GROUPS)
-ISOLATED = (*ORDERED_TTIR, *INDICES, FORWARD, *cta_partition.WORK_MODES, *ORDERS)
+ISOLATED = (*FEEDS, *READ_GROUPS, *INDICES, FORWARD, *cta_partition.WORK_MODES, *ORDERS)
 MATRIX_MODES = ('matrix-kpack', cta_partition.MODE, *FEEDS)
 CONTROLS = frozenset((*ISOLATED, *MATRIX_MODES))
 FIELD_MODES = ('inputs', 'outputs', 'all', 'chains')
 USE_MODES = ('use-ownership', 'scalar-views')
-EARLY_MODES = CONTROLS.difference(('matrix-kpack',)).union(FIELD_MODES, USE_MODES)
+STRUCTURAL_MODES = CONTROLS.difference(('matrix-kpack',)).union(FIELD_MODES, USE_MODES)
 
 
 def select(modes, rules, wave, original, compact):

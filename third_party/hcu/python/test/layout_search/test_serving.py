@@ -7,6 +7,7 @@ import pytest
 import torch
 import triton.language as tl
 from triton.backends.hcu.layout_search import serving
+from triton.runtime._layout_region import _matches
 
 
 class Format(IntEnum):
@@ -36,9 +37,9 @@ def test_snapshot_preserves_views_and_constexpr_types(tmp_path):
 
 def test_typed_filters_and_scalar_signatures():
     values = dict(x=torch.empty((8, 16)), flag=True)
-    assert serving._matches(values, {'flag': [True], 'x.shape.1': [16]})
+    assert _matches(values, {'flag': [True], 'x.shape.1': [16]})
     for selector in ('x.shape.-1', 'x.shape.2', 'missing', 'flag'):
-        assert not serving._matches(values, {selector: [1]})
+        assert not _matches(values, {selector: [1]})
     signatures = [serving._signature(dict(k=v), 0, (1,)) for v in (0, False, Format.DEFAULT, -0., 0.)]
     assert len(set(signatures)) == len(signatures)
 

@@ -50,19 +50,12 @@ GLUON_MODULE = "triton.experimental.gluon.language"
 
 T = TypeVar("T")
 
+# Installed by the HCU backend extension only when tuning is enabled.
+_layout = None
+
 # -----------------------------------------------------------------------------
 # Dependencies Finder
 # -----------------------------------------------------------------------------
-
-
-def _check_global_values(global_values):
-    """The ordinary JIT comparison, also used before prepared operator replay."""
-    not_present=object()
-    for (name,_),(value,namespace) in global_values.items():
-        current=namespace.get(name,not_present)
-        if current!=value:
-            raise RuntimeError(
-                f"Global variable {name} has changed since we compiled this kernel, from {value} to {current}")
 
 
 class DependenciesFinder(ast.NodeVisitor):
@@ -755,31 +748,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return options, signature, constexprs, attrs
 
     def run(self, *args, grid, warmup, **kwargs):
-        if knobs.enable_layout_tuning:
-            from ._layout_region import active_layout_region, internal_launch, LayoutTuneError
-            layout_region = active_layout_region.get()
-            if layout_region is not None:
-                return layout_region.run_jit(self, args, grid, warmup, kwargs)
-            if getattr(self, "_hcu_layout_tune", False) and not internal_launch.get() and not warmup:
-                raise LayoutTuneError(f"{self.__name__} requires a @triton.layout_tune_op() boundary")
-        bound = self._bind_launch(args, kwargs, warmup=warmup)
-        if bound is None:
-            return None
-        kernel, bound_args, specialization, stream = bound
-        if warmup:
-            return kernel
-
-        assert grid is not None
-        if callable(grid):
-            grid = grid(bound_args)
-        if knobs.enable_layout_tuning and knobs.layout_launches and not self.pre_run_hooks and not internal_launch.get():
-            from triton.backends.hcu.layout_search.serving import dispatch
-            if dispatch(self, kernel, grid, bound_args, kwargs, stream):
-                return kernel
-        return self._launch_bound(kernel, grid, bound_args, specialization, stream)
-
-    def _bind_launch(self, args, kwargs, *, warmup):
-        """Resolve one ordinary JIT call without evaluating its grid or launching it."""
+        if _layout is not None:
+            if (region := _layout.active_layout_region.get()) is not None:
+                return region.run_jit(self, args, grid, warmup, kwargs)
+            if getattr(self, "_hcu_layout_tune", False) and not warmup and not _layout.internal_launch.get():
+                raise _layout.LayoutTuneError(f"{self.__name__} requires a @triton.layout_tune_op() boundary")
         kwargs["debug"] = kwargs.get("debug", self.debug) or knobs.runtime.debug
         kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
         # FlagPrism: options must affect specialization and cache keys.
@@ -810,28 +783,44 @@ class JITFunction(JITCallable, KernelInterface[T]):
             if kernel is None:
                 return None
 
-        _check_global_values(self.used_global_vals)
-        return kernel, bound_args, specialization, stream
+        # Check that used global values have not changed.
+        not_present = object()
+        for (name, _), (val, globals_dict) in self.used_global_vals.items():
+            if (newVal := globals_dict.get(name, not_present)) != val:
+                raise RuntimeError(
+                    f"Global variable {name} has changed since we compiled this kernel, from {val} to {newVal}")
 
-    @staticmethod
-    def _launch_bound(kernel, grid, bound_args, specialization, stream):
-        """Launch a resolved call with an already evaluated grid and the original ABI."""
-        grid_size = len(grid)
-        grid_0 = grid[0]
-        grid_1 = grid[1] if grid_size > 1 else 1
-        grid_2 = grid[2] if grid_size > 2 else 1
-        if hasattr(kernel, "result"):
-            kernel = kernel.result()
-        validate_node_launch_bindings(kernel, bound_args, specialization)
-        launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-        # flagtree tle distributed: Add dist_param to kernel.run
-        dist_param = []
-        ctx = DistributedRtContext()
-        if ctx.is_lite_mode:
-            dist_param += [ctx.comm_ptr, ctx.mem_ptr]
-        kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
-                   launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
-                   *bound_args.values())
+        if not warmup:
+            # canonicalize grid
+            assert grid is not None
+            if callable(grid):
+                grid = grid(bound_args)
+            grid_size = len(grid)
+            grid_0 = grid[0]
+            grid_1 = grid[1] if grid_size > 1 else 1
+            grid_2 = grid[2] if grid_size > 2 else 1
+            if hasattr(kernel, "result"):
+                kernel = kernel.result()
+            if _layout is not None:
+                if (pending := _layout.prepared_launch.get()) is not None and pending[0] is self:
+                    selected = pending[1](kernel, bound_args, grid)
+                    if selected is not None:
+                        return selected
+                elif _layout.launches and target.backend == "hip" and target.arch == "gfx936" and target.warp_size == 64:
+                    if _layout.dispatch(self, kernel, grid, bound_args, kwargs, stream):
+                        return kernel
+            validate_node_launch_bindings(kernel, bound_args, specialization)
+            # launch kernel
+            launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
+            # flagtree tle distributed: Add dist_param to kernel.run
+            dist_param = []
+            ctx = DistributedRtContext()
+            if ctx.is_lite_mode:
+                dist_param += [ctx.comm_ptr, ctx.mem_ptr]
+            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
+                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
+                       *bound_args.values())
+
         return kernel
 
     def repr(self, _):
