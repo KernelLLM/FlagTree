@@ -328,6 +328,27 @@ def get_package_data(backends):
     }
 
 
+def finalize_build_tree(build_lib):
+    """Stage private model resources only in the HCU wheel."""
+    root = Path("cost_model")
+    model = Path(build_lib) / "triton/backends/hcu/layout_search/_model"
+    # A reused wheel tree must not retain an earlier model or calibration.
+    if model.is_dir():
+        shutil.rmtree(model)
+    config = root / "configs/ttgir-ranking-v1.json"
+    if not config.is_file() or not (root / "src/cost_model_ttgir/__init__.py").is_file():
+        return
+    calibration = json.loads(config.read_text())["prediction"]["calibration_root"]
+    (model / "configs").mkdir(parents=True)
+    shutil.copy2(config, model / "configs")
+    for directory in ("src/cost_model_ttgir", "data/prepared/reference", calibration):
+        for path in (root / directory).rglob("*"):
+            if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
+                destination = model / path.relative_to(root)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
+
+
 def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     cache.store(
         file="hcu-llvm22-188a510-glibc2.35-glibcxx3.4.30-ubuntu-x86_64",

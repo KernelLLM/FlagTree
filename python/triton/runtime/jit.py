@@ -50,6 +50,9 @@ GLUON_MODULE = "triton.experimental.gluon.language"
 
 T = TypeVar("T")
 
+# Installed by the HCU backend extension only when tuning is enabled.
+_layout = None
+
 # -----------------------------------------------------------------------------
 # Dependencies Finder
 # -----------------------------------------------------------------------------
@@ -745,6 +748,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return options, signature, constexprs, attrs
 
     def run(self, *args, grid, warmup, **kwargs):
+        if _layout is not None:
+            if (region := _layout.active_layout_region.get()) is not None:
+                return region.run_jit(self, args, grid, warmup, kwargs)
+            if getattr(self, "_hcu_layout_tune", False) and not warmup and not _layout.internal_launch.get():
+                raise _layout.LayoutTuneError(f"{self.__name__} requires a @triton.layout_tune_op() boundary")
         kwargs["debug"] = kwargs.get("debug", self.debug) or knobs.runtime.debug
         kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
         # FlagPrism: options must affect specialization and cache keys.
@@ -793,6 +801,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
             grid_2 = grid[2] if grid_size > 2 else 1
             if hasattr(kernel, "result"):
                 kernel = kernel.result()
+            if _layout is not None:
+                if (pending := _layout.prepared_launch.get()) is not None and pending[0] is self:
+                    selected = pending[1](kernel, bound_args, grid)
+                    if selected is not None:
+                        return selected
+                elif _layout.launches and target.backend == "hip" and target.arch == "gfx936" and target.warp_size == 64:
+                    if _layout.dispatch(self, kernel, grid, bound_args, kwargs, stream):
+                        return kernel
             validate_node_launch_bindings(kernel, bound_args, specialization)
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
