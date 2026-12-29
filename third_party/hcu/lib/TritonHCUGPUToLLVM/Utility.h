@@ -1,6 +1,7 @@
 #ifndef TRITON_THIRD_PARTY_HCU_LIB_TRITONHCUGPUTOLLVM_UTILITY_H_
 #define TRITON_THIRD_PARTY_HCU_LIB_TRITONHCUGPUTOLLVM_UTILITY_H_
 
+#include "Analysis/MatrixLayout.h"
 #include "TargetInfo.h"
 #include "TritonHCUGPUToLLVM/GCNAsmFormat.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
@@ -110,14 +111,6 @@ bool doesSwizzleInsideWarp(RewriterBase &rewriter,
 
 // Return true if op is used by DotScaledOp or UpcastMXFPOp ops.
 bool isUsedByDotScaledOp(Operation *op);
-
-// Check if the result of this tl.dot is used as opA or opB of another tl.dot
-// in the same region
-bool isChainDotHead(mlir::triton::DotOpInterface dotOp, unsigned opIdx = 0);
-
-// Check if the opA of this tl.dot is the result of another tl.dot
-// in the same region
-bool isChainDotTail(mlir::triton::DotOpInterface dotOp);
 
 // Software implementation of converting an 8-element vector of MXFP4 elements
 // to a wider type: BF16 or FP16 for target before CDNA4.

@@ -24,6 +24,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "llvm/ADT/StringRef.h"
 #include <deque>
 
 namespace mlir::triton::gpu {
@@ -36,6 +37,12 @@ namespace mlir::triton::gpu {
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 namespace {
+
+static constexpr llvm::StringLiteral kPinLayoutAttr = "pin_layout";
+#ifdef __TLE__
+static constexpr llvm::StringLiteral kPinLayoutConflictAttr =
+    "ttg.layout_pin_conflict";
+#endif
 
 #ifdef __TLE__
 static bool touchesTleRemotePointerPath(Value value, DenseSet<Value> &visited) {
@@ -111,6 +118,7 @@ public:
 #ifdef __TLE__
     llvm::SmallSetVector<Attribute, 8> hardEncodings;
 #endif
+    llvm::SmallSetVector<Attribute, 8> pinnedEncodings;
   };
   LayoutPropagation(FuncOp F) : funcOp(F) {}
   // Find the anchor ops and set their layout in the data structure.
@@ -125,7 +133,7 @@ public:
   void setEncoding(ValueRange values, LayoutInfo &info,
                    SmallVector<Value> &changed, Operation *op);
   // Resolve cases where a value has multiple layouts associated to it.
-  void resolveConflicts();
+  bool resolveConflicts();
   // Rewrite the IR for the full module.
   void rewrite();
   // Rewrite the IR for a region.
@@ -234,6 +242,8 @@ bool isLayoutAnchor(Operation *op) {
   if (isTleExplicitConvertLayoutOp(op))
     return true;
 #endif
+  if (op->hasAttr(kPinLayoutAttr))
+    return true;
   if (isa<DescriptorOpInterface>(op))
     return true;
   if (isa<LoadOp, StoreOp>(op))
@@ -257,7 +267,7 @@ bool isLayoutAnchor(Operation *op) {
 
 void LayoutPropagation::initAnchorLayout() {
   auto addAnchor = [&](Value v, Attribute encoding = nullptr,
-                       bool hard = false) {
+                       bool hard = false, bool pinned = false) {
     if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
       Attribute anchorEncoding = encoding ? encoding : tensorType.getEncoding();
       auto &info = layouts[v];
@@ -266,6 +276,11 @@ void LayoutPropagation::initAnchorLayout() {
 #else
       info.add(anchorEncoding);
 #endif
+      if (pinned) {
+        Attribute pin = tensorType.getEncoding();
+        info.add(pin);
+        info.pinnedEncodings.insert(pin);
+      }
     }
   };
 
@@ -278,15 +293,16 @@ void LayoutPropagation::initAnchorLayout() {
 
   funcOp.walk([&](Operation *op) {
     if (isLayoutAnchor(op)) {
+      bool pinned = op->hasAttr(kPinLayoutAttr);
       for (auto result : op->getResults()) {
 #ifdef __TLE__
         bool hard = isTleExplicitConvertLayoutOp(op);
         Attribute explicitEncoding =
             hard ? getTleExplicitResultEncoding(op, result.getResultNumber())
                  : nullptr;
-        addAnchor(result, explicitEncoding, hard);
+        addAnchor(result, explicitEncoding, hard, pinned);
 #else
-        addAnchor(result);
+        addAnchor(result, nullptr, false, pinned);
 #endif
       }
     }
@@ -412,14 +428,35 @@ void LayoutPropagation::propagateLayout() {
   }
 }
 
-void LayoutPropagation::resolveConflicts() {
+bool LayoutPropagation::resolveConflicts() {
+  bool pinConflict = false;
   for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
     if (info.encodings.size() <= 1)
       continue;
-    // Hacky resolve, prefer block encoding.
-    // TODO: add a proper heuristic.
+
+#ifdef __TLE__
+    // Preserve an explicit TLE encoding even if a tuning candidate pins this
+    // value differently. The Wave pipeline discards the conflicting candidate.
+    if (!info.hardEncodings.empty()) {
+      Attribute encoding = *info.hardEncodings.begin();
+      pinConflict |= !info.pinnedEncodings.empty() &&
+                     !info.pinnedEncodings.contains(encoding);
+      info.encodings.clear();
+      info.encodings.insert(encoding);
+      info.hardEncodings.clear();
+      info.hardEncodings.insert(encoding);
+      continue;
+    }
+#endif
+    if (!info.pinnedEncodings.empty()) {
+      Attribute encoding = *info.pinnedEncodings.begin();
+      info.encodings.clear();
+      info.encodings.insert(encoding);
+      continue;
+    }
+
     Attribute encoding = *info.encodings.begin();
     bool isLoadOrStore =
         op && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(op);
@@ -432,16 +469,8 @@ void LayoutPropagation::resolveConflicts() {
     }
     info.encodings.clear();
     info.encodings.insert(encoding);
-#ifdef __TLE__
-    if (!info.hardEncodings.empty()) {
-      Attribute hardEncoding = *info.hardEncodings.begin();
-      info.encodings.clear();
-      info.encodings.insert(hardEncoding);
-      info.hardEncodings.clear();
-      info.hardEncodings.insert(hardEncoding);
-    }
-#endif
   }
+  return pinConflict;
 }
 
 void LayoutPropagation::dump() {
@@ -1097,6 +1126,11 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
   // Check if all the operations in the slice can be rematerialized.
   for (Value v : slice) {
     if (Operation *op = v.getDefiningOp()) {
+      // A pinned op must never be cloned into another layout by backward
+      // rematerialization.  Forward propagation already handles it by leaving a
+      // convert at the boundary; rewriting it here would undo the pin.
+      if (op->hasAttr(kPinLayoutAttr))
+        return failure();
       if (!canBeRemat(op))
         return failure();
     }
@@ -1215,7 +1249,8 @@ void LayoutRematerialization::backwardRematerialization(
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
   LogicalResult result = getRematerializableSlice(
-      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout);
+      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
+      [](Operation *op) { return op->hasAttr(kPinLayoutAttr); });
   if (result.failed()) {
     LDBG("  getRematerializableSlice failed");
     return;
@@ -1743,13 +1778,19 @@ public:
     ModuleOp m = getOperation();
 
     // 1. Propagate layout forward starting from "anchor" ops.
-    m.walk([](FuncOp funcOp) {
+    bool pinConflict = false;
+    m.walk([&](FuncOp funcOp) {
       LayoutPropagation layoutPropagation(funcOp);
       layoutPropagation.initAnchorLayout();
       layoutPropagation.propagateLayout();
-      layoutPropagation.resolveConflicts();
+      pinConflict |= layoutPropagation.resolveConflicts();
       layoutPropagation.rewrite();
     });
+#ifdef __TLE__
+    if (pinConflict)
+      m->setAttr(kPinLayoutConflictAttr,
+                 IntegerAttr::get(IntegerType::get(context, 32), 1));
+#endif
 
     LLVM_DEBUG({
       DBGS() << "Module after propagating layouts forward:\n";

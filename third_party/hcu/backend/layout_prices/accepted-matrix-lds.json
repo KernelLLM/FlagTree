@@ -1,0 +1,133 @@
+{
+  "conservative": [
+    {
+      "bank_rounds": 16,
+      "completion_ns": 44.14459949730766,
+      "direction": "read",
+      "issue_ns": 32.60035725537334,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired read 4B/16 rounds. Wave64 N4/8/16 issue, net completion and matched W4/P4 frozen addresses. MEASUREMENTS sha256 bff78e3250ebcf94f4901444c43374f2d0da5bd1ea70758e67a134136483a58c. Maximum independent observed p90"
+    },
+    {
+      "bank_rounds": 32,
+      "completion_ns": 65.49460581435268,
+      "direction": "read",
+      "issue_ns": 25.20367421613922,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired read 4B/32 rounds. Wave64 N4/8/16 issue, net completion and matched W8/P4 frozen addresses. MEASUREMENTS sha256 bff78e3250ebcf94f4901444c43374f2d0da5bd1ea70758e67a134136483a58c. Maximum independent observed p90"
+    },
+    {
+      "bank_rounds": 16,
+      "completion_ns": 45.401016935080634,
+      "direction": "write",
+      "issue_ns": 28.87638209473879,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired write 4B/16 rounds. Wave64 N4/8/16 issue, net completion and matched W4/P4 frozen addresses. MEASUREMENTS sha256 4fb62a346f6b53bb7da554fcf6c6adbf3bae194b3e3e4e6ae9849fbfa6753c42. Maximum independent observed p90"
+    },
+    {
+      "bank_rounds": 32,
+      "completion_ns": 66.77046162894807,
+      "direction": "write",
+      "issue_ns": 29.379003116737145,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired write 4B/32 rounds. Wave64 N4/8/16 issue, net completion and matched W8/P4 frozen addresses. MEASUREMENTS sha256 4fb62a346f6b53bb7da554fcf6c6adbf3bae194b3e3e4e6ae9849fbfa6753c42. Maximum independent observed p90"
+    }
+  ],
+  "deployed_profile_sha256": "78d5ecc560d337e7d1b2508d4ba840198c8989e58b6ecfa16762e232db5d0086",
+  "nominal": [
+    {
+      "bank_rounds": 16,
+      "completion_ns": 43.8755506129407,
+      "direction": "read",
+      "issue_ns": 23.62045192936243,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired read 4B/16 rounds. Wave64 N4/8/16 issue, net completion and matched W4/P4 frozen addresses. MEASUREMENTS sha256 bff78e3250ebcf94f4901444c43374f2d0da5bd1ea70758e67a134136483a58c. Independent run medians"
+    },
+    {
+      "bank_rounds": 32,
+      "completion_ns": 65.19597321935737,
+      "direction": "read",
+      "issue_ns": 23.200957130660708,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired read 4B/32 rounds. Wave64 N4/8/16 issue, net completion and matched W8/P4 frozen addresses. MEASUREMENTS sha256 bff78e3250ebcf94f4901444c43374f2d0da5bd1ea70758e67a134136483a58c. Independent run medians"
+    },
+    {
+      "bank_rounds": 16,
+      "completion_ns": 45.40078728014048,
+      "direction": "write",
+      "issue_ns": 25.013353916421934,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired write 4B/16 rounds. Wave64 N4/8/16 issue, net completion and matched W4/P4 frozen addresses. MEASUREMENTS sha256 4fb62a346f6b53bb7da554fcf6c6adbf3bae194b3e3e4e6ae9849fbfa6753c42. Independent run medians"
+    },
+    {
+      "bank_rounds": 32,
+      "completion_ns": 66.76835591610072,
+      "direction": "write",
+      "issue_ns": 27.172338153813886,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired write 4B/32 rounds. Wave64 N4/8/16 issue, net completion and matched W8/P4 frozen addresses. MEASUREMENTS sha256 4fb62a346f6b53bb7da554fcf6c6adbf3bae194b3e3e4e6ae9849fbfa6753c42. Independent run medians"
+    }
+  ],
+  "parser_provenance": {
+    "path": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds/PARSER-PROVENANCE.json",
+    "sha256": "fc6fbf8d42712379793f20e00e13c96826c056ff76d36eb3bc045e5957fb24a9"
+  },
+  "per_key": [
+    {
+      "accepted": true,
+      "bank_rounds": 16,
+      "direction": "read",
+      "lane_bytes": 4,
+      "packets": 4,
+      "source": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds-round3/ACCEPTED-LDS-ROWS.json",
+      "source_sha256": "e21a758a1b51132f51c27716434b9ec1bf1099f6762cc2ffe5a0d147aa8b55e5",
+      "waves": 4
+    },
+    {
+      "accepted": true,
+      "bank_rounds": 32,
+      "direction": "read",
+      "lane_bytes": 4,
+      "packets": 4,
+      "source": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds-round3/ACCEPTED-LDS-ROWS.json",
+      "source_sha256": "e21a758a1b51132f51c27716434b9ec1bf1099f6762cc2ffe5a0d147aa8b55e5",
+      "waves": 8
+    },
+    {
+      "accepted": true,
+      "bank_rounds": 16,
+      "direction": "write",
+      "lane_bytes": 4,
+      "packets": 4,
+      "source": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds-round2/ACCEPTED-LDS-ROWS.json",
+      "source_sha256": "ae3d8cb63c8e057504f9204a1c07cc183ee6111fc3d816a246de526b475efd7d",
+      "waves": 4
+    },
+    {
+      "accepted": true,
+      "bank_rounds": 32,
+      "direction": "write",
+      "lane_bytes": 4,
+      "packets": 4,
+      "source": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds-round2/ACCEPTED-LDS-ROWS.json",
+      "source_sha256": "ae3d8cb63c8e057504f9204a1c07cc183ee6111fc3d816a246de526b475efd7d",
+      "waves": 8
+    }
+  ],
+  "schema": "gfx936-lds-independent-rows-v1",
+  "sources": [
+    {
+      "direction": "write",
+      "path": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds-round2/ACCEPTED-LDS-ROWS.json",
+      "round": 2,
+      "sha256": "ae3d8cb63c8e057504f9204a1c07cc183ee6111fc3d816a246de526b475efd7d"
+    },
+    {
+      "direction": "read",
+      "path": "/dev/shm/fg-wave-online-full-20261203/price-audit/lds-round3/ACCEPTED-LDS-ROWS.json",
+      "round": 3,
+      "sha256": "e21a758a1b51132f51c27716434b9ec1bf1099f6762cc2ffe5a0d147aa8b55e5"
+    }
+  ],
+  "table": "layout_exchange.lds"
+}

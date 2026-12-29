@@ -771,6 +771,8 @@ def get_package_dirs():
             # Install the contents of each backend's `tools` directory into
             # `triton.tools.extra`.
             for x in os.listdir(backend.tools_dir):
+                if x == "__pycache__" or not os.path.isdir(os.path.join(backend.tools_dir, x)):
+                    continue
                 yield (f"triton.tools.extra.{x}", os.path.join(backend.tools_dir, x))
 
     if check_env_flag("TRITON_BUILD_PROTON", "ON"):  # Default ON
@@ -807,6 +809,8 @@ def get_packages():
             # Install the contents of each backend's `tools` directory into
             # `triton.tools.extra`.
             for x in os.listdir(backend.tools_dir):
+                if x == "__pycache__" or not os.path.isdir(os.path.join(backend.tools_dir, x)):
+                    continue
                 yield f"triton.tools.extra.{x}"
 
     if check_env_flag("TRITON_BUILD_PROTON", "ON"):  # Default ON
@@ -836,6 +840,8 @@ def add_link_to_backends(external_only):
             # `triton.tools.extra`.
             extra_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "python", "triton", "tools", "extra"))
             for x in os.listdir(backend.tools_dir):
+                if x == "__pycache__" or not os.path.isdir(os.path.join(backend.tools_dir, x)):
+                    continue
                 src_dir = os.path.join(backend.tools_dir, x)
                 install_dir = os.path.join(extra_dir, x)
                 update_symlink(install_dir, src_dir)

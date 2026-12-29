@@ -26,11 +26,12 @@
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
 #include "third_party/hcu/include/Utils/Utility.h"
-#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Interfaces.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/ADT/STLExtras.h"
 #include <limits>
 
 // clang-format off
@@ -42,6 +43,20 @@
 
 using namespace mlir;
 using namespace mlir::triton::hcugpu;
+using mlir::triton::gpu::BlockedEncodingAttr;
+using mlir::triton::gpu::DotOperandEncodingAttr;
+
+namespace {
+// Canonicalization only needs host index arithmetic. Keep this IR library
+// independent of LLVM lowering utilities (including in read-only analyzers).
+size_t linearizeTileIndex(ArrayRef<unsigned> index, ArrayRef<unsigned> shape,
+                         ArrayRef<unsigned> order) {
+  size_t result = 0;
+  for (unsigned dim : llvm::reverse(order))
+    result = result * shape[dim] + index[dim];
+  return result;
+}
+} // namespace
 
 void mlir::triton::hcugpu::TritonHCUGPUDialect::initialize() {
   addAttributes<
@@ -221,7 +236,7 @@ struct CononicalizeExtractSliceAndConcat
     auto srcToDstShape = LLVM::HCU::multiDimElementwise<int64_t, int64_t>(
         dstShape, srcShape, std::divides<unsigned>());
     auto linearSrcIdx =
-        mlir::LLVM::linearize(multiDimSrcIdx, srcToDstShape, defaultOrder);
+        linearizeTileIndex(multiDimSrcIdx, srcToDstShape, defaultOrder);
 
     // Replace extract_slice with the concat operand
     assert(linearSrcIdx < concatOp->getNumOperands() &&
@@ -575,7 +590,7 @@ LogicalResult ConcatOp::verify() {
     auto multiDimOperandIdx = LLVM::HCU::multiDimElementwise<int32_t, int64_t>(
         elemCoordsArray, srcShape, std::divides<unsigned>());
     auto linearOperandIdx =
-        mlir::LLVM::linearize(multiDimOperandIdx, srcToDstShape, defaultOrder);
+        linearizeTileIndex(multiDimOperandIdx, srcToDstShape, defaultOrder);
 
     // 4.   subtract dst coordinates and start coordinates of the tile
 

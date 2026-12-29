@@ -1,0 +1,1698 @@
+{
+  "archive_id": "gfx936-oob-exact-v1",
+  "compute_units": 80,
+  "evidence_source": "Independent wave64 uniformly launched grid320 all-OOB P1 C4 load; direct exact observed widths only; no transfer across widths or launch size",
+  "independent_receipt_sha256": "6c1f26837092457ce0a9ca6fadfac734487c8deb580120cb97f7ac5246fa556a",
+  "phases": {
+    "0": [
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 53.718050000000005,
+          "direction": "load",
+          "issue_ns": 13.4435,
+          "lane_bytes": 2,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b2-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 53.7013,
+              "I": 13.4393,
+              "R": 40.262
+            },
+            "raw_sha256": "ed4c563e4a41fb98a604a077684bca17cae053a13e11b67a355388f9bd58c0c4"
+          },
+          {
+            "id": "cal-w1-b2-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 53.7348,
+              "I": 13.4477,
+              "R": 40.2871
+            },
+            "raw_sha256": "48a9221cc989cdbc070c473cd4a0a31d358a06f59be37ee2431cfbc0bdc3928a"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 61.9522,
+          "direction": "load",
+          "issue_ns": 5.5174,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b8-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 61.9889,
+              "I": 5.5437,
+              "R": 56.4452
+            },
+            "raw_sha256": "83a84914c5d2c82b8a72ef26a456adf35f8fd9344cb1754ab295e81a7f8298a1"
+          },
+          {
+            "id": "cal-w1-b8-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 61.9155,
+              "I": 5.4911,
+              "R": 56.4244
+            },
+            "raw_sha256": "f75d175fadb01f49de5dc46347e70e716137b84f0036c38396373168755aa1f2"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 72.67899999999999,
+          "direction": "load",
+          "issue_ns": 16.27225,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b16-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 72.7404,
+              "I": 16.2952,
+              "R": 56.44519999999999
+            },
+            "raw_sha256": "79b486932bff00055e96bed2011114ff4c37beed6dfbf87d2b96c6c463a2f974"
+          },
+          {
+            "id": "cal-w1-b16-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 72.6176,
+              "I": 16.2493,
+              "R": 56.36829999999999
+            },
+            "raw_sha256": "244ccc0bf490df2a00f2ae1cb153421e7837e87bd82c515618e9d746a504d2c3"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 51.18675,
+          "direction": "load",
+          "issue_ns": 11.267050000000001,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "hold-w1-b4-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 51.0687,
+              "I": 11.3393,
+              "R": 39.7294
+            },
+            "raw_sha256": "c08135867d8fe029a5f6b30d8e5bc90f08b5e70c2f3431b26b02bec4a8df29d1"
+          },
+          {
+            "id": "hold-w1-b4-p0",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 51.3048,
+              "I": 11.1948,
+              "R": 40.11
+            },
+            "raw_sha256": "4386a2e80f55766993cb504680b6d5dc1bc4047768d98d4f16e824feee4698ea"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 48.525150000000004,
+          "direction": "load",
+          "issue_ns": 8.26555,
+          "lane_bytes": 2,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b2-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.3031,
+              "I": 8.2373,
+              "R": 40.0658
+            },
+            "raw_sha256": "60dd9e359048b71f31bfbeda8d0c69b1a64bd6a77100731d34b2d97ff738fc64"
+          },
+          {
+            "id": "cal-w2-b2-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.7472,
+              "I": 8.2938,
+              "R": 40.4534
+            },
+            "raw_sha256": "98d805d15ed80fec720a61c227fd18d877b08cc31bddf4db1888ab1b90c2f90b"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 57.0154,
+          "direction": "load",
+          "issue_ns": 5.060499999999999,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b8-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 56.8206,
+              "I": 5.0432,
+              "R": 51.7774
+            },
+            "raw_sha256": "9c6ebfe63bd5a4edc4881cbb76cbc4183e626ca41a079c491fd0fcdfccd7a5cb"
+          },
+          {
+            "id": "cal-w2-b8-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 57.2102,
+              "I": 5.0778,
+              "R": 52.132400000000004
+            },
+            "raw_sha256": "5b06eb286d5ca34a4e44b91b38dae33c4affd02c70e6689025b7a079634a3413"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 71.832,
+          "direction": "load",
+          "issue_ns": 16.446649999999998,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b16-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 71.446,
+              "I": 16.4186,
+              "R": 55.0274
+            },
+            "raw_sha256": "eec9aeab433efa966d8241c10b8c3cd923e3e83c244e85bcf3b735796b5b8da2"
+          },
+          {
+            "id": "cal-w2-b16-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 72.218,
+              "I": 16.4747,
+              "R": 55.743300000000005
+            },
+            "raw_sha256": "5cc9609cfcdcfc95554975691f1893d0c9bc94d9d6d7ef3cdb50b221f587c2b1"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 48.5917,
+          "direction": "load",
+          "issue_ns": 8.28155,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "hold-w2-b4-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.3828,
+              "I": 8.2223,
+              "R": 40.1605
+            },
+            "raw_sha256": "0b8b9b634a1b60e20058897e2ade885d3692bef0d185589aecabceb8f15350a1"
+          },
+          {
+            "id": "hold-w2-b4-p0",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.8006,
+              "I": 8.3408,
+              "R": 40.4598
+            },
+            "raw_sha256": "a1839dd4d5e82c3be38562f3c69ea152c7443cebf9ced54783f9c744580f947f"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 69.00445,
+          "direction": "load",
+          "issue_ns": 4.05325,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "cal-w4-b8-p0",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 68.8245,
+              "I": 4.0468,
+              "R": 64.7777
+            },
+            "raw_sha256": "81c5459cb4071d246d9d158ac5ec6e4ad30b7fb81f1a8e68677c2149024d0d82"
+          },
+          {
+            "id": "cal-w4-b8-p0",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 69.1844,
+              "I": 4.0597,
+              "R": 65.12469999999999
+            },
+            "raw_sha256": "5042bf278608d2452e906179f85d0e3bcefc201408840c223831306499f31b3e"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 85.24525,
+          "direction": "load",
+          "issue_ns": 14.7635,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "cal-w4-b16-p0",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 85.321,
+              "I": 14.7541,
+              "R": 70.5669
+            },
+            "raw_sha256": "d22413d6c65fb16e930d1c3afd69ef354f036f8c03241c1fbce87fe37a2a22c4"
+          },
+          {
+            "id": "cal-w4-b16-p0",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 85.1695,
+              "I": 14.7729,
+              "R": 70.3966
+            },
+            "raw_sha256": "64d408f280f35ff6393fba6785901ee8ef2f518206bd6007a73416291ade78a9"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 42.2958,
+          "direction": "load",
+          "issue_ns": 8.428149999999999,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "hold-w4-b4-p0",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 42.1412,
+              "I": 8.4058,
+              "R": 33.7354
+            },
+            "raw_sha256": "5604e4bb97bda019bf4b943bff354553ab17cac94c608403d1d2ca69b6abdd36"
+          },
+          {
+            "id": "hold-w4-b4-p0",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 42.4504,
+              "I": 8.4505,
+              "R": 33.999900000000004
+            },
+            "raw_sha256": "0c9508b372e09f65c678a37ca8ad79ab1ddfbc2a736a6d33697b3f58b0a9d56d"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 104.17755,
+          "direction": "load",
+          "issue_ns": 6.1048,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "cal-w8-b8-p0",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 103.9041,
+              "I": 6.241,
+              "R": 97.6631
+            },
+            "raw_sha256": "a14359f431f684cc7a264cd147ad3c6d6ccd6b24c3b588dbdc488f1580e91c52"
+          },
+          {
+            "id": "cal-w8-b8-p0",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 104.451,
+              "I": 5.9686,
+              "R": 98.4824
+            },
+            "raw_sha256": "e7c3547b9256c15579ec4f61ef25e5d7b692276ebc35d656872f72978a49eece"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 111.91425,
+          "direction": "load",
+          "issue_ns": 15.41705,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "cal-w8-b16-p0",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 111.5507,
+              "I": 15.3495,
+              "R": 96.2012
+            },
+            "raw_sha256": "b7bf53b4bc1d556390b8a1804e17c20a7100218755eb739679b0379cdc114a80"
+          },
+          {
+            "id": "cal-w8-b16-p0",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 112.2778,
+              "I": 15.4846,
+              "R": 96.7932
+            },
+            "raw_sha256": "3c23fbf2a633e2460a2217062bd941e9e0d2d621dc61a4aa8a92b4a167c01734"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 47.478300000000004,
+          "direction": "load",
+          "issue_ns": 19.9448,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "hold-w8-b4-p0",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 47.3844,
+              "I": 19.9217,
+              "R": 27.462699999999998
+            },
+            "raw_sha256": "d1a707d10de92202878743c4349646c387fb84c4e391fd8151d08518f0508543"
+          },
+          {
+            "id": "hold-w8-b4-p0",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 47.5722,
+              "I": 19.9679,
+              "R": 27.604300000000002
+            },
+            "raw_sha256": "47cfbe135ffd4bda5dce33359133041018f523aea52872892475ba5ab53e70c0"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      }
+    ],
+    "16": [
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 53.74605,
+          "direction": "load",
+          "issue_ns": 13.4435,
+          "lane_bytes": 2,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b2-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 53.7573,
+              "I": 13.4393,
+              "R": 40.318
+            },
+            "raw_sha256": "c9a1aa23c21f51e45ba8c39c5c536bd4b7b63ab581b6a3446f30dd19392006b7"
+          },
+          {
+            "id": "cal-w1-b2-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 53.7348,
+              "I": 13.4477,
+              "R": 40.2871
+            },
+            "raw_sha256": "1939ab682e6e0580ed993f1c8433a1d1aebca8403285b16c3c401ab894c32c5e"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 61.9242,
+          "direction": "load",
+          "issue_ns": 5.5174,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b8-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 61.9889,
+              "I": 5.5437,
+              "R": 56.4452
+            },
+            "raw_sha256": "ac998a961d2848331c9f2c6aa376d87c6b74e3a2036fbf46dc2525c79d74112e"
+          },
+          {
+            "id": "cal-w1-b8-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 61.8595,
+              "I": 5.4911,
+              "R": 56.368399999999994
+            },
+            "raw_sha256": "f1a7a16160bbaa908dd84b59b23d89b2a10cc0fa70855064c2a66e2591ce0ebc"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 72.679,
+          "direction": "load",
+          "issue_ns": 16.24425,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b16-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 72.7404,
+              "I": 16.2392,
+              "R": 56.5012
+            },
+            "raw_sha256": "1f9f6fe7d377d0a8c8367fb62b0e28dcb454743c32973be157e491d24a5fa8e6"
+          },
+          {
+            "id": "cal-w1-b16-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 72.6176,
+              "I": 16.2493,
+              "R": 56.36829999999999
+            },
+            "raw_sha256": "485f5cdf3fd2f440ee541d5a6b266f5a9ce054ab74b7c9bcbe1adf88a718d0bd"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 51.2008,
+          "direction": "load",
+          "issue_ns": 11.8292,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "hold-w1-b4-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 51.0687,
+              "I": 11.5073,
+              "R": 39.5614
+            },
+            "raw_sha256": "a062ce38485a26f3fa17b0aeb08cab31853815b6fbaa30cd6ca311d93debc7fe"
+          },
+          {
+            "id": "hold-w1-b4-p16",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 51.3329,
+              "I": 12.1511,
+              "R": 39.1818
+            },
+            "raw_sha256": "06ac6db5027e7afadc71bc7721d06222c9d6a27e066e44bdd467a78d3972a704"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 48.51065,
+          "direction": "load",
+          "issue_ns": 8.32175,
+          "lane_bytes": 2,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b2-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.4152,
+              "I": 8.2933,
+              "R": 40.1219
+            },
+            "raw_sha256": "62412b1f9fd76b18e23607a3d105ab5cf138cb1beaa5f270a0178bea44218225"
+          },
+          {
+            "id": "cal-w2-b2-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.6061,
+              "I": 8.3502,
+              "R": 40.2559
+            },
+            "raw_sha256": "219421690aa49fd1fa58fd73da0c992ce7c77717b6e5fe600663dbde40a88976"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 57.0154,
+          "direction": "load",
+          "issue_ns": 5.173,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b8-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 56.8206,
+              "I": 5.1553,
+              "R": 51.6653
+            },
+            "raw_sha256": "3a3091e39d8e2c56250072f42550b89793999389a0cd90ab3fde4afa711260f8"
+          },
+          {
+            "id": "cal-w2-b8-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 57.2102,
+              "I": 5.1907,
+              "R": 52.0195
+            },
+            "raw_sha256": "b1860e5a287bdbcbd6400b9ba2065bbd74ac9a555105b82756b295644fd3afbb"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 71.7189,
+          "direction": "load",
+          "issue_ns": 16.446849999999998,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b16-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 71.5301,
+              "I": 16.3625,
+              "R": 55.16760000000001
+            },
+            "raw_sha256": "e29feb2e1a2ed470f03d79e6a9f06fedb38e307a914b48941587847fe98a012c"
+          },
+          {
+            "id": "cal-w2-b16-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 71.9077,
+              "I": 16.5312,
+              "R": 55.37650000000001
+            },
+            "raw_sha256": "d63867ac6e844240d5d7f169cd3d480a3e088007c9470c7ca69645cc937e8c2c"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 48.550050000000006,
+          "direction": "load",
+          "issue_ns": 8.2674,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "hold-w2-b4-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.243,
+              "I": 8.2223,
+              "R": 40.020700000000005
+            },
+            "raw_sha256": "ad0b503fe1a0b7dafc97e174c2e6f58855a77ef962f8895cbaff67549a055b9c"
+          },
+          {
+            "id": "hold-w2-b4-p16",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.8571,
+              "I": 8.3125,
+              "R": 40.5446
+            },
+            "raw_sha256": "8e29b3dff6db992d2187027ebc07ad1384fc9a3fef8807c28afb423193057e57"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 68.80754999999999,
+          "direction": "load",
+          "issue_ns": 3.9407500000000004,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "cal-w4-b8-p16",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 68.5435,
+              "I": 3.8782,
+              "R": 64.66529999999999
+            },
+            "raw_sha256": "2b1b4ebcd0ff69824c53c696de557594087384a9635498419cfc729131765478"
+          },
+          {
+            "id": "cal-w4-b8-p16",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 69.0716,
+              "I": 4.0033,
+              "R": 65.06830000000001
+            },
+            "raw_sha256": "dd91575e8298f09dc447c3bf71fe580ef09e7f7f0d3fe1d13e283f847fdc3066"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 85.56985,
+          "direction": "load",
+          "issue_ns": 14.74945,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "cal-w4-b16-p16",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 85.0962,
+              "I": 14.726,
+              "R": 70.3702
+            },
+            "raw_sha256": "7518d508b594d5491fbf573a509da8ff3d1370886969f7b5320c7e44dfd3635e"
+          },
+          {
+            "id": "cal-w4-b16-p16",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 86.0435,
+              "I": 14.7729,
+              "R": 71.2706
+            },
+            "raw_sha256": "b93a12119fb9a10501e957d0d0a3d66ffb780f35c42294c0ff1a864a669a5739"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 42.155249999999995,
+          "direction": "load",
+          "issue_ns": 8.35825,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "hold-w4-b4-p16",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 41.9731,
+              "I": 8.2377,
+              "R": 33.7354
+            },
+            "raw_sha256": "712c82df29fc6c560aa908befe15735fe3e1d631483cd278c8e73f5f28e7ba3b"
+          },
+          {
+            "id": "hold-w4-b4-p16",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 42.3374,
+              "I": 8.4788,
+              "R": 33.8586
+            },
+            "raw_sha256": "26211dd153823dd55e7b013706d72afca8a3edf646ba17b2c9dabfd3b2169915"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 104.5153,
+          "direction": "load",
+          "issue_ns": 6.316000000000001,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "cal-w8-b8-p16",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 104.0165,
+              "I": 6.2129,
+              "R": 97.80359999999999
+            },
+            "raw_sha256": "f7ab212f052d90c789589a8a528f5cbcc9d00a068230604c1c222ab00e85d389"
+          },
+          {
+            "id": "cal-w8-b8-p16",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 105.0141,
+              "I": 6.4191,
+              "R": 98.595
+            },
+            "raw_sha256": "fddae8e299867aca90f67a871483782ad262ce01a90b196372aab87aa71c31b3"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 112.3358,
+          "direction": "load",
+          "issue_ns": 15.417,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "cal-w8-b16-p16",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 112.5346,
+              "I": 15.4057,
+              "R": 97.1289
+            },
+            "raw_sha256": "b625d706b6da2357f45884e76237de8a254472559247547e1d18e7dd6d125d77"
+          },
+          {
+            "id": "cal-w8-b16-p16",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 112.137,
+              "I": 15.4283,
+              "R": 96.7087
+            },
+            "raw_sha256": "e04df7c5c9cf71b5d4e3d31db0656c1a14c9e0e086cb3a9dcdc9d25c0de9e36b"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 47.6618,
+          "direction": "load",
+          "issue_ns": 19.9732,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "hold-w8-b4-p16",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 47.4969,
+              "I": 19.8654,
+              "R": 27.631499999999996
+            },
+            "raw_sha256": "38bb080287e1e09d6b9f5814410f9a869914b67c5e43729bc084c26a1072d3d8"
+          },
+          {
+            "id": "hold-w8-b4-p16",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 47.8267,
+              "I": 20.081,
+              "R": 27.745700000000003
+            },
+            "raw_sha256": "88989eb0f377ce23d12baa7a95da063b8d5d96e9d1a9a8440669834180038f12"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      }
+    ],
+    "64": [
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 53.74605,
+          "direction": "load",
+          "issue_ns": 13.4435,
+          "lane_bytes": 2,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b2-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 53.7573,
+              "I": 13.4393,
+              "R": 40.318
+            },
+            "raw_sha256": "855b9c6563159f062d0f02f7d3b5f4ff185a6389d7665c5248f358b83e97bfdf"
+          },
+          {
+            "id": "cal-w1-b2-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 53.7348,
+              "I": 13.4477,
+              "R": 40.2871
+            },
+            "raw_sha256": "cfc8ee38834808de0c38af828b2532ecbd6c9f3b2c11e955363113226ae3d53e"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 61.89619999999999,
+          "direction": "load",
+          "issue_ns": 5.4894,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b8-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 61.9329,
+              "I": 5.4877,
+              "R": 56.4452
+            },
+            "raw_sha256": "ed6677782ae2a2a6eaa8a6192e4fef0bc5bb590cb6c848169dc51399ce559df2"
+          },
+          {
+            "id": "cal-w1-b8-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 61.8595,
+              "I": 5.4911,
+              "R": 56.368399999999994
+            },
+            "raw_sha256": "3a562d4e0585e2c75d323887fa7c2df4dacf0f53719f9a48afad91a94e7c76ec"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 72.67899999999999,
+          "direction": "load",
+          "issue_ns": 16.25825,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "cal-w1-b16-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 72.7404,
+              "I": 16.2672,
+              "R": 56.47319999999999
+            },
+            "raw_sha256": "d6aa7a6e581e70ed8ab4bf10bd25f7c82a12dc5ada9aaa6ae5cdaf9c52c12dc6"
+          },
+          {
+            "id": "cal-w1-b16-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 72.6176,
+              "I": 16.2493,
+              "R": 56.36829999999999
+            },
+            "raw_sha256": "97796611e17c0700853194350ee087885b43766e4dea90e2b41dd1aab7d1a902"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 51.18675,
+          "direction": "load",
+          "issue_ns": 11.15445,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 1
+        },
+        "observations": [
+          {
+            "id": "hold-w1-b4-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 51.0687,
+              "I": 11.3673,
+              "R": 39.7014
+            },
+            "raw_sha256": "e25745150cdfd294d3274732ee0fb4ada7e8de3dad3df7ef049b7d42f7dce9dc"
+          },
+          {
+            "id": "hold-w1-b4-p64",
+            "maximum_resident_ctas": 32,
+            "price": {
+              "D": 51.3048,
+              "I": 10.9416,
+              "R": 40.3632
+            },
+            "raw_sha256": "3b5dd97553a062125780c2bd828361dc4367e3c3da3366bc88a8aea3df51489c"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 48.553000000000004,
+          "direction": "load",
+          "issue_ns": 8.26555,
+          "lane_bytes": 2,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b2-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.4152,
+              "I": 8.2373,
+              "R": 40.1779
+            },
+            "raw_sha256": "b84a6d97e4c9054551ca4fa6cd7079937c47ffa69129c4f7824f1a788f8054b5"
+          },
+          {
+            "id": "cal-w2-b2-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.6908,
+              "I": 8.2938,
+              "R": 40.397000000000006
+            },
+            "raw_sha256": "948e64a26ab39310503a50a2cadeacf1230d8230d77b9d6aac6a994248266e7a"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 57.071600000000004,
+          "direction": "load",
+          "issue_ns": 5.0043,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b8-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 56.8766,
+              "I": 4.9872,
+              "R": 51.8894
+            },
+            "raw_sha256": "716528739e2f259b0bc22ff9e7e50b817bd1fba1c1f25b00b470f6d1ee474580"
+          },
+          {
+            "id": "cal-w2-b8-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 57.2666,
+              "I": 5.0214,
+              "R": 52.2452
+            },
+            "raw_sha256": "176a17aa297c39e2cb2b1ebc639dd5dd33f5ce2fcd339500ee8e22e7c44061a9"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 71.90100000000001,
+          "direction": "load",
+          "issue_ns": 16.446649999999998,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "cal-w2-b16-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 71.8943,
+              "I": 16.4186,
+              "R": 55.4757
+            },
+            "raw_sha256": "ace4eac29475c68b4cdb0c57ca6f19e7dea5cc07e17ce84187810c0a30e45ca6"
+          },
+          {
+            "id": "cal-w2-b16-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 71.9077,
+              "I": 16.4747,
+              "R": 55.43300000000001
+            },
+            "raw_sha256": "eca528d2440c6e61c5ace92cdfabd397697c6f92eccc2add9c73d6fe1eb5cc38"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 48.5218,
+          "direction": "load",
+          "issue_ns": 8.29535,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 2
+        },
+        "observations": [
+          {
+            "id": "hold-w2-b4-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.243,
+              "I": 8.2782,
+              "R": 39.964800000000004
+            },
+            "raw_sha256": "854c6ec2dfee6c9c3f8299d3dff5c9ed10279aa61d6fd065d8e6696e9eae7e84"
+          },
+          {
+            "id": "hold-w2-b4-p64",
+            "maximum_resident_ctas": 16,
+            "price": {
+              "D": 48.8006,
+              "I": 8.3125,
+              "R": 40.4881
+            },
+            "raw_sha256": "f73be554f6eb6aafd6fd044e43d56033a89d646148c54ab8af49f76302da6d12"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 68.86335,
+          "direction": "load",
+          "issue_ns": 3.9968500000000002,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "cal-w4-b8-p64",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 68.9088,
+              "I": 4.0468,
+              "R": 64.862
+            },
+            "raw_sha256": "1c35d4bb03280c082f5dfee1518544a2a762773310606adefaeca62773e770ae"
+          },
+          {
+            "id": "cal-w4-b8-p64",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 68.8179,
+              "I": 3.9469,
+              "R": 64.871
+            },
+            "raw_sha256": "83c4ae39bb3bc53a4c15eea3f8c8bf80da7828762facd2c16ae892d3d6e8e6dc"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 85.61170000000001,
+          "direction": "load",
+          "issue_ns": 14.86195,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "cal-w4-b16-p64",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 85.4054,
+              "I": 14.8946,
+              "R": 70.5108
+            },
+            "raw_sha256": "99c9144fc45ca7dbbb32d81bb67c411d6a2c34da16e51bea42f459a8e5485959"
+          },
+          {
+            "id": "cal-w4-b16-p64",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 85.818,
+              "I": 14.8293,
+              "R": 70.9887
+            },
+            "raw_sha256": "a0d2737630cd7893b826647ebd2ba8cc7aafad551dbc41d1ccf0029b24132a2d"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 42.21155,
+          "direction": "load",
+          "issue_ns": 8.358049999999999,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 4
+        },
+        "observations": [
+          {
+            "id": "hold-w4-b4-p64",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 42.0292,
+              "I": 8.2938,
+              "R": 33.735400000000006
+            },
+            "raw_sha256": "7af5a17f18f55dff25341838d662a01079fcdb36a20cd9a2333be9095a0cb0cd"
+          },
+          {
+            "id": "hold-w4-b4-p64",
+            "maximum_resident_ctas": 8,
+            "price": {
+              "D": 42.3939,
+              "I": 8.4223,
+              "R": 33.9716
+            },
+            "raw_sha256": "8c8c1bc1fbe41a3ee42e8d1461828797a11464432df43c062caded9fcfd82389"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 104.21969999999999,
+          "direction": "load",
+          "issue_ns": 6.20335,
+          "lane_bytes": 8,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "cal-w8-b8-p64",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 103.9884,
+              "I": 6.2691,
+              "R": 97.7193
+            },
+            "raw_sha256": "1dd0938cce4ce12d85127f985720eef733d041c8db1a0a0c5782c4b51a8905d6"
+          },
+          {
+            "id": "cal-w8-b8-p64",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 104.451,
+              "I": 6.1376,
+              "R": 98.31339999999999
+            },
+            "raw_sha256": "b6061155d58268d84b402bb4ea4b6d63639f46292591b64a553603ce2b2b0a3d"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 111.87175,
+          "direction": "load",
+          "issue_ns": 15.4312,
+          "lane_bytes": 16,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "cal-w8-b16-p64",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 111.9162,
+              "I": 15.3214,
+              "R": 96.5948
+            },
+            "raw_sha256": "18cb47427c93348c817ca3e0994f1124b242532b4ee2fe03d9d03c280e6c4d28"
+          },
+          {
+            "id": "cal-w8-b16-p64",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 111.8273,
+              "I": 15.541,
+              "R": 96.2863
+            },
+            "raw_sha256": "756a87b03699d45b10d0e4b7c23ad158afa9f499cd5f939d842188e7bbebe1ed"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "calibration"
+      },
+      {
+        "case": {
+          "active_ctas_per_cu": 4,
+          "completion_ns": 47.73225,
+          "direction": "load",
+          "issue_ns": 20.0437,
+          "lane_bytes": 4,
+          "lane_pattern": "zero",
+          "packet_order": "wave-major",
+          "packets": 1,
+          "packets_per_stripe": 1,
+          "wave_role": "all",
+          "waves_per_cta": 8
+        },
+        "observations": [
+          {
+            "id": "hold-w8-b4-p64",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 47.6095,
+              "I": 19.9498,
+              "R": 27.659699999999997
+            },
+            "raw_sha256": "b55b969f81e8b0d3129702828970bd2473159ce38111278d5969387341b4714d"
+          },
+          {
+            "id": "hold-w8-b4-p64",
+            "maximum_resident_ctas": 4,
+            "price": {
+              "D": 47.855,
+              "I": 20.1376,
+              "R": 27.717399999999998
+            },
+            "raw_sha256": "0e707743486728c4d7c0dcfc64662d5efe995b45d5bea218d4b2d0515e6d69ae"
+          }
+        ],
+        "repeat_qualified": true,
+        "role": "holdout"
+      }
+    ]
+  },
+  "requires": {
+    "compiler_sha256": "be99756419949da6fecb431bbd0309b29e5efacf55120f997074ef48766e7b43",
+    "ordinary": true
+  },
+  "schema": "gfx936-phase-exact-calibration-archive-v1",
+  "sources": [
+    {
+      "card": 6,
+      "new_exact_proposed": 4,
+      "sha256": "ee3732d55ab663036024be4ba509fc3049852e6ef945b41464833e38fda0ac6f",
+      "waves": [
+        1
+      ],
+      "width_transfer_qualification": false
+    },
+    {
+      "card": 5,
+      "new_exact_proposed": 4,
+      "sha256": "6492ee9fbb52020f92bcc7fc6d00c150332c50bf50725bf72edf9d3f93cfe5d5",
+      "waves": [
+        2
+      ],
+      "width_transfer_qualification": true
+    },
+    {
+      "card": 6,
+      "new_exact_proposed": 3,
+      "sha256": "a29569b7438866a5c42fe73e1a37bf8ad1990daa9b7dbad157960aa983876e55",
+      "waves": [
+        4
+      ],
+      "width_transfer_qualification": true
+    },
+    {
+      "card": 4,
+      "new_exact_proposed": 3,
+      "sha256": "9138dd9f04101f5c32028670ff406cc4ae4c99eaa9f846744478be2a40abec3b",
+      "waves": [
+        8
+      ],
+      "width_transfer_qualification": true
+    }
+  ],
+  "target": "gfx936",
+  "target_candidate_timings_used": false,
+  "wave_size": 64
+}

@@ -147,9 +147,18 @@ class Autotuner(KernelInterface):
 
     @cached_property
     def do_bench(self):
-        if self._do_bench is None:
-            return driver.active.get_benchmarker()
-        return self._do_bench
+        if self._do_bench is not None:
+            return self._do_bench
+        # Only a direct, hook-free JIT call describes a single device launch.
+        # Wrappers, restore/reset work and user benchmarks keep call timing.
+        factory = getattr(driver.active, "get_single_kernel_benchmarker", None)
+        if (factory is not None and type(self.fn) is JITFunction
+                and not self.user_defined_pre_hook and not self.user_defined_post_hook
+                and not self.reset_to_zero and not self.restore_value
+                and not self.fn.pre_run_hooks and not self.fn.launch_metadata
+                and not any(c.pre_hook for c in self.configs)):
+            return factory()
+        return driver.active.get_benchmarker()
 
     def _bench(self, *args, config, **meta):
         from ..compiler.errors import CompileTimeAssertionFailure

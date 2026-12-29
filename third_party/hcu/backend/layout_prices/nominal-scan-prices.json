@@ -1,0 +1,897 @@
+{
+  "source_sha256": "6fb04275c187648275f1dd29c56cbf13498402db393fbcc0af45371b0f1feea0",
+  "device_receipt_sha256": [
+    "832207e40b972d5635c9d7d4a9ee8a80a0e09287e0ab69cc828502e56503211d",
+    "04f3a53e67187fe9f9c23511d2e0ec6cf5ca2dceb085ffce1ea703717e838441"
+  ],
+  "additive_i32_forward_scan": [
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 2,
+      "ns": 746.8357142857143,
+      "device_ns": [
+        751.8142857142858,
+        741.8571428571428
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 3,
+      "ns": 707.1418154761903,
+      "device_ns": [
+        707.6169642857142,
+        706.6666666666665
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 4,
+      "ns": 766.6666666666665,
+      "device_ns": [
+        759.3333333333333,
+        773.9999999999999
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 1,
+      "ns": 470.9508928571428,
+      "device_ns": [
+        470.7592261904761,
+        471.1425595238094
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 2,
+      "ns": 471.02380952380946,
+      "device_ns": [
+        472.47619047619037,
+        469.57142857142856
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 3,
+      "ns": 479.1903273809525,
+      "device_ns": [
+        479.6187500000001,
+        478.76190476190493
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 4,
+      "ns": 492.49866071428573,
+      "device_ns": [
+        492.3782738095238,
+        492.6190476190476
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 1,
+      "ns": 475.09419642857137,
+      "device_ns": [
+        474.95029761904755,
+        475.2380952380952
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 2,
+      "ns": 491.4748511904762,
+      "device_ns": [
+        494.1401785714285,
+        488.80952380952397
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 3,
+      "ns": 539.9294642857142,
+      "device_ns": [
+        539.0973214285714,
+        540.7616071428571
+      ]
+    },
+    {
+      "elements": 512,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 4,
+      "ns": 633.1907738095236,
+      "device_ns": [
+        633.6645833333332,
+        632.7169642857141
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 1,
+      "ctas": 1,
+      "ns": 2037.380803571429,
+      "device_ns": [
+        2039.3306547619054,
+        2035.4309523809525
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 1,
+      "ctas": 2,
+      "ns": 2059.2589285714284,
+      "device_ns": [
+        2064.044345238095,
+        2054.473511904762
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 1,
+      "ctas": 3,
+      "ns": 2090.928571428571,
+      "device_ns": [
+        2093.4758928571428,
+        2088.3812499999995
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 1,
+      "ctas": 4,
+      "ns": 2146.0452380952383,
+      "device_ns": [
+        2147.1857142857143,
+        2144.9047619047624
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 1,
+      "ns": 1287.4726190476192,
+      "device_ns": [
+        1290.4294642857144,
+        1284.515773809524
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 2,
+      "ns": 1307.2139880952384,
+      "device_ns": [
+        1316.4761904761908,
+        1297.951785714286
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 3,
+      "ns": 1331.5944940476188,
+      "device_ns": [
+        1326.0964285714285,
+        1337.092559523809
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 2,
+      "ctas": 4,
+      "ns": 1342.1672619047617,
+      "device_ns": [
+        1349.286607142857,
+        1335.0479166666664
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 4,
+      "ctas": 2,
+      "ns": 746.047619047619,
+      "device_ns": [
+        735.5238095238096,
+        756.5714285714286
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 4,
+      "ctas": 3,
+      "ns": 766.5928571428572,
+      "device_ns": [
+        759.5190476190477,
+        773.6666666666667
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 4,
+      "ctas": 4,
+      "ns": 771.3558035714284,
+      "device_ns": [
+        762.1877976190474,
+        780.5238095238094
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 8,
+      "ctas": 1,
+      "ns": 423.5238095238096,
+      "device_ns": [
+        424.1904761904762,
+        422.85714285714295
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 8,
+      "ctas": 2,
+      "ns": 423.95238095238085,
+      "device_ns": [
+        424.1904761904761,
+        423.71428571428567
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 8,
+      "ctas": 3,
+      "ns": 426.09523809523824,
+      "device_ns": [
+        425.1904761904764,
+        427.0000000000001
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 1,
+      "size_per_thread": 8,
+      "ctas": 4,
+      "ns": 427.5223214285714,
+      "device_ns": [
+        428.75892857142856,
+        426.2857142857142
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 1,
+      "ctas": 1,
+      "ns": 1259.3086309523806,
+      "device_ns": [
+        1266.571428571428,
+        1252.0458333333331
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 1,
+      "ctas": 2,
+      "ns": 1415.1406249999995,
+      "device_ns": [
+        1410.1401785714281,
+        1420.1410714285712
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 1,
+      "ctas": 3,
+      "ns": 1540.5465773809524,
+      "device_ns": [
+        1542.6645833333334,
+        1538.4285714285716
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 1,
+      "ctas": 4,
+      "ns": 1815.9986607142853,
+      "device_ns": [
+        1816.7592261904756,
+        1815.238095238095
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 2,
+      "ctas": 1,
+      "ns": 887.830654761905,
+      "device_ns": [
+        886.3809523809525,
+        889.2803571428573
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 2,
+      "ctas": 2,
+      "ns": 946.9757440476192,
+      "device_ns": [
+        937.85625,
+        956.0952380952383
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 2,
+      "ctas": 3,
+      "ns": 996.0211309523811,
+      "device_ns": [
+        989.0476190476193,
+        1002.994642857143
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 2,
+      "ctas": 4,
+      "ns": 1104.400744047619,
+      "device_ns": [
+        1104.4258928571428,
+        1104.3755952380952
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 1,
+      "ns": 576.5700892857144,
+      "device_ns": [
+        570.5238095238096,
+        582.6163690476192
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 2,
+      "ns": 602.9275297619047,
+      "device_ns": [
+        598.5714285714284,
+        607.2836309523808
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 3,
+      "ns": 643.116369047619,
+      "device_ns": [
+        643.0925595238094,
+        643.1401785714285
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 4,
+      "ctas": 4,
+      "ns": 705.7617559523808,
+      "device_ns": [
+        701.6190476190475,
+        709.9044642857141
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 8,
+      "ctas": 1,
+      "ns": 482.00133928571427,
+      "device_ns": [
+        482.8598214285714,
+        481.1428571428571
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 8,
+      "ctas": 2,
+      "ns": 487.83333333333337,
+      "device_ns": [
+        488.3333333333334,
+        487.33333333333326
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 8,
+      "ctas": 3,
+      "ns": 495.90610119047614,
+      "device_ns": [
+        495.90744047619035,
+        495.9047619047619
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 2,
+      "size_per_thread": 8,
+      "ctas": 4,
+      "ns": 511.6904761904763,
+      "device_ns": [
+        514.5238095238096,
+        508.857142857143
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 1,
+      "ctas": 1,
+      "ns": 838.7398809523809,
+      "device_ns": [
+        850.4312499999999,
+        827.0485119047618
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 1,
+      "ctas": 2,
+      "ns": 1092.6877976190478,
+      "device_ns": [
+        1091.6163690476192,
+        1093.7592261904765
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 1,
+      "ctas": 3,
+      "ns": 1472.1660714285713,
+      "device_ns": [
+        1477.3803571428568,
+        1466.9517857142855
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 1,
+      "ctas": 4,
+      "ns": 2039.6428571428573,
+      "device_ns": [
+        2044.7619047619048,
+        2034.5238095238096
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 2,
+      "ctas": 1,
+      "ns": 653.2380952380952,
+      "device_ns": [
+        648.7619047619048,
+        657.7142857142856
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 2,
+      "ctas": 2,
+      "ns": 739.452380952381,
+      "device_ns": [
+        743.3809523809523,
+        735.5238095238096
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 2,
+      "ctas": 3,
+      "ns": 906.4520833333331,
+      "device_ns": [
+        907.8994047619046,
+        905.0047619047616
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 2,
+      "ctas": 4,
+      "ns": 1117.427232142857,
+      "device_ns": [
+        1114.521130952381,
+        1120.3333333333333
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 1,
+      "ns": 504.07142857142844,
+      "device_ns": [
+        503.76190476190465,
+        504.3809523809523
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 2,
+      "ns": 518.8821428571429,
+      "device_ns": [
+        518.05,
+        519.7142857142858
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 3,
+      "ns": 576.0013392857143,
+      "device_ns": [
+        574.5714285714286,
+        577.4312500000001
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 4,
+      "ctas": 4,
+      "ns": 673.4998511904762,
+      "device_ns": [
+        671.9044642857143,
+        675.095238095238
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 8,
+      "ctas": 1,
+      "ns": 516.4047619047618,
+      "device_ns": [
+        515.2380952380952,
+        517.5714285714284
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 8,
+      "ctas": 2,
+      "ns": 526.1892857142857,
+      "device_ns": [
+        529.4261904761904,
+        522.952380952381
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 8,
+      "ctas": 3,
+      "ns": 591.667113095238,
+      "device_ns": [
+        589.3818452380951,
+        593.952380952381
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 4,
+      "size_per_thread": 8,
+      "ctas": 4,
+      "ns": 699.1910714285714,
+      "device_ns": [
+        691.0002976190474,
+        707.3818452380953
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 1,
+      "ctas": 1,
+      "ns": 792.0471726190477,
+      "device_ns": [
+        781.9514880952381,
+        802.1428571428573
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 1,
+      "ctas": 2,
+      "ns": 1233.904761904762,
+      "device_ns": [
+        1220.0476190476193,
+        1247.7619047619046
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 1,
+      "ctas": 3,
+      "ns": 1751.690625,
+      "device_ns": [
+        1752.9050595238095,
+        1750.4761904761904
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 1,
+      "ctas": 4,
+      "ns": 2336.164136904761,
+      "device_ns": [
+        2338.333333333333,
+        2333.9949404761896
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 2,
+      "ctas": 1,
+      "ns": 577.0474702380952,
+      "device_ns": [
+        572.0000000000001,
+        582.0949404761905
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 2,
+      "ctas": 2,
+      "ns": 734.7855654761906,
+      "device_ns": [
+        740.5238095238096,
+        729.0473214285716
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 2,
+      "ctas": 3,
+      "ns": 1007.6190476190479,
+      "device_ns": [
+        1008.714285714286,
+        1006.5238095238099
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 2,
+      "ctas": 4,
+      "ns": 1346.1412202380952,
+      "device_ns": [
+        1350.9997023809524,
+        1341.2827380952383
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 4,
+      "ctas": 1,
+      "ns": 534.9285714285714,
+      "device_ns": [
+        535.0,
+        534.8571428571429
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 4,
+      "ctas": 2,
+      "ns": 643.3328869047621,
+      "device_ns": [
+        652.8089285714286,
+        633.8568452380954
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 4,
+      "ctas": 3,
+      "ns": 873.1904761904761,
+      "device_ns": [
+        864.333333333333,
+        882.0476190476193
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 4,
+      "ctas": 4,
+      "ns": 1134.3077380952384,
+      "device_ns": [
+        1129.7133928571432,
+        1138.9020833333336
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 8,
+      "ctas": 1,
+      "ns": 580.4760416666666,
+      "device_ns": [
+        577.9044642857142,
+        583.047619047619
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 8,
+      "ctas": 2,
+      "ns": 716.6441964285716,
+      "device_ns": [
+        722.3360119047619,
+        710.9523809523812
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 8,
+      "ctas": 3,
+      "ns": 859.1657738095239,
+      "device_ns": [
+        848.2866071428572,
+        870.0449404761905
+      ]
+    },
+    {
+      "elements": 1024,
+      "threads_per_warp": 64,
+      "warps_per_cta": 8,
+      "size_per_thread": 8,
+      "ctas": 4,
+      "ns": 1079.1415178571426,
+      "device_ns": [
+        1080.5211309523806,
+        1077.7619047619046
+      ]
+    }
+  ]
+}

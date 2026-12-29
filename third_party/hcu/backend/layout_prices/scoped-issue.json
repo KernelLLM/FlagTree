@@ -1,0 +1,1120 @@
+{
+  "compute_units": 80,
+  "single_wave_mmac_ns": 5.334821428571429,
+  "barrier_ns": 8.337832464,
+  "shuffle_wave_word_ns": 7.726821470232013,
+  "global_packet_ns": 13.352519789150202,
+  "lds": [
+    {
+      "bank_rounds": 1,
+      "completion_ns": 29.38097580465644,
+      "direction": "read",
+      "issue_ns": 15.620567493547052,
+      "lane_bytes": 1,
+      "source": "extended.log ds_read_u8 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 32.05197360507975,
+      "direction": "read",
+      "issue_ns": 10.683991201693251,
+      "lane_bytes": 1,
+      "source": "extended.log ds_read_u8 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 34.72297140550307,
+      "direction": "read",
+      "issue_ns": 10.683991201693251,
+      "lane_bytes": 1,
+      "source": "extended.log ds_read_u8 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 40.06496700634969,
+      "direction": "read",
+      "issue_ns": 10.683991201693251,
+      "lane_bytes": 1,
+      "source": "extended.log ds_read_u8 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 34.72297140550307,
+      "direction": "write",
+      "issue_ns": 50.10505695258376,
+      "lane_bytes": 1,
+      "source": "extended.log ds_write_b8 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 34.72297140550307,
+      "direction": "write",
+      "issue_ns": 16.693736252645706,
+      "lane_bytes": 1,
+      "source": "extended.log ds_write_b8 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 37.39396920592638,
+      "direction": "write",
+      "issue_ns": 16.693736252645706,
+      "lane_bytes": 1,
+      "source": "extended.log ds_write_b8 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 42.735964806773005,
+      "direction": "write",
+      "issue_ns": 16.693736252645706,
+      "lane_bytes": 1,
+      "source": "extended.log ds_write_b8 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 29.38097580465644,
+      "direction": "read",
+      "issue_ns": 23.347382559057348,
+      "lane_bytes": 2,
+      "source": "extended.log ds_read_u16 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 32.05197360507975,
+      "direction": "read",
+      "issue_ns": 10.683991201693251,
+      "lane_bytes": 2,
+      "source": "extended.log ds_read_u16 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 34.72297140550307,
+      "direction": "read",
+      "issue_ns": 10.683991201693251,
+      "lane_bytes": 2,
+      "source": "extended.log ds_read_u16 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 40.06496700634969,
+      "direction": "read",
+      "issue_ns": 10.683991201693251,
+      "lane_bytes": 2,
+      "source": "extended.log ds_read_u16 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 34.72297140550307,
+      "direction": "write",
+      "issue_ns": 28.6416817706107,
+      "lane_bytes": 2,
+      "source": "extended.log ds_write_b16 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 34.72297140550307,
+      "direction": "write",
+      "issue_ns": 16.693736252645706,
+      "lane_bytes": 2,
+      "source": "extended.log ds_write_b16 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 37.39396920592638,
+      "direction": "write",
+      "issue_ns": 16.693736252645706,
+      "lane_bytes": 2,
+      "source": "extended.log ds_write_b16 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 42.735964806773005,
+      "direction": "write",
+      "issue_ns": 16.693736252645706,
+      "lane_bytes": 2,
+      "source": "extended.log ds_write_b16 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 22.513157561673626,
+      "direction": "read",
+      "issue_ns": 24.033506323223,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_read_b32 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 25.148341821614693,
+      "direction": "read",
+      "issue_ns": 23.556651039032065,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_read_b32 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 28.027355599917446,
+      "direction": "read",
+      "issue_ns": 10.681558365876889,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_read_b32 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 33.36813478285589,
+      "direction": "read",
+      "issue_ns": 10.681558365876889,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_read_b32 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 26.70389591469222,
+      "direction": "write",
+      "issue_ns": 28.182147295684107,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_write_b32 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 26.70389591469222,
+      "direction": "write",
+      "issue_ns": 28.420574937779577,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_write_b32 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 29.374285506161442,
+      "direction": "write",
+      "issue_ns": 13.733432184698856,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_write_b32 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 34.71506468909989,
+      "direction": "write",
+      "issue_ns": 13.733432184698856,
+      "lane_bytes": 4,
+      "source": "core-4.log ds_write_b32 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 37.26075974957169,
+      "direction": "read",
+      "issue_ns": 11.803559492892202,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_read_b64 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 38.73825391526184,
+      "direction": "read",
+      "issue_ns": 12.709691332750593,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_read_b64 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 44.07575049087508,
+      "direction": "read",
+      "issue_ns": 10.682817480435771,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_read_b64 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 55.99481198638081,
+      "direction": "read",
+      "issue_ns": 10.682817480435771,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_read_b64 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 32.04845244130731,
+      "direction": "write",
+      "issue_ns": 40.44209474736399,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_write_b64 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 34.719156811416255,
+      "direction": "write",
+      "issue_ns": 41.15746198935746,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_write_b64 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 40.06056555163414,
+      "direction": "write",
+      "issue_ns": 19.553371281154757,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_write_b64 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 50.743383032069914,
+      "direction": "write",
+      "issue_ns": 19.553371281154757,
+      "lane_bytes": 8,
+      "source": "core-8.log ds_write_b64 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 33.2200225065915,
+      "direction": "read",
+      "issue_ns": 27.086877468084563,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_read_b128 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 35.82927297902396,
+      "direction": "read",
+      "issue_ns": 27.110721550362804,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_read_b128 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 46.69528206786942,
+      "direction": "read",
+      "issue_ns": 10.682148860653067,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_read_b128 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 68.0530599229276,
+      "direction": "read",
+      "issue_ns": 10.682148860653067,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_read_b128 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 1,
+      "completion_ns": 45.39913265777553,
+      "direction": "write",
+      "issue_ns": 52.71926591719627,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_write_b128 conflict=1, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 2,
+      "completion_ns": 50.74020708810207,
+      "direction": "write",
+      "issue_ns": 53.506120632378305,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_write_b128 conflict=2, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 4,
+      "completion_ns": 61.42235594875513,
+      "direction": "write",
+      "issue_ns": 30.901930632603513,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_write_b128 conflict=4, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 8,
+      "completion_ns": 82.78665367006127,
+      "direction": "write",
+      "issue_ns": 49.97719645519827,
+      "lane_bytes": 16,
+      "source": "core-16.log ds_write_b128 conflict=8, Wave64 N4/8/16 issue and net completion"
+    },
+    {
+      "bank_rounds": 16,
+      "completion_ns": 43.8755506129407,
+      "direction": "read",
+      "issue_ns": 23.62045192936243,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired read 4B/16 rounds. Wave64 N4/8/16 issue, net completion and matched W4/P4 frozen addresses. MEASUREMENTS sha256 bff78e3250ebcf94f4901444c43374f2d0da5bd1ea70758e67a134136483a58c. Independent run medians"
+    },
+    {
+      "bank_rounds": 32,
+      "completion_ns": 65.19597321935737,
+      "direction": "read",
+      "issue_ns": 23.200957130660708,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired read 4B/32 rounds. Wave64 N4/8/16 issue, net completion and matched W8/P4 frozen addresses. MEASUREMENTS sha256 bff78e3250ebcf94f4901444c43374f2d0da5bd1ea70758e67a134136483a58c. Independent run medians"
+    },
+    {
+      "bank_rounds": 16,
+      "completion_ns": 45.40078728014048,
+      "direction": "write",
+      "issue_ns": 25.013353916421934,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired write 4B/16 rounds. Wave64 N4/8/16 issue, net completion and matched W4/P4 frozen addresses. MEASUREMENTS sha256 4fb62a346f6b53bb7da554fcf6c6adbf3bae194b3e3e4e6ae9849fbfa6753c42. Independent run medians"
+    },
+    {
+      "bank_rounds": 32,
+      "completion_ns": 66.76835591610072,
+      "direction": "write",
+      "issue_ns": 27.172338153813886,
+      "lane_bytes": 4,
+      "source": "gfx936 HCU7 paired write 4B/32 rounds. Wave64 N4/8/16 issue, net completion and matched W8/P4 frozen addresses. MEASUREMENTS sha256 4fb62a346f6b53bb7da554fcf6c6adbf3bae194b3e3e4e6ae9849fbfa6753c42. Independent run medians"
+    }
+  ],
+  "paired_lds": [
+    {
+      "key": {
+        "read": [
+          2,
+          1,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 152.29559755563622
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          1,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 221.7531999786068
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          1,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 190.17401508888685
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          1,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 231.2049623152302
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 156.12374763065162
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 304.12783566479754
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 233.0976302169022
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 297.49189274326795
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 313.5103539722777
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 637.6006888360905
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 405.0001623314396
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 629.3326011796671
+    },
+    {
+      "key": {
+        "read": [
+          4,
+          2,
+          8
+        ],
+        "write": [
+          4,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 155.05188998049363
+    },
+    {
+      "key": {
+        "read": [
+          4,
+          2,
+          8
+        ],
+        "write": [
+          4,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 304.11737312979835
+    },
+    {
+      "key": {
+        "read": [
+          4,
+          2,
+          8
+        ],
+        "write": [
+          4,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 233.41166522530892
+    },
+    {
+      "key": {
+        "read": [
+          4,
+          2,
+          8
+        ],
+        "write": [
+          4,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 297.5043629711737
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          8,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 313.57858644035036
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          8,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 613.7939466122398
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          8,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 417.8855715198681
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          8,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 616.0077894350972
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          4,
+          8
+        ],
+        "write": [
+          8,
+          4,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 656.6643321283602
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          4,
+          8
+        ],
+        "write": [
+          8,
+          4,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 1257.131791621711
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          4,
+          8
+        ],
+        "write": [
+          8,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 753.120944660286
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          4,
+          8
+        ],
+        "write": [
+          8,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 1288.0362610373859
+    },
+    {
+      "key": {
+        "read": [
+          16,
+          2,
+          8
+        ],
+        "write": [
+          16,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 653.869202916801
+    },
+    {
+      "key": {
+        "read": [
+          16,
+          2,
+          8
+        ],
+        "write": [
+          16,
+          2,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 1218.1665622856553
+    },
+    {
+      "key": {
+        "read": [
+          16,
+          2,
+          8
+        ],
+        "write": [
+          16,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 755.7694360703658
+    },
+    {
+      "key": {
+        "read": [
+          16,
+          2,
+          8
+        ],
+        "write": [
+          16,
+          2,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 1221.2024661909013
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          32
+        ],
+        "write": [
+          16,
+          2,
+          1
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 696.3641637208208
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          32
+        ],
+        "write": [
+          16,
+          2,
+          1
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 1322.9188736065903
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          32
+        ],
+        "write": [
+          16,
+          2,
+          1
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 819.7016679314024
+    },
+    {
+      "key": {
+        "read": [
+          2,
+          4,
+          32
+        ],
+        "write": [
+          16,
+          2,
+          1
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 1317.6338279522383
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 214.40307460647765
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 400.2917984322379
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 326.8091628214879
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          1,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 460.74734355787774
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 310.74220593845166
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "wave-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 634.6764727851064
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 420.5658893369608
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          2,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 640.5901077138163
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          8,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 1.0,
+      "issue_ns": 589.340081315282
+    },
+    {
+      "key": {
+        "read": [
+          8,
+          2,
+          8
+        ],
+        "write": [
+          8,
+          4,
+          8
+        ],
+        "mode": "cta-write-before-read",
+        "waves": 4
+      },
+      "ctas": 4.0,
+      "issue_ns": 949.1151032096416
+    }
+  ],
+  "profile_sha256": "5b01a8b1bbaa05f8d71e6e5117314adee5b75096b806df473a3c5f3ccfacd450"
+}

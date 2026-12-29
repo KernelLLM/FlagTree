@@ -1,6 +1,7 @@
 #ifndef TRITON_THIRD_PARTY_HCU_LIB_TRITONHCUGPUTRANSFORMS_PIPELINEUTILITY_H_
 #define TRITON_THIRD_PARTY_HCU_LIB_TRITONHCUGPUTRANSFORMS_PIPELINEUTILITY_H_
 
+#include "Analysis/MatrixLayout.h"
 #include "mlir/IR/Operation.h"
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
 #include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
@@ -9,6 +10,8 @@ namespace mlir {
 
 namespace triton::HCU {
 constexpr char AttrBypassLDS[] = "hcug.bypass_lds_load";
+Operation *predicateBufferOrWrapInMask(RewriterBase &rewriter, Operation *op,
+                                      Value pred);
 }
 
 // This function will
@@ -90,7 +93,7 @@ using ChainedDotClusters =
 
 enum Stages {
   STAGE_DOT_1 = 2,
-  STAGE_DOT_2 = 3,
+  STAGE_DOT_2 = LLVM::HCU::chainedDotPipelineStages - 1,
 
   STAGE_GLOBAL_LOAD_1 = 0,
   STAGE_LOCAL_WRITE_1 = 1,
