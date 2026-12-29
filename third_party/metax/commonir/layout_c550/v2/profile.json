@@ -1,0 +1,23 @@
+{
+  "version": "C550-v2.0",
+  "unit": "us",
+  "scope": "FP32 64x64, 4x64 threads, grid 32768, 1 GiB logical traffic, 128 B aligned, nine mappings",
+  "calibration": "development fit on 72 archived IRs",
+  "variant": "shared",
+  "write": [
+    "shared_work",
+    "shared_private"
+  ],
+  "path": [
+    "tree"
+  ],
+  "anchor": "COPY_D",
+  "ref_us": 759.7013314565022,
+  "weights": {
+    "lane_gap": 0.2971122154384854,
+    "span_gap": 0.155078845744021,
+    "shared_work": 1.2851659689834234,
+    "shared_private": 1.1782083886030807,
+    "tree": 0.07254832453436515
+  }
+}
