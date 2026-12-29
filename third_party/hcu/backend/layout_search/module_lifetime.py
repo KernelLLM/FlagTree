@@ -90,7 +90,37 @@ class SelectedKernel(CompiledKernel):
                 _retire(runtime.unload_binary, self.module, device, False)
                 self.module = self.function = None
             raise
+        self._owner, self._launcher = owner, self._run
         self._run = partial(owner.launch, self._run)
+
+    def launch_plan(self, grid):
+        return grid, (), (), ()
+
+    def bind_checked_launch(self, physical):
+        """For callers that already verified the logical grid and live ABI."""
+        from triton import knobs
+        regular = super().__getitem__(physical)
+        launcher = self._launcher
+        if (not all(physical) or launcher.global_scratch_size or launcher.profile_scratch_size
+                or getattr(self.metadata, 'debug_enabled', False)
+                or getattr(self.metadata, 'debug_launch_hidden_arg', False)):
+            return regular
+
+        x, y, z = physical
+        cooperative, launch = launcher.launch_cooperative_grid, launcher.launch
+        track, function, metadata = self._owner.track_launch, self.function, self.packed_metadata
+
+        def run(*args, stream):
+            # Profilers may attach after preloading. Preserve the full launcher
+            # whenever a hook could observe metadata or launch arguments.
+            enter, leave = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
+            if ((enter is not None and (type(enter) is not knobs.HookChain or enter.calls))
+                    or (leave is not None and (type(leave) is not knobs.HookChain or leave.calls))):
+                return regular(*args, stream=stream)
+            track(stream)
+            return launch(cooperative, x, y, z, stream, function, None, None, metadata, None, None, None, *args)
+
+        return run
 
 
 class HIPModule:

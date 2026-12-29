@@ -17,6 +17,7 @@ class LayoutTuneError(RuntimeError):
 
 prepared_launch = ContextVar("hcu_prepared_launch", default=None)
 launches = os.environ.get("TRITON_HCU_LAYOUT_LAUNCHES")
+replay_index = os.environ.get("TRITON_HCU_LAYOUT_REPLAY_INDEX")
 operator_boundary = ContextVar("hcu_operator_boundary", default=None)
 internal_launch = ContextVar("hcu_internal_launch", default=False)
 active_layout_region = ContextVar("triton_active_layout_region", default=None)
@@ -48,16 +49,22 @@ def launch_filters():
         raise LayoutTuneError(f"Cannot read HCU launch filters: {error}") from error
     if not isinstance(rules, dict):
         raise LayoutTuneError("Expected a mapping of JIT kernel names to filters")
+    for name, filters in rules.items():
+        if not isinstance(filters, dict) or not filters or not all(
+                isinstance(items, list) and items for items in filters.values()):
+            raise LayoutTuneError(f"Invalid HCU launch filters for {name}")
     return rules
 
 
-def _matches(values, filters):
+def _matches(values, filters, *, tensor_type=None):
     for selector, allowed in filters.items():
         name, shape, axis = selector.partition('.shape.')
         value = values.get(name)
         if shape:
-            import torch
-            if not isinstance(value, torch.Tensor) or not axis.isdecimal() or int(axis) >= value.ndim:
+            if tensor_type is None:
+                import torch
+                tensor_type = torch.Tensor
+            if not isinstance(value, tensor_type) or not axis.isdecimal() or int(axis) >= len(value.shape):
                 return False
             value = value.shape[int(axis)]
         if type(value) not in (int, str, float, bool) or not any(
@@ -67,17 +74,31 @@ def _matches(values, filters):
 
 
 def dispatch(jit, kernel, grid, values, kwargs, stream):
-    if jit.pre_run_hooks or internal_launch.get():
+    if jit.pre_run_hooks or jit.launch_metadata or internal_launch.get():
         return False
+    if hasattr(kernel, '_hcu_matcher'):
+        match = kernel._hcu_matcher
+        return match is not None and match(grid, tuple(values.values()), stream, kwargs)
     name = f"{jit.module}.{jit.__name__}"
-    rules = launch_filters()
-    if name not in rules:
-        return False
-    filters = rules[name]
-    if not isinstance(filters, dict) or not filters or not all(
-            isinstance(items, list) and items for items in filters.values()):
-        raise LayoutTuneError(f"Invalid HCU launch filters for {name}")
-    if not _matches(values, filters):
+    if name not in launch_filters():
         return False
     from triton.backends.hcu.layout_search.serving import dispatch as serve
     return serve(jit, kernel, grid, values, kwargs, stream)
+
+
+def direct_runner(kernel, grid, ordinary):
+    """Keep non-HCU kernels and internal IR launches outside serving."""
+    if getattr(kernel, '_hcu_matcher', False) is None:
+        return ordinary
+    from triton.compiler import ASTSource
+    if not isinstance(kernel.src, ASTSource):
+        return ordinary
+    target = kernel.metadata.target
+    if (target.backend, target.arch, target.warp_size) != ('hip', 'gfx936', 64):
+        return ordinary
+    jit = kernel.src.fn
+    if (not hasattr(jit, 'arg_names') or not hasattr(jit, 'module') or getattr(jit, '_hcu_layout_tune', False)
+            or f'{jit.module}.{jit.__name__}' not in launch_filters()):
+        return ordinary
+    from triton.backends.hcu.layout_search.serving import direct_runner as bind
+    return bind(kernel, grid, ordinary)

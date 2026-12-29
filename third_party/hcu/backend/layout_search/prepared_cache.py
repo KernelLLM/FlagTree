@@ -140,11 +140,10 @@ def save_prepared_operator(prepared):
     return destination
 
 
-def load_prepared_operator_isolated(function, input_specs, directory, *, fixture):
-    """Validate the actual call graph exclusively on private storage."""
+def read_prepared_bundle(directory):
+    """Verify the persisted deployment. Callers must still verify the invocation."""
     from .candidates import CANDIDATE_POLICY
     _require_enabled()
-    from .operator import PreparedOperator, check_source_guards
     from .artifacts import read_verified_variant
     root = Path(directory).resolve()
     record = json.loads((root / 'prepared.json').read_text())
@@ -154,13 +153,6 @@ def load_prepared_operator_isolated(function, input_specs, directory, *, fixture
                                'selection', 'deployment', 'artifacts', 'files', 'candidate_gpu_execution'}
             or claimed != identity(record)):
         raise ContractError('Invalid prepared deployment manifest')
-    signature = inspect.signature(function)
-    bound = signature.bind(**input_specs); bound.apply_defaults()
-    production = dict(bound.arguments)
-    production_registry = TensorRegistry()
-    specs = production_registry.convert(production)
-    if record['input_identity'] != identity(specs):
-        raise ContractError('Prepared operator input contract changed')
     if record['deployment_identity'] != deployment_identity():
         raise ContractError('Prepared compiler/implementation/environment changed')
     for relative, digest in record['files'].items():
@@ -170,9 +162,8 @@ def load_prepared_operator_isolated(function, input_specs, directory, *, fixture
         raise ContractError('Prepared host graph is not sealed')
     graph_path = _inside(root, 'search/input.json')
     graph = operator_graph_from_dict(json.loads(graph_path.read_text())['graph'])
-    if graph.id != record['graph_id'] or graph.entry_identity != entry_source_identity(
-            function, textwrap.dedent(inspect.getsource(function))):
-        raise ContractError('Prepared host source/graph changed')
+    if graph.id != record['graph_id']:
+        raise ContractError('Prepared host graph changed')
     if set(record['artifacts']) != {call.id for call in graph.calls}:
         raise ContractError('Prepared winner does not cover the complete graph')
     artifacts = {}; binaries = {}; artifacts_by_path = {}
@@ -192,6 +183,22 @@ def load_prepared_operator_isolated(function, input_specs, directory, *, fixture
 
     if record.get('deployment', dispatch_mode(bundle.choice)) != dispatch_mode(bundle.choice):
         raise ContractError('Saved dispatch mode disagrees with selected artifacts')
+    return record, graph, bundle
+
+
+def load_prepared_operator_isolated(function, input_specs, directory, *, fixture):
+    """Validate the actual call graph exclusively on private storage."""
+    from .operator import PreparedOperator, check_source_guards
+    root = Path(directory).resolve()
+    record, graph, bundle = read_prepared_bundle(root)
+    bound = inspect.signature(function).bind(**input_specs)
+    bound.apply_defaults()
+    production = dict(bound.arguments)
+    specs = TensorRegistry().convert(production)
+    if record['input_identity'] != identity(specs):
+        raise ContractError('Prepared operator input contract changed')
+    if graph.entry_identity != entry_source_identity(function, textwrap.dedent(inspect.getsource(function))):
+        raise ContractError('Prepared host source/graph changed')
     from .benchmark_state import AdapterError, require_disjoint_storages, tensors
     actual = fixture.inputs
     try:

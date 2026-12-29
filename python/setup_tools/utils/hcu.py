@@ -329,9 +329,11 @@ def get_package_data(backends):
 
 
 def finalize_build_tree(build_lib):
-    """Stage private model resources only in the HCU wheel."""
+    """Stage the optional runtime adapter and private model in the HCU wheel."""
     root = Path("cost_model")
     model = Path(build_lib) / "triton/backends/hcu/layout_search/_model"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2("third_party/hcu/backend/layout_search/replay.cpp", model.parent)
     # A reused wheel tree must not retain an earlier model or calibration.
     if model.is_dir():
         shutil.rmtree(model)

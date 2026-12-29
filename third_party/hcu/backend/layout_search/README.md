@@ -70,6 +70,21 @@ vLLM 等框架可以通过 `TRITON_HCU_LAYOUT_LAUNCHES` 指定 JSON 文件。键
 2. 在同环境的独立进程中取消设置 `TRITON_HCU_LAYOUT_LAUNCHES`，运行 `python third_party/hcu/tools/vllm/tune.py`。工具逐个隔离调优并在 `hcu-launches/logs` 下写日志和退出码。可用 `--active filters.json` 输出实际部署了候选的筛选规则。
 3. 重启框架，设置 `TRITON_HCU_LAYOUT_MODE=replay`，把 `TRITON_HCU_LAYOUT_LAUNCHES` 指向筛选文件。在图捕获前预热。加载时校验构建、调用参数、别名和产物，未命中的调用走普通 JIT。
 
+### 可选的预绑定回放
+
+在第 2 步调优完成后，可以在同一离线环境导出索引。工具只收录经过隔离重载的单次 JIT 替换，包括 Layout 和 Wave。导出依赖原样本、可导入的 JIT 和已发布的部署目录。只在受信任的私有目录中使用这些文件。
+
+```bash
+python third_party/hcu/tools/vllm/tune.py --index "$TRITON_CACHE_DIR/replay.json"
+export TRITON_HCU_LAYOUT_MODE=replay
+export TRITON_HCU_LAYOUT_LAUNCHES=/path/to/filters.json
+export TRITON_HCU_LAYOUT_REPLAY_INDEX="$TRITON_CACHE_DIR/replay.json"
+```
+
+第 3 步保留上述变量。各工作进程选好设备后，可在图捕获前用真实参数预热，首次匹配规则的启动会自动加载。也可先执行 `from triton.backends.hcu.layout_search import replay` 和 `replay.preload()` 提前加载索引。仅使用 `warmup=True` 会跳过发射，仍需在图捕获前用真实入口绑定。原生匹配器按当前 PyTorch ABI 和 C++17 编译并缓存，安装包需包含 PyTorch 头文件。
+
+普通 JIT 和缓存的 `kernel[grid](*args)` 共用检查。只接受完整的平坦位置参数、普通张量和当前设备的当前流。遇到过期索引、缺失依赖、不支持的调用、匹配冲突或图捕获时尚未绑定，自动走普通启动。发射后的错误直接传播。更改构建、部署或规则后重新生成索引并重启进程。取消设置 `TRITON_HCU_LAYOUT_REPLAY_INDEX` 可恢复原有按需加载模式。
+
 ## 支持范围与报错
 
 - 使用可读取源码的 Python 函数、直接 JIT 启动和单设备单流。支持普通 strided 张量及其别名、标量、元组、列表和字符串键字典。算子可用 `torch.empty`、`torch.empty_like` 等分配中间量，返回嵌套张量或原地写入输入。

@@ -34,21 +34,23 @@ def load_selected_variant(directory):
     facts = lowered.certificate.get('launch_facts')
     if facts:
         class SpecializedKernel(SelectedKernel):
-            def __getitem__(self, grid):
+            def launch_plan(self, grid):
                 logical = launch_facts.native_grid(facts, grid)
                 physical = cta_partition.physical_grid(proof, logical) if proof else logical
+                return physical, facts['integers'], tuple(p for p in (proof, indices) if p), spans
+
+            def __getitem__(self, grid):
+                physical, integers, checks, ranges = self.launch_plan(grid)
                 launch = super().__getitem__(physical)
-                if not facts['integers'] and not proof and not spans and not indices:
+                if not integers and not checks and not ranges:
                     return launch
 
                 def checked(*args, **kwargs):
-                    launch_facts.check_native_integers(facts['integers'], args)
-                    if proof:
-                        cta_partition.check_storage(proof, args)
-                    if indices:
-                        cta_partition.check_storage(indices, args)
-                    if spans:
-                        launch_facts.check_private_storage(spans, args)
+                    launch_facts.check_native_integers(integers, args)
+                    for check in checks:
+                        cta_partition.check_storage(check, args)
+                    if ranges:
+                        launch_facts.check_private_storage(ranges, args)
                     return launch(*args, **kwargs)
 
                 return checked
@@ -74,6 +76,12 @@ class ArgumentBinder:
         self.size = len(abi)
         self.groups = tuple((name, tuple(positions)) for name, positions in groups.items())
         self.structured_names = frozenset(name for name, positions in self.groups if len(positions) > 1)
+
+    def positions(self, names):
+        """Compile the public positional order for a flat ABI, omitting constexprs."""
+        if self.structured_names:
+            raise ContractError('Structured ABI needs an explicit frontend codec')
+        return self.bind({name: index for index, name in enumerate(names)})
 
     def bind(self, values, *, expansions=None):
         result = [None] * self.size

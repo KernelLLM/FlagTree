@@ -475,6 +475,7 @@ class CompiledKernel:
     # from CompiledKernel. Triton 3.7 owns these hooks under knobs.runtime.
     launch_enter_hook = knobs.runtime.launch_enter_hook
     launch_exit_hook = knobs.runtime.launch_exit_hook
+    _bind_runner = None  # Optional backend extension for cached kernel[grid] calls.
 
     def __init__(self, src, metadata_group, hash):
         from collections import namedtuple
@@ -585,4 +586,4 @@ class CompiledKernel:
             self.run(grid[0], grid[1], grid[2], stream, self.function, self.packed_metadata, launch_metadata,
                      knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *args)
 
-        return runner
+        return self._bind_runner(grid, runner) if self._bind_runner is not None else runner

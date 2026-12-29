@@ -9,5 +9,8 @@ def triton_extend_globals(namespace):
     if knobs.enable_layout_tuning:
         from triton.runtime import _layout_region, jit
         jit._layout = _layout_region
+        if _layout_region.launches:
+            from triton.compiler import CompiledKernel
+            CompiledKernel._bind_runner = _layout_region.direct_runner
     namespace.update(layout_tune=layout_tune, layout_tune_op=layout_tune_op,
                      LayoutTuneError=LayoutTuneError)
