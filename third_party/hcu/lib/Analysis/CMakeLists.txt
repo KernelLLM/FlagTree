@@ -2,6 +2,8 @@ add_triton_library(TritonHCUAnalysis
   RangeAnalysis.cpp
   AxisInfoExt.cpp
   HCUGPUAllocation.cpp
+  MatrixLayout.cpp
+  MemoryAccess.cpp
 
   DEPENDS
   TritonTableGen
@@ -9,9 +11,12 @@ add_triton_library(TritonHCUAnalysis
 
   LINK_LIBS PUBLIC
   MLIRAnalysis
+  MLIRArithTransforms
   MLIRLLVMDialect
   TritonIR
   TritonGPUIR
+  TritonHCUGPUIR
+  TleIR
 )
 
 if(FLAGTREE_TLE)

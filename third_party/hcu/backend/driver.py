@@ -1,5 +1,6 @@
 from flagtree import _flagprism
 import functools
+from contextvars import ContextVar
 import os
 import subprocess
 import re
@@ -845,6 +846,21 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_metadata):
     return inner
 
 
+# Only active during the measured iterations of a direct Triton autotune call.
+_autotune_start = ContextVar("hcu_autotune_start", default=None)
+
+
+def _time_single_kernel(fn, start, end):
+    # Preserve ordinary call timing if there is no eligible layout launch.
+    start.record()
+    token = _autotune_start.set(start)
+    try:
+        fn()
+    finally:
+        _autotune_start.reset(token)
+    end.record()
+
+
 class HIPLauncher(object):
 
     def __init__(self, src, metadata):
@@ -864,6 +880,8 @@ class HIPLauncher(object):
         mod = compile_module_from_src(src=src, name="__triton_launcher", include_dirs=include_dirs)
         self.launch = wrap_handle_tensordesc(mod.launch, signature, tensordesc_meta)
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
+        self._layout_timing = bool(getattr(metadata, "layout_execution_context", None)
+                                   and getattr(metadata, "layout_analytic_deployment", None) == "unified")
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
 
@@ -881,6 +899,13 @@ class HIPLauncher(object):
         profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
                                            _allocation._profile_allocator)
 
+        if self._layout_timing and not getattr(self.metadata, "debug_enabled", False):
+            # JIT binding can take longer than the kernel. Re-record the same
+            # stream event after binding, without skipping any validation.
+            start = _autotune_start.get()
+            if (start is not None and not getattr(knobs.runtime.launch_enter_hook, "calls", True)
+                    and not getattr(knobs.runtime.launch_exit_hook, "calls", True)):
+                start.record()
         if not getattr(self.metadata, "debug_enabled", False):
             return self.launch(self.launch_cooperative_grid, gridX, gridY, gridZ, stream, function, global_scratch,
                                profile_scratch, *args)
@@ -932,6 +957,9 @@ class HIPDriver(GPUDriver):
     def get_benchmarker(self):
         from triton.testing import do_bench
         return do_bench
+
+    def get_single_kernel_benchmarker(self):
+        return functools.partial(self.get_benchmarker(), _timed_call=_time_single_kernel)
 
     def get_empty_cache_for_benchmark(self):
         import torch

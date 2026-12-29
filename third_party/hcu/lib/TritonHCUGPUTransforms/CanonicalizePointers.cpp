@@ -2145,6 +2145,13 @@ void TritonHCUGPUCanonicalizePointersPass::runOnOperation() {
       MaterializeFatPointer<tt::AtomicCASOp>,
       MaterializeFatPointer<tt::AtomicRMWOp>,
       MaterializeFatPointer<tt::BitcastOp>, MaterializeFatPointer<tt::LoadOp>,
+      // Early address preparation and explicit buffer IR can already have
+      // a descriptor base. Materialize that scalar base without rewriting
+      // the separate per-lane offsets or mask.
+      MaterializeFatPointer<triton::hcugpu::BufferLoadOp>,
+      MaterializeFatPointer<triton::hcugpu::BufferAtomicRMWOp>,
+      MaterializeFatPointer<triton::hcugpu::BufferAtomicCASOp>,
+      MaterializeFatPointer<triton::hcugpu::BufferStoreOp, 1>,
       MaterializeFatPointer<triton::gpu::AsyncCopyGlobalToLocalOp>,
       MaterializeFatPointer<triton::hcugpu::MatrixLoadToLocalOp>,
       MaterializeFatPointer<tt::PtrToIntOp>, MaterializeFatPointer<tt::StoreOp>,

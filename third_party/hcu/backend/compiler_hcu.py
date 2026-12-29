@@ -4,10 +4,20 @@ from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from .layout_opt.backend import addressing
+from .layout_opt.config import cache as layout_cache, runtime as layout_runtime
+from .layout_opt.config.runtime import layout_tuning_pass_kind as _layout_tuning_pass_kind
+from .layout_opt.config.presets import WAVE_PASSES, policy_setting, pricing_experiment, selected_release
+from .layout_opt.registry import MODELS
+from .layout_opt.providers import load_provider
+from .layout_opt.config.validation import validate_layout_options
+from .layout_opt.config.analytic import masked_vmem_option, read_window_option, unified_deployment
+from .layout_opt.config.width_domain import search_num_warps
+from .layout_opt.backend.search import search_analytic_layouts, take_validated_stage
 from typing import Any, Dict, Tuple
-from types import ModuleType
-import hashlib
+from types import ModuleType, SimpleNamespace
+import json
 import tempfile
 import re
 import subprocess
@@ -42,11 +52,60 @@ def _retarget_clang_args(clang_args, asm_text):
     if not m:
         return args
     return [f"-mcpu={m.group(1)}" if str(a).startswith("-mcpu=") else a for a in args]
+_LAYOUT_MODEL_STAGE = "after-f32-dot-tc-remove-layout-conversions-before-optimize-thread-locality-v1"
 
 
 @dataclass(frozen=True)
 class HIPOptions:
+    # Canonical JIT-bound payload. Empty keeps the experiment disabled.
+    layout_workload_context: str = ""
+    layout_execution_context: str = ""
+    layout_storage_context: str = ""
+    layout_analytic_profile: str = ""
+    layout_analytic_release: str = ""
+    layout_analytic_fallback_profile: str = ""
+    layout_analytic_resource_fallback_profile: str = ""
+    layout_analytic_r17_special_prices: str = ""
+    layout_analytic_read_window_review_profiles: Tuple[str, ...] = ()
+    layout_analytic_fallback_ties: bool = False
+    layout_analytic_sector_prices: str = ""
+    layout_analytic_collective_fallback: bool = False
+    layout_analytic_mmac_fallback: bool = False
+    layout_analytic_mmac_issue_supply: str = ""
+    layout_analytic_wave_pair: bool = False
+    layout_analytic_loop_exchange: bool = False
+    layout_analytic_sector_issue_supply: str = ""
+    layout_analytic_allow_assumptions: bool = False
+    layout_analytic_project_layouts: bool = False
+    layout_analytic_hoist_loop_offsets: bool = True
+    layout_analytic_thread_locality: bool = False
+    layout_analytic_buffer_composition: bool = False
+    layout_analytic_compact_mask: bool = False
+    layout_analytic_masked_vmem: bool = False
+    layout_analytic_buffer_read_window: bool = False
+    layout_analytic_deployment: str = "guarded"
+    layout_analytic_unified_task_budget: int = 1_000_000
+    layout_analytic_comparison_profiles: Tuple[str, ...] = ()
+    layout_analytic_trials: int = 64
+    layout_analytic_candidates: int = 12
+    layout_analytic_beam: int = 3
+    layout_analytic_mmac_operand_placement: bool = False
     num_warps: int = 4
+    layout_num_warps: Tuple[int, ...] = ()
+    layout_wave_budget: Tuple[int, ...] = ()
+    layout_analytic_wave_risk: str = "off"
+    layout_analytic_width_cost: bool = False
+    layout_analytic_secondary_admission: bool = False
+    layout_analytic_width_secondary: bool = False
+    layout_analytic_width_issue: bool = False
+    layout_analytic_width_nonmatrix: bool = False
+    layout_analytic_lane_locality: bool = False
+    layout_analytic_matrix_conversion: bool = False
+    layout_analytic_local_reduction: bool = False
+    # Accept old explicit False values, but never reactivate post-selection generation.
+    layout_analytic_replicated_reads: bool = False
+    layout_analytic_prebroadcast: bool = False
+    layout_analytic_matrix_cast_placement: bool = False
     waves_per_eu: int = 1
     num_stages: int = 2
     num_ctas: int = 1
@@ -120,6 +179,7 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
+        validate_layout_options(self)
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -147,13 +207,53 @@ class HIPOptions:
         # object.__setattr__(self, 'rocshmem_device_lib', rocshmem_device_lib)
 
     def hash(self):
+        # Preserve upstream external-library identity without changing the live options.
         values = dict(self.__dict__)
         values["extern_libs"] = extern_libs_hash(self.extern_libs)
-        key = '_'.join([f'{name}-{val}' for name, val in values.items()])
-        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return layout_cache.options_hash(SimpleNamespace(**values))
 
 
 class HIPBackend(BaseBackend):
+    supports_layout_workload_context = True
+
+    def uses_default_layout(self, options):
+        return layout_runtime.uses_default_layout(self.target.arch, knobs.runtime.override_arch, options)
+
+    def uses_layout_execution_context(self):
+        return _layout_tuning_pass_kind() in ("model", "early-analytic")
+
+    def uses_layout_storage_separation(self, options):
+        return _layout_tuning_pass_kind() == "early-analytic" and not unified_deployment(options) and (
+            read_window_option(options) or masked_vmem_option(options))
+
+    def uses_layout_reinterpret_views(self, options):
+        # This evidence is bound to the same opt-in profile as its consumer.
+        name = pricing_experiment()
+        if not name:
+            return False
+        from .layout_opt.config.experiment import EXPERIMENTS
+        return (self.target.arch == "gfx936" and
+                (not knobs.runtime.override_arch or knobs.runtime.override_arch == "gfx936") and
+                name in EXPERIMENTS)
+
+    def uses_layout_storage_views(self, execution_context):
+        model = MODELS["dual_paged_price"]
+        if policy_setting(model.setting) != "1":
+            return False
+        return load_provider(model).accepts_context(execution_context)
+
+    def bind_layout_num_warps(self, options):
+        bound = layout_runtime.bind_layout_options(options, _layout_tuning_pass_kind(), self.uses_default_layout, hcu)
+        if options.get("layout_analytic_release") and (
+                "layout_analytic_profile" not in bound or options["layout_analytic_release"] != selected_release()):
+            raise ValueError("layout release differs from the bound JIT route")
+        if "layout_analytic_profile" in bound and (name := pricing_experiment()):
+            from .layout_opt.config.experiment import bind
+            bound = bind(name, self, options, bound, knobs)
+            if release := selected_release():
+                bound["layout_analytic_release"] = release
+        return bound
+
     instrumentation = None
     supports_native_tensor_specialization = False
 
@@ -203,6 +303,10 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+        binding = opts
+        if legacy_sched_variant is not None and pricing_experiment():
+            binding = dict(opts, instruction_sched_variant=legacy_sched_variant)
+        args.update(self.bind_layout_num_warps(binding))
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -429,7 +533,7 @@ class HIPBackend(BaseBackend):
         return mod
 
     @staticmethod
-    def make_ttgir(mod, metadata, options):
+    def _make_ttgir_before_layout_slot(mod, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse node transfers before inserting the implicit runtime arguments,
@@ -456,21 +560,141 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_process_shared_memory_hint(pm)  # flagtree hints
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
-        # begin flagtree tle
-        tle.passes.add_select_encodings(pm)
-        tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
-        tle.passes.add_optimize_local_pointer_stores(pm)
-        # end flagtree tle
-        hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
-                                                 options.mmac_layout_force)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        return pm
+
+    @staticmethod
+    def make_ttgir_layout_prefix(mod, options, *, prepare_addresses=True):
+        pm = HIPBackend._make_ttgir_before_layout_slot(mod, options)
+        if (prepare_addresses and options.layout_analytic_profile and options.layout_analytic_deployment == "guarded"
+                and not options.layout_analytic_thread_locality
+                and knobs.hcu.use_buffer_ops):
+            profile = json.loads(options.layout_analytic_profile)
+            if "buffer_memory" in profile or "buffer_concurrency" in profile:
+                # Normalize addresses once per wave branch. Layout trials only
+                # materialize encodings and score the resulting early TTGIR.
+                HIPBackend._add_ttgir_address_passes(pm, options)
+        pm.run(mod, 'make_ttgir_layout_prefix')
+
+    _layout_address_options = staticmethod(addressing.address_options)
+    _add_ttgir_address_passes = staticmethod(addressing.add_address_passes)
+
+    @staticmethod
+    def make_ttgir(mod, metadata, options, *, validated_stages=None):
+        if options.layout_analytic_profile:
+            if options.layout_analytic_deployment == "unified":
+                from .layout_opt.pipeline import compile_wave
+                return compile_wave(mod, metadata, options, HIPBackend, validated_stages)
+            return search_analytic_layouts(mod, metadata, options, HIPBackend,
+                                           validated_stages=validated_stages)
+        if options.layout_num_warps:
+            return search_num_warps(mod, metadata, options, HIPBackend)
+        pm = HIPBackend._make_ttgir_before_layout_slot(mod, options)
+        # Both independent scoring passes run at the user-selected early slot.
+        # Model scoring has no operator-family or ProgramCost fallback route.
+        _layout_kind = _layout_tuning_pass_kind()
+        if options.layout_analytic_mmac_operand_placement:
+            if _layout_kind is not None or os.environ.get("FLAGTREE_NICETREE_DP", "") not in ("", "0", "false"):
+                raise ValueError("early MMAC operand placement requires the ordinary early layout pipeline")
+            pm.run(mod, 'make_ttgir_layout_prefix')
+            plan = hcu.select_early_mmac_operand_placement(mod, options.kpack, options.matrix_instr_nonkdim,
+                                                           options.mmac_layout_force)
+            mod = HIPBackend.make_ttgir_after_layout_slot(mod, metadata, options)
+            selection = json.loads(plan)
+            metadata["layout_analytic_mmac_placement"] = {
+                "early_selection": selection,
+                "materialization": (json.loads(hcu.apply_early_mmac_operand_placement(mod, plan))
+                                    if selection["available"] else {"available": False}),
+            }
+            return mod
+        if _layout_kind == "model":
+            hcu.passes.ttgpuir.add_layout_model_tuning(
+                pm, options.num_stages, options.arch, options.matrix_instr_nonkdim,
+                options.kpack, options.mmac_layout_force, options.layout_execution_context)
+        elif _layout_kind == "program-cost":
+            hcu.passes.ttgpuir.add_layout_program_cost_tuning(pm)
+        return HIPBackend.make_ttgir_after_layout_slot(mod, metadata, options, pm)
+
+    @staticmethod
+    def make_ttgir_after_layout_slot(mod, metadata, options, pm=None):
+        """Shared production suffix starting at the layout tuning slot.
+
+        Ordinary compilation passes its existing manager to preserve the
+        complete pass sequence. Explicit candidate replay starts a manager
+        here and therefore runs exactly the same following transforms.
+        """
+        if options.layout_analytic_profile:
+            if pm is not None:
+                raise ValueError("analytic candidates must already be at the declared early slot")
+            # Version 1 is a closed blocked/slice semantic scope. Preserve its
+            # exact ownership until direct LLVM conversion; later layout and
+            # thread-locality choices would invalidate early service geometry.
+            metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+            metadata["layout_analytic_pipeline"] = "preserved-early-blocked-v1"
+            return mod
+        if pm is None:
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+        # Same native builders as the model's read-only candidate projection.
+        hcu.passes.ttgpuir.add_layout_thread_locality_and_tle(pm)
+        #: ---- nice 树 DP 的**独立开关**（论文 §3.2.1，实验用） ------------------
+        #:
+        #: ⚠️ 注意**改这里**，不是 `compiler.py`：那个文件末尾把 `HIPBackend` 整个替换成了
+        #: `compiler_hcu.HIPBackend`（`from .compiler_hcu import HIPBackend ... HIPBackend =
+        #: HCUHIPBackend`），所以在 `compiler.py` 里改 `make_ttgir` 是一段**死代码** ——
+        #: 症状是"开关设了、pass 也注册了，但一次都不跑"。
+        #:
+        #: `FLAGTREE_NICETREE_DP=1` 时用 DP 取代**做 layout 决策的那一步**；
+        #: `FLAGTREE_NICETREE_DP_SLOT` 选换哪一格（两格看到的 IR 完全不同）：
+        #:
+        #:   `matmul`（默认）：取代 `accelerate-matmul`（**早**）。这时 IR 里 dot 的累加器
+        #:       是 `#blocked`、操作数是 `#ttg.dot_op<{parent = #blocked}>`，**没有 smem
+        #:       流水线、没有 `hcug.buffer_*`** —— 和"在最终形态 dump 上测出来的价表"
+        #:       对不上（见 HANDOFF §3.5）。
+        #:   `mls`：取代 `mls-encoding-insertion`（**晚**，`accelerate-matmul` 照旧跑）。
+        #:       这时 dot 已经是 `#mma`/`dot_op@#mma`，但 `ttg.local_*` 还没被流水线造出来。
+        #:
+        #: 两条路后面那条 `remove_layout_conversions` 照旧收尾（convert 由"相邻两端 layout
+        #: 不同"在收尾时插，所以 DP 看到的都是**还没有 convert** 的 IR）。
+        #: 不设开关时走原管线，逐字节可比（A/B 与回退）。
+        #: `..._PRICE` / `..._GRAPH` / `..._DUMP` 分别是价表 JSON / 决策图 JSON / dump 路径。
+        _dp_on = os.environ.get("FLAGTREE_NICETREE_DP", "") not in ("", "0", "false")
+        _dp_slot = os.environ.get("FLAGTREE_NICETREE_DP_SLOT", "matmul")
+        _dp_at_matmul = _dp_on and _dp_slot == "matmul"
+        _dp_at_mls = _dp_on and _dp_slot == "mls"
+        if _dp_at_matmul:
+            if os.environ.get("FLAGTREE_NICETREE_DP_DEBUG"):
+                import sys as _sys
+                print("[nice-tree-dp] switch: slot=matmul env=%r price=%r graph=%r dump=%r topk=%r"
+                      % (os.environ.get("FLAGTREE_NICETREE_DP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_PRICE"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_GRAPH"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_DUMP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_TOPK")),
+                      file=_sys.stderr)
+            hcu.passes.ttgpuir.add_nice_tree_layout_dp(pm)
+            passes.ttgpuir.add_remove_layout_conversions(pm)
+        else:
+            hcu.passes.ttgpuir.add_layout_matmul_prefix(
+                pm, options.arch, options.matrix_instr_nonkdim,
+                options.kpack, options.mmac_layout_force)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
 
-        hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
+        #: 第二格：`FLAGTREE_NICETREE_DP_SLOT=mls` 时由 DP 接手这一步要定的 encoding。
+        if _dp_at_mls:
+            if os.environ.get("FLAGTREE_NICETREE_DP_DEBUG"):
+                import sys as _sys
+                print("[nice-tree-dp] switch: slot=mls env=%r price=%r graph=%r dump=%r topk=%r"
+                      % (os.environ.get("FLAGTREE_NICETREE_DP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_PRICE"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_GRAPH"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_DUMP"),
+                         os.environ.get("FLAGTREE_NICETREE_DP_TOPK")),
+                      file=_sys.stderr)
+            hcu.passes.ttgpuir.add_nice_tree_layout_dp(pm)
+        else:
+            hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
@@ -530,20 +754,7 @@ class HIPBackend(BaseBackend):
             passes.ttgpuir.add_optimize_dot_operands(pm, True)
             hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
 
-        if knobs.hcu.use_buffer_ops:
-            hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
-            passes.common.add_canonicalizer(pm)
-            hcu.passes.ttgpuir.add_convert_to_buffer_ops(
-                pm,
-                options.arch,
-                knobs.hcu.use_buffer_atomics,
-                knobs.hcu.buffer_ops_analyze_small_tensor_range,
-            )
-
-        hcu.passes.ttgpuir.add_fold_true_cmpi(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_symbol_dce(pm)
+        HIPBackend._add_ttgir_address_passes(pm, options)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
@@ -922,18 +1133,47 @@ class HIPBackend(BaseBackend):
         return ret
 
     def add_stages(self, stages, options, language):
+        # The stage dictionary is created for a single compilation. Keep the
+        # validated outputs here, outside persistent metadata and cache keys.
+        validated = {} if (
+            options.layout_analytic_profile and not knobs.compilation.override
+            and not knobs.compilation.use_ir_loc and knobs.runtime.add_stages_inspection_hook is None
+        ) else None
         if language == Language.TRITON:
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
-            stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
+            if validated is None:
+                stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
+            else:
+                stages["ttgir"] = lambda src, metadata: self.make_ttgir(
+                    src, metadata, options, validated_stages=None if metadata.get("ir_override") else validated)
         elif language == Language.GLUON:
+            if options.layout_num_warps:
+                raise ValueError("num_warps layout search requires the Triton TTIR frontend")
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options)
-        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options)
-        stages["amdgcn"] = lambda src, metadata: self.make_amdgcn(src, metadata, options)
-        stages["hsaco"] = lambda src, metadata: self.make_hsaco(src, metadata, options)
+        def selected_options(metadata):
+            warps = metadata.get("num_warps", options.num_warps)
+            return options if warps == options.num_warps else replace(options, num_warps=warps)
+        def lower(name, stage, src, metadata):
+            if validated:
+                output = take_validated_stage(validated, name, src)
+                report = metadata["layout_analytic_search"]
+                if output is not None:
+                    report.setdefault("validated_backend_stages_reused", []).append(name)
+                    return output
+                report["normal_pipeline_repeats_frozen_winner_lowering"] = True
+            return stage(src, metadata, selected_options(metadata))
+        stages["llir"] = lambda src, metadata: lower("llir", self.make_llir, src, metadata)
+        stages["amdgcn"] = lambda src, metadata: lower("amdgcn", self.make_amdgcn, src, metadata)
+        stages["hsaco"] = lambda src, metadata: lower("hsaco", self.make_hsaco, src, metadata)
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
     def hash(self):
         version = subprocess.check_output([HIPBackend.path_to_rocm_clang(), "--version"], encoding='utf-8')
-        return f'{version}-{self.target}'
+        base = f'{version}-{self.target}'
+        kind = _layout_tuning_pass_kind()
+        if kind is None:
+            if not self.uses_default_layout({}):
+                return base
+            return layout_cache.backend_key(base)
+        return layout_cache.independent_pass_key(base, kind, _LAYOUT_MODEL_STAGE)

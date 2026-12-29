@@ -713,7 +713,7 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
 
   // Convert the loads into shared memory allocations and loads from them.
   // TODO support different numBuffers
-  int numBuffers = useAsyncCopy ? 2 : 1;
+  int numBuffers = useAsyncCopy ? 2 : LLVM::HCU::chainedDotSyncBuffersPerLoad;
   auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
                                          useAsyncCopy, axisInfoAnalysis);
   scheduleStreamOps(loadToStreamOps, schedule, clusters);

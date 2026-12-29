@@ -1,0 +1,186 @@
+{
+  "burst_tariffs": [
+    {
+      "bank_rounds": 2,
+      "bases": {
+        "lane": [
+          132,
+          264,
+          528,
+          1056,
+          4,
+          8
+        ],
+        "register": [
+          1,
+          2,
+          16,
+          32,
+          64,
+          2048
+        ],
+        "warp": [
+          0,
+          0
+        ]
+      },
+      "net_drain_ns": [
+        171.66666666666669,
+        173.75
+      ],
+      "packets_per_wave": 16,
+      "read": true,
+      "style_ids": [
+        0,
+        1
+      ],
+      "waves": 4
+    },
+    {
+      "bank_rounds": 2,
+      "bases": {
+        "lane": [
+          132,
+          264,
+          528,
+          1056,
+          4,
+          8
+        ],
+        "register": [
+          1,
+          2,
+          16,
+          32,
+          64
+        ],
+        "warp": [
+          2048,
+          4096
+        ]
+      },
+      "net_drain_ns": [
+        74.16666666666666,
+        111.66666666666666
+      ],
+      "packets_per_wave": 8,
+      "read": true,
+      "style_ids": [
+        0,
+        1
+      ],
+      "waves": 4
+    },
+    {
+      "bank_rounds": 2,
+      "bases": {
+        "lane": [
+          132,
+          264,
+          528,
+          1056,
+          4,
+          8
+        ],
+        "register": [
+          1,
+          2,
+          16,
+          32,
+          64
+        ],
+        "warp": [
+          0,
+          0,
+          2048
+        ]
+      },
+      "net_drain_ns": [
+        170.0,
+        174.58333333333334
+      ],
+      "packets_per_wave": 8,
+      "read": true,
+      "style_ids": [
+        0,
+        1
+      ],
+      "waves": 8
+    },
+    {
+      "bank_rounds": 2,
+      "bases": {
+        "lane": [
+          132,
+          264,
+          528,
+          1056,
+          4,
+          8
+        ],
+        "register": [
+          1,
+          2,
+          16,
+          32,
+          64
+        ],
+        "warp": [
+          2048,
+          4096,
+          0
+        ]
+      },
+      "net_drain_ns": [
+        170.41666666666669,
+        174.58333333333337
+      ],
+      "packets_per_wave": 8,
+      "read": true,
+      "style_ids": [
+        0,
+        1
+      ],
+      "waves": 8
+    },
+    {
+      "bank_rounds": 2,
+      "bases": {
+        "lane": [
+          8,
+          16,
+          32,
+          64,
+          132,
+          264
+        ],
+        "register": [
+          1,
+          2,
+          4,
+          4096
+        ],
+        "warp": [
+          528,
+          1056,
+          2048
+        ]
+      },
+      "net_drain_ns": [
+        174.16666666666666,
+        185.0
+      ],
+      "packets_per_wave": 4,
+      "read": false,
+      "style_ids": [
+        2,
+        3
+      ],
+      "waves": 8
+    }
+  ],
+  "calibration_grid": 32,
+  "measurement_sha256": "a8bb66c46c62a383a4fc4c8f8d651eef03c440c48b003c689e125bd1e8b63265",
+  "resident_ctas_per_cu": 1,
+  "schema": "gfx936-lds8-wave64-burst-drain-v1"
+}

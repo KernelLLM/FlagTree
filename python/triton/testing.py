@@ -182,7 +182,8 @@ def _get_runtime_driver_active(device_type: str | None):
     return _get_backend_driver(backend_name)
 
 
-def do_bench(fn, warmup=25, rep=100, grad_to_none=None, quantiles=None, return_mode="mean", device_type=None):
+def do_bench(fn, warmup=25, rep=100, grad_to_none=None, quantiles=None, return_mode="mean", device_type=None,
+             *, _timed_call=None):
     """
     Benchmark the runtime of the provided function. By default, return the median runtime of :code:`fn` along with
     the 20-th and 80-th performance percentile.
@@ -245,9 +246,12 @@ def do_bench(fn, warmup=25, rep=100, grad_to_none=None, quantiles=None, return_m
         # we clear the L2 cache before each run
         runtime_driver_active.clear_cache(cache)  # flagtree
         # record time of `fn`
-        start_event[i].record()
-        fn()
-        end_event[i].record()
+        if _timed_call is None:
+            start_event[i].record()
+            fn()
+            end_event[i].record()
+        else:
+            _timed_call(fn, start_event[i], end_event[i])
     # Record clocks
     di.synchronize()
     times = [s.elapsed_time(e) for s, e in zip(start_event, end_event)]

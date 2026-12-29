@@ -31,8 +31,6 @@ MfmaKey composeMfmaKeyFor(Location loc, unsigned version, unsigned mDim,
   Type aET = aElemType, bET = bElemType;
   Builder b(aElemType.getContext());
 
-  bool capFP8 = features & HCUISAFeature::MAMC_FP8;
-  bool capFP6FP4 = features & HCUISAFeature::MMAC_FP6FP4;
   if (withScale) {
     assert(version == 4 && isF8F6F4(aET) && isF8F6F4(bET));
     // For MXFP types, we have the same intrinsic, which uses FP4 as the key
@@ -43,12 +41,7 @@ MfmaKey composeMfmaKeyFor(Location loc, unsigned version, unsigned mDim,
     // In the MFMA map we use the proper TF32 type. So "fix" it here.
     assert(version == 3);
     aET = bET = b.getType<FloatTF32Type>();
-  } else if (version <= 3 && capFP8 &&
-             isa<Float8E4M3FNType, Float8E5M2Type>(aET) &&
-             isa<Float8E4M3FNType, Float8E5M2Type>(bET)) {
-    (void)features;
-  } else if (version <= 3 && isa<Float8E5M2Type, Float8E4M3FNType>(aET) &&
-             isa<Float8E5M2Type, Float8E4M3FNType>(bET)) {
+  } else if (usesMfmaFp16ForOcpFp8(version, aET, bET, features)) {
     emitRemark(loc, "missing native support for fp8 variant on current "
                     "architecture; emulated with fp16 so low performance");
     if (version == 3)

@@ -1,0 +1,430 @@
+{
+ "schema": "gfx936-aligned-paired-operand-service-v1",
+ "endpoint": "incremental_ns_per_grid_trip",
+ "grids": [
+  96,
+  160,
+  224,
+  384,
+  768,
+  1152
+ ],
+ "valid_rows": [
+  4,
+  16
+ ],
+ "trip_pair": [
+  32,
+  128
+ ],
+ "freeze_sha256": "b10dcd5dc88b79f22bb6460eb1649ade962b1d30504abae33c355d4466e7b835",
+ "raw_sha256": [
+  "4e75c9ba3de5da5d1451fd1c40f48c770ea38954a6788937daced567e9f027f2",
+  "2eac2cfc8e1caa9479f586a76e0eb97e6f7fdc3ce9f7963aac60d17c1b36d2ff",
+  "4726a3f776dd0a53e549e7e586dff08a96967239b1568deb539d3afaaec17010"
+ ],
+ "regions": {
+  "52493d94135f03fb9e262bcd563a0165163249ae38b75916f689293d1716f7d6": [
+   [
+    "hcug.buffer_load",
+    "tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [16, 4], warpsPerCTA = [1, 1], order = [1, 0]}>>"
+   ],
+   [
+    "hcug.buffer_load",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 16], warpsPerCTA = [1, 1], order = [0, 1]}>>"
+   ],
+   [
+    "ttg.convert_layout",
+    "tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [16, 4], warpsPerCTA = [1, 1], order = [1, 0]}>> -> tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "ttg.convert_layout",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 16], warpsPerCTA = [1, 1], order = [0, 1]}>> -> tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "tt.dot",
+    "tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> * tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> -> tensor<16x64xf32, #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>>"
+   ]
+  ],
+  "6c5258ea927768bd0831210ea0375fe408d7f623fd182a4ac873b70a9a383b93": [
+   [
+    "hcug.buffer_load",
+    "tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [2, 1], order = [1, 0]}>>"
+   ],
+   [
+    "hcug.buffer_load",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 16], warpsPerCTA = [1, 2], order = [0, 1]}>>"
+   ],
+   [
+    "ttg.local_alloc",
+    "(tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [2, 1], order = [1, 0]}>>) -> !ttg.memdesc<16x32xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>, #ttg.shared_memory>"
+   ],
+   [
+    "ttg.local_load",
+    "!ttg.memdesc<16x32xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>, #ttg.shared_memory> -> tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 2], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "ttg.convert_layout",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 16], warpsPerCTA = [1, 2], order = [0, 1]}>> -> tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 2], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "tt.dot",
+    "tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 2], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> * tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 2], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> -> tensor<16x64xf32, #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 2], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>>"
+   ]
+  ],
+  "557872d15085abf63c43bd789d378a6cc256c3b6cfb1311c69d6e8bbccc5f530": [
+   [
+    "hcug.buffer_load",
+    "tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [1, 0]}>>"
+   ],
+   [
+    "hcug.buffer_load",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 16], warpsPerCTA = [1, 4], order = [0, 1]}>>"
+   ],
+   [
+    "ttg.local_alloc",
+    "(tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [1, 0]}>>) -> !ttg.memdesc<16x32xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>, #ttg.shared_memory>"
+   ],
+   [
+    "ttg.local_load",
+    "!ttg.memdesc<16x32xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>, #ttg.shared_memory> -> tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 4], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "ttg.convert_layout",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 16], warpsPerCTA = [1, 4], order = [0, 1]}>> -> tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 4], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "tt.dot",
+    "tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 4], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> * tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 4], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> -> tensor<16x64xf32, #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 4], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>>"
+   ]
+  ],
+  "d5b25ae62d48a1c09323a4fcfa8c9e15912bb90a4ff894f8fcd692130233b225": [
+   [
+    "hcug.buffer_load",
+    "tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>>"
+   ],
+   [
+    "hcug.buffer_load",
+    "tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 8], order = [0, 1]}>>"
+   ],
+   [
+    "ttg.local_alloc",
+    "(tensor<16x32xbf16, #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>>) -> !ttg.memdesc<16x32xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>, #ttg.shared_memory>"
+   ],
+   [
+    "ttg.local_load",
+    "!ttg.memdesc<16x32xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>, #ttg.shared_memory> -> tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [8, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "ttg.local_alloc",
+    "(tensor<32x64xbf16, #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 8], order = [0, 1]}>>) -> !ttg.memdesc<32x64xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [0, 1]}>, #ttg.shared_memory>"
+   ],
+   [
+    "ttg.local_load",
+    "!ttg.memdesc<32x64xbf16, #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [0, 1]}>, #ttg.shared_memory> -> tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [8, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>>"
+   ],
+   [
+    "tt.dot",
+    "tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [8, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> * tensor<32x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #ttg.amd_mfma<{version = 3, warpsPerCTA = [8, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>, kWidth = 4}>> -> tensor<16x64xf32, #ttg.amd_mfma<{version = 3, warpsPerCTA = [8, 1], instrShape = [16, 16, 16], isTransposed = false, mmacLayout = 1}>>"
+   ]
+  ]
+ },
+ "prices": {
+  "52493d94135f03fb9e262bcd563a0165163249ae38b75916f689293d1716f7d6": [
+   [
+    [
+     646.6666236519814,
+     644.4444103787342,
+     635.0000233699878
+    ],
+    [
+     643.333342547218,
+     646.6666236519812,
+     633.3333181424273
+    ]
+   ],
+   [
+    [
+     697.7777358972364,
+     675.0000175088644,
+     677.7742981082863
+    ],
+    [
+     695.5555743641324,
+     714.4444518619114,
+     673.8889238072767
+    ]
+   ],
+   [
+    [
+     889.4444132844607,
+     883.336825710204,
+     879.9999486654997
+    ],
+    [
+     1126.6631643391315,
+     1115.5555128223368,
+     1155.5485220419034
+    ]
+   ],
+   [
+    [
+     1164.4409452047612,
+     1170.0000613927841,
+     1157.770761185222
+    ],
+    [
+     3263.885569241312,
+     3263.885258800454,
+     3259.9965731302896
+    ]
+   ],
+   [
+    [
+     2422.2221949862114,
+     2416.6631822784743,
+     2416.6665971279144
+    ],
+    [
+     4659.441092775928,
+     4677.774488098091,
+     4659.4408858153565
+    ]
+   ],
+   [
+    [
+     2766.666519973013,
+     2712.222023142709,
+     2784.4411217504075
+    ],
+    [
+     5791.100362936656,
+     5791.660191284285,
+     5838.326075010829
+    ]
+   ]
+  ],
+  "557872d15085abf63c43bd789d378a6cc256c3b6cfb1311c69d6e8bbccc5f530": [
+   [
+    [
+     566.1041424092318,
+     572.2222591025962,
+     566.6666612442998
+    ],
+    [
+     573.3333269341124,
+     564.9999560167392,
+     572.2222073624531
+    ]
+   ],
+   [
+    [
+     613.8889067288902,
+     627.2222122384442,
+     617.7777993596262
+    ],
+    [
+     620.5555982887745,
+     628.3298134803771,
+     625.5555070108838
+    ]
+   ],
+   [
+    [
+     644.9999960346354,
+     646.1111673464378,
+     660.555592427651
+    ],
+    [
+     632.2221985707681,
+     664.9999672340023,
+     672.774285905891
+    ]
+   ],
+   [
+    [
+     1523.3332912127178,
+     1516.6632624136075,
+     1522.2187567916183
+    ],
+    [
+     3754.441108968523,
+     3752.774248520533,
+     3756.1077624559402
+    ]
+   ],
+   [
+    [
+     2675.5520246095125,
+     2672.774199810293,
+     2686.1075311899185
+    ],
+    [
+     5591.6630145576255,
+     5563.326593902375,
+     5561.107355687354
+    ]
+   ],
+   [
+    [
+     3259.996366169718,
+     3230.0002252062163,
+     3266.111326714357
+    ],
+    [
+     6400.552474790149,
+     6400.5487494998515,
+     6391.1072081989705
+    ]
+   ]
+  ],
+  "6c5258ea927768bd0831210ea0375fe408d7f623fd182a4ac873b70a9a383b93": [
+   [
+    [
+     597.7812947498428,
+     598.8888442516327,
+     593.888857919309
+    ],
+    [
+     600.5555236091217,
+     583.8889111247329,
+     600.5555236091216
+    ]
+   ],
+   [
+    [
+     656.1110624008709,
+     658.3298608246776,
+     650.0000341071022
+    ],
+    [
+     663.3298212869299,
+     653.336781801449,
+     651.1111019386185
+    ]
+   ],
+   [
+    [
+     786.1111468325058,
+     766.6666578087543,
+     774.4479096598095
+    ],
+    [
+     816.66665048235,
+     782.218761742115,
+     779.4444035324786
+    ]
+   ],
+   [
+    [
+     1709.4478632013004,
+     1695.5556347966194,
+     1692.2222760816414
+    ],
+    [
+     3643.8855653007827,
+     3649.999904963705,
+     3644.4445658061236
+    ]
+   ],
+   [
+    [
+     3716.1109762059314,
+     3711.1077043745254,
+     3714.996390044689
+    ],
+    [
+     6713.885193069776,
+     6716.659913460414,
+     6722.218460506863
+    ]
+   ],
+   [
+    [
+     5126.111002431975,
+     5135.548611481984,
+     5118.333217170502
+    ],
+    [
+     9019.996556970807,
+     9067.215646306673,
+     9036.663505766126
+    ]
+   ]
+  ],
+  "d5b25ae62d48a1c09323a4fcfa8c9e15912bb90a4ff894f8fcd692130233b225": [
+   [
+    [
+     794.9999999254942,
+     784.4444416049455,
+     773.8888832843966
+    ],
+    [
+     790.5521326594883,
+     784.4409232752191,
+     773.8889350245396
+    ]
+   ],
+   [
+    [
+     819.4444752815698,
+     784.4409491452907,
+     797.2222131987413
+    ],
+    [
+     798.8888925562302,
+     792.2221751262745,
+     794.4409994201528
+    ]
+   ],
+   [
+    [
+     1018.8888861901229,
+     1013.3332883318265,
+     1016.6666987869474
+    ],
+    [
+     1028.3299100895722,
+     1015.0035118891134,
+     1025.5590184695188
+    ]
+   ],
+   [
+    [
+     1951.6665488481522,
+     1876.6701945828067,
+     1942.7777992354497
+    ],
+    [
+     1888.8854732116063,
+     1881.1076879501343,
+     1883.8889275987942
+    ]
+   ],
+   [
+    [
+     2934.4442817899917,
+     2947.7743018004626,
+     2993.333256906933
+    ],
+    [
+     2958.3334301908812,
+     2972.218932376968,
+     2952.2224018971124
+    ]
+   ],
+   [
+    [
+     4168.885449568431,
+     4161.666768292586,
+     4169.4411387046175
+    ],
+    [
+     4178.885370492935,
+     4166.6630034645395,
+     4178.885370492935
+    ]
+   ]
+  ]
+ }
+}

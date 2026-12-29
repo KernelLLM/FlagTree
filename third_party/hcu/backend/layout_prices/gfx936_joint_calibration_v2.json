@@ -1,0 +1,16 @@
+{
+  "archives": [
+    {
+      "archive_id": "gfx936-oob-exact-v1",
+      "filename": "gfx936_oob_exact_calibration_v1.json",
+      "sha256": "d47264debc688cfd3aae9d9c2b38e5daaea7126983bb60489191eb32ec59a2ce"
+    }
+  ],
+  "base_catalog": "gfx936_joint_calibration_v1.json",
+  "base_catalog_sha256": "23ec536e83c0ba456e39350cc87657f30d750f5468539dac019d85950c2cd6e9",
+  "compute_units": 80,
+  "schema": "gfx936-joint-calibration-composition-v1",
+  "target": "gfx936",
+  "target_candidate_timings_used": false,
+  "wave_size": 64
+}

@@ -207,3 +207,10 @@ class AMDWMMALayout(DistributedLayout):
     @property
     def rank(self):
         return len(self.warps_per_cta)
+
+
+# The HCU native Gluon binding uses these names for the same AMD encoding
+# attributes and constructor arguments. Keep round-trip inference available
+# for blocked/slice layouts as well: its registry loads every layout class.
+HCUMFMALayout = AMDMFMALayout
+HCUWMMALayout = AMDWMMALayout
