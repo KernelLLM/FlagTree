@@ -1,0 +1,16 @@
+{
+  "target": "MetaX C550",
+  "status": "uncalibrated",
+  "unit": null,
+  "scope": "per-wave local FP32 reduction step, diagnostic only",
+  "instructions": {
+    "arith.addf": {
+      "dep_latency": null,
+      "issue_interval": null
+    },
+    "arith.maximumf": {
+      "dep_latency": null,
+      "issue_interval": null
+    }
+  }
+}
